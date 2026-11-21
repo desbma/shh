@@ -1949,6 +1949,13 @@ fcntl.ioctl(fd, RTC_SET_TIME, fcntl.ioctl(fd, RTC_RD_TIME, bytes(36)))
     }
 
     #[test]
+    fn systemd_run_timens_offsets() {
+        // Set the clock offsets of a new time namespace, which needs CAP_SYS_TIME; creating the namespace needs
+        // CAP_SYS_ADMIN, which a user service lacks
+        profile_and_run(&["unshare", "--time", "--boottime", "100", "true"], false);
+    }
+
+    #[test]
     fn systemd_run_timer_cpu_clock() {
         // Create a timer on the CPU clock of the thread, a dynamic clock
         let script = "

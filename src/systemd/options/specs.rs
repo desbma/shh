@@ -26,6 +26,23 @@ use crate::{
     },
 };
 
+/// Pattern of files setting parameters of a clock, or the clock offsets of a time namespace
+const CLOCK_CONTROL_FILE_PATTERN: &str = concat!(
+    "(?-u)^(?:/proc/[0-9]+/timens_offsets",
+    "|/sys/devices/(?:.+/)?ptp/ptp[0-9]+/pps_enable",
+    "|/sys/kernel/time/aux_clocks/[0-9]+/aux_clock_enable)$",
+);
+
+/// Return the effects of removing `CAP_SYS_TIME` from the bounding set
+fn cap_sys_time_effects() -> Vec<OptionValueEffect> {
+    vec![
+        OptionValueEffect::DenySyscalls(DenySyscalls::Class("clock")),
+        OptionValueEffect::DenySyscalls(DenySyscalls::Single("stime")),
+        OptionValueEffect::DenyAction(DeniableAction::ControlClock),
+        OptionValueEffect::DenyWrite(PathDescription::pattern(CLOCK_CONTROL_FILE_PATTERN)),
+    ]
+}
+
 /// Systemd option specification
 pub(crate) trait OptionSpec: Sync {
     /// Builds the option description for this option
@@ -496,18 +513,14 @@ impl OptionSpec for ProtectClock {
     }
 
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
+        let mut effects = cap_sys_time_effects();
+        // See handling of CAP_WAKE_ALARM
+        effects.push(OptionValueEffect::DenyAction(DeniableAction::SetAlarm));
         OptionDescription {
             name: "ProtectClock",
             possible_values: vec![OptionValueDescription {
                 value: OptionValue::Boolean(true),
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    // See handling of CAP_SYS_TIME
-                    OptionValueEffect::DenyAction(DeniableAction::SetHardwareClock),
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("stime")),
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Class("clock")),
-                    // See handling of CAP_WAKE_ALARM
-                    OptionValueEffect::DenyAction(DeniableAction::SetAlarm),
-                ])),
+                desc: OptionEffect::Simple(OptionValueEffect::Multiple(effects)),
             }],
             updater: None,
         }
@@ -1469,11 +1482,7 @@ impl OptionSpec for CapabilityBoundingSet {
             // CAP_SYS_RESOURCE: too complex?
             (
                 "CAP_SYS_TIME",
-                OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Class("clock")),
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("stime")),
-                    OptionValueEffect::DenyAction(DeniableAction::SetHardwareClock),
-                ]),
+                OptionValueEffect::Multiple(cap_sys_time_effects()),
             ),
             (
                 "CAP_SYS_TTY_CONFIG",

@@ -88,8 +88,12 @@ impl SyscallHandler for IoctlHandler {
             "FS_IOC_SETVERSION",
             "FS_IOC_SET_ENCRYPTION_POLICY",
         ];
-        /// Requests setting the time or parameters of a hardware clock
-        const HARDWARE_CLOCK_SET_REQUESTS: [&str; 4] = [
+        /// Requests setting the time or parameters of a clock or pulse-per-second source
+        const CLOCK_CONTROL_REQUESTS: [&str; 8] = [
+            "PPS_KC_BIND",
+            "PPS_SETPARAMS",
+            "PTP_ENABLE_PPS",
+            "PTP_ENABLE_PPS2",
             "RTC_EPOCH_SET",
             "RTC_PARAM_SET",
             "RTC_PLL_SET",
@@ -134,8 +138,8 @@ impl SyscallHandler for IoctlHandler {
             self.request.extract(sc)?,
             Expression::Integer(IntegerExpression { value, .. }) => value
         );
-        if request.is_any_flag_set(&HARDWARE_CLOCK_SET_REQUESTS) {
-            actions.push(ProgramAction::SetHardwareClock);
+        if request.is_any_flag_set(&CLOCK_CONTROL_REQUESTS) {
+            actions.push(ProgramAction::ControlClock);
         }
         if request.is_flag_set("KDSIGACCEPT") {
             actions.push(ProgramAction::AcceptKeyboardSignal);
@@ -161,9 +165,7 @@ mod tests {
     use crate::{
         strace::{IntegerExpressionValue, NamedSymbol, SyscallItem},
         summarize::{
-            action::ProgramAction::{
-                AcceptKeyboardSignal, ControlVirtualConsole, SetHardwareClock,
-            },
+            action::ProgramAction::{AcceptKeyboardSignal, ControlClock, ControlVirtualConsole},
             handlers::tests::{
                 binary_or_flags, buf_expr, fd_expr, int_literal, make_failed_syscall, make_syscall,
                 named_symbol, summarize_syscall,
@@ -511,12 +513,18 @@ mod tests {
         let _ = simple_logger::SimpleLogger::new().init();
 
         for (device, request, action) in [
-            ("/dev/rtc0", "RTC_SET_TIME", Some(SetHardwareClock)),
-            ("/dev/rtc0", "RTC_EPOCH_SET", Some(SetHardwareClock)),
-            ("/dev/rtc0", "RTC_PARAM_SET", Some(SetHardwareClock)),
-            ("/dev/rtc0", "RTC_PLL_SET", Some(SetHardwareClock)),
+            ("/dev/rtc0", "RTC_SET_TIME", Some(ControlClock)),
+            ("/dev/rtc0", "RTC_EPOCH_SET", Some(ControlClock)),
+            ("/dev/rtc0", "RTC_PARAM_SET", Some(ControlClock)),
+            ("/dev/rtc0", "RTC_PLL_SET", Some(ControlClock)),
             ("/dev/rtc0", "RTC_ALM_SET", None),
             ("/dev/rtc0", "RTC_WKALM_SET", None),
+            ("/dev/pps0", "PPS_SETPARAMS", Some(ControlClock)),
+            ("/dev/pps0", "PPS_KC_BIND", Some(ControlClock)),
+            ("/dev/pps0", "PPS_GETPARAMS", None),
+            ("/dev/ptp0", "PTP_ENABLE_PPS", Some(ControlClock)),
+            ("/dev/ptp0", "PTP_ENABLE_PPS2", Some(ControlClock)),
+            ("/dev/ptp0", "PTP_CLOCK_GETCAPS", None),
             ("/dev/tty0", "KDSIGACCEPT", Some(AcceptKeyboardSignal)),
             ("/dev/tty0", "KIOCSOUND", Some(ControlVirtualConsole)),
             ("/dev/tty0", "KDSKBENT", Some(ControlVirtualConsole)),

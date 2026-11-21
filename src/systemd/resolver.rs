@@ -872,18 +872,48 @@ mod tests {
     }
 
     #[test]
-    fn resolve_protect_clock() {
+    fn resolve_clock_protections() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        let (opts, hardening_opts) = test_options_standard(&["ProtectClock"]);
-        let expected = [OptionWithValue {
-            name: "ProtectClock",
-            value: OptionValue::Boolean(true),
-        }];
-        let actions = [ProgramAction::Write("/dev/rtc0".into())];
-        assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
-        let actions = [ProgramAction::SetHardwareClock];
-        assert!(resolve(&opts, &actions, &hardening_opts).is_empty());
+        let (opts, hardening_opts) =
+            test_options_standard(&["ProtectClock", "CapabilityBoundingSet"]);
+        let write = |path: &str| ProgramAction::Write(path.into());
+        // Actions, with whether they need CAP_SYS_TIME
+        for (action, needs_sys_time) in [
+            (ProgramAction::ControlClock, true),
+            (write("/dev/rtc0"), false),
+            (write("/proc/1234/timens_offsets"), true),
+            (
+                write("/sys/devices/pci0000:00/0000:00:1f.6/ptp/ptp0/pps_enable"),
+                true,
+            ),
+            (write("/sys/devices/virtual/ptp/ptp1/pps_enable"), true),
+            (
+                write("/sys/kernel/time/aux_clocks/0/aux_clock_enable"),
+                true,
+            ),
+            (write("/proc/1234/uid_map"), false),
+            (write("/proc/1234/task/1235/timens_offsets"), false),
+            (write("/sys/devices/virtual/ptp/ptp1/period"), false),
+            (
+                ProgramAction::Read("/proc/1234/timens_offsets".into()),
+                false,
+            ),
+        ] {
+            let candidates = resolve(&opts, &[action], &hardening_opts);
+            assert_eq!(
+                candidates
+                    .iter()
+                    .any(|c| c.to_string() == "ProtectClock=true"),
+                !needs_sys_time
+            );
+            assert_eq!(
+                candidates
+                    .iter()
+                    .any(|c| c.to_string().contains("CAP_SYS_TIME")),
+                !needs_sys_time
+            );
+        }
     }
 
     #[test]
@@ -1646,18 +1676,6 @@ mod tests {
         let candidates = resolve(&opts, &actions, &hardening_opts);
         assert_eq!(candidates.len(), 1);
         assert!(!candidates[0].to_string().contains("CAP_SYS_PTRACE"));
-    }
-
-    #[test]
-    fn resolve_capability_bounding_set_hardware_clock() {
-        let _ = simple_logger::SimpleLogger::new().init();
-
-        let (opts, hardening_opts) = test_options_standard(&["CapabilityBoundingSet"]);
-
-        let actions = vec![ProgramAction::SetHardwareClock];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 1);
-        assert!(!candidates[0].to_string().contains("CAP_SYS_TIME"));
     }
 
     #[test]

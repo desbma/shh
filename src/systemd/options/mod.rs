@@ -331,6 +331,7 @@ impl EmptyPathDescription {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DeniableAction {
     AcceptKeyboardSignal,
+    ControlClock,
     ControlVirtualConsole,
     HostMountNamespace,
     HugePageMemoryMapping,
@@ -340,7 +341,6 @@ pub(crate) enum DeniableAction {
     NetworkActivity(Box<NetworkActivity>),
     Read(PathBuf),
     SetAlarm,
-    SetHardwareClock,
     SetRealtimeScheduler,
     Wakeup,
     WriteExecuteMemoryMapping,
@@ -362,6 +362,7 @@ impl DeniableAction {
                 }
             }
             Self::AcceptKeyboardSignal => matches!(action, ProgramAction::AcceptKeyboardSignal),
+            Self::ControlClock => matches!(action, ProgramAction::ControlClock),
             Self::ControlVirtualConsole => matches!(action, ProgramAction::ControlVirtualConsole),
             Self::HostMountNamespace => matches!(action, ProgramAction::HostMountNamespace),
             Self::HugePageMemoryMapping => {
@@ -372,7 +373,6 @@ impl DeniableAction {
             Self::MknodSpecial => matches!(action, ProgramAction::MknodSpecial),
             Self::Read(path) => matches!(action, ProgramAction::Read(p) if p == path),
             Self::SetAlarm => matches!(action, ProgramAction::SetAlarm),
-            Self::SetHardwareClock => matches!(action, ProgramAction::SetHardwareClock),
             Self::SetRealtimeScheduler => matches!(action, ProgramAction::SetRealtimeScheduler),
             Self::Wakeup => matches!(action, ProgramAction::Wakeup),
             Self::WriteExecuteMemoryMapping => {
