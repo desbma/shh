@@ -12,10 +12,10 @@ use std::{
 use itertools::Itertools as _;
 
 use crate::{
-    cl::{HardeningMode, HardeningOptions},
+    cl::HardeningMode,
     summarize::{
         NetworkActivity, NetworkActivityKind, ProgramAction, SetSpecifier, SocketFamily,
-        SocketProtocol,
+        SocketProtocol, split_last_command,
     },
     systemd::{
         ListOptionValue, OptionDescription,
@@ -184,24 +184,43 @@ impl OptionSpec for PrivateTmp {
     }
 
     fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
+        let tmp_paths = ["/tmp", "/var/tmp"].map(|p| ctx.mount_path(p));
+        // `true` binds one host directory for every command of the service
+        let mut possible_values = vec![OptionValueDescription {
+            value: OptionValue::Boolean(true),
+            desc: OptionEffect::Simple(OptionValueEffect::Multiple(
+                tmp_paths
+                    .iter()
+                    .map(|p| {
+                        OptionValueEffect::EmptyPath(EmptyPathDescription {
+                            shared: true,
+                            ..EmptyPathDescription::base(p)
+                        })
+                    })
+                    .chain(iter::once(OptionValueEffect::DenyAction(
+                        DeniableAction::HostMountNamespace,
+                    )))
+                    .collect(),
+            )),
+        }];
+        if ctx.systemd_min_version(257, 0) {
+            // `disconnected` mounts a tmpfs for each command
+            possible_values.push(OptionValueDescription {
+                value: OptionValue::String("disconnected".into()),
+                desc: OptionEffect::Simple(OptionValueEffect::Multiple(
+                    tmp_paths
+                        .iter()
+                        .map(|p| OptionValueEffect::EmptyPath(EmptyPathDescription::base(p)))
+                        .chain(iter::once(OptionValueEffect::DenyAction(
+                            DeniableAction::HostMountNamespace,
+                        )))
+                        .collect(),
+                )),
+            });
+        }
         OptionDescription {
             name: "PrivateTmp",
-            possible_values: vec![OptionValueDescription {
-                value: if ctx.systemd_min_version(257, 0) {
-                    OptionValue::String("disconnected".into())
-                } else {
-                    OptionValue::Boolean(true)
-                },
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::EmptyPath(EmptyPathDescription::base(
-                        ctx.mount_path("/tmp"),
-                    )),
-                    OptionValueEffect::EmptyPath(EmptyPathDescription::base(
-                        ctx.mount_path("/var/tmp"),
-                    )),
-                    OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
-                ])),
-            }],
+            possible_values,
             updater: None,
         }
     }
@@ -604,7 +623,7 @@ impl OptionUpdater for ReadOnlyPaths {
         &self,
         cur_effect: &OptionValueEffect,
         action: &ProgramAction,
-        _opts: &HardeningOptions,
+        _prev_actions: &[ProgramAction],
     ) -> Option<OptionValueEffect> {
         let action_path = match action {
             ProgramAction::Write(action_path) => action_path_exception(action_path.to_owned()),
@@ -750,7 +769,7 @@ impl OptionUpdater for InaccessiblePaths {
         &self,
         cur_effect: &OptionValueEffect,
         action: &ProgramAction,
-        _opts: &HardeningOptions,
+        prev_actions: &[ProgramAction],
     ) -> Option<OptionValueEffect> {
         let (action_path, action_ro) = match action {
             ProgramAction::Read(action_path) | ProgramAction::Exec(action_path) => {
@@ -778,6 +797,16 @@ impl OptionUpdater for InaccessiblePaths {
             _ => return None,
         };
         let new_exception_path = action_path_exception(action_path);
+        // An entry an earlier command created on its own empty base has no host entry to mount; only a writable
+        // base holds such entries
+        if !empty_paths.base_ro
+            && split_last_command(prev_actions).0.iter().any(|a| {
+                matches!(a, ProgramAction::Create(p)
+                    if new_exception_path.starts_with(p) && empty_paths.covers_for_read(p))
+            })
+        {
+            return None;
+        }
         if matches!(cur_effect, OptionValueEffect::EmptyPath(_))
             && matches!(action, ProgramAction::Create(_))
             && new_exception_path == empty_paths.base
@@ -814,6 +843,7 @@ impl OptionUpdater for InaccessiblePaths {
                 base_ro,
                 exceptions_ro,
                 exceptions_rw,
+                ..
             }) => {
                 // TemporayFileSystem nullifies ReadOnlyPaths, so we must apply read only restrictions here too
                 let mut new_opts = Vec::with_capacity(
@@ -929,7 +959,7 @@ impl OptionUpdater for NoExecPaths {
         &self,
         cur_effect: &OptionValueEffect,
         action: &ProgramAction,
-        _opts: &HardeningOptions,
+        _prev_actions: &[ProgramAction],
     ) -> Option<OptionValueEffect> {
         let action_path = match action {
             ProgramAction::Exec(action_path) => action_path.to_owned(),
@@ -1135,7 +1165,7 @@ impl OptionUpdater for SocketBindDeny {
         &self,
         cur_effect: &OptionValueEffect,
         action: &ProgramAction,
-        _opts: &HardeningOptions,
+        _prev_actions: &[ProgramAction],
     ) -> Option<OptionValueEffect> {
         let OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(effect_na)) = cur_effect
         else {
@@ -1248,7 +1278,7 @@ impl OptionUpdater for IpAddressDeny {
         &self,
         cur_effect: &OptionValueEffect,
         action: &ProgramAction,
-        _opts: &HardeningOptions,
+        _prev_actions: &[ProgramAction],
     ) -> Option<OptionValueEffect> {
         let OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(effect_na)) = cur_effect
         else {

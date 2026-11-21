@@ -141,7 +141,7 @@ pub(crate) enum Action {
         container: bool,
         #[command(flatten)]
         hardening_opts: HardeningOptions,
-        /// Profile data paths
+        /// Profile data paths, in service command execution order
         #[arg(num_args = 1.., required = true)]
         paths: Vec<PathBuf>,
     },

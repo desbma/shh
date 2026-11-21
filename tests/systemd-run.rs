@@ -194,26 +194,46 @@ else:
         cmd: &[&str],
         shh_opts_sets: &[Vec<&'static str>],
     ) -> impl Iterator<Item = Vec<String>> {
+        generate_service_options(&[cmd], shh_opts_sets)
+    }
+
+    /// Profile each command of a service once with `shh run`, and generate systemd options from their merged
+    /// profiles with each `shh` option set, logging the set as its options are taken
+    fn generate_service_options<'a>(
+        cmds: &[&[&str]],
+        shh_opts_sets: &'a [Vec<&'static str>],
+    ) -> impl Iterator<Item = Vec<String>> + use<'a> {
         let bin = shh_bin();
         let profile_dir = tempfile::tempdir().unwrap();
-        let profile = profile_dir.path().join("profile");
-        // Socket addresses are decoded with network firewalling, as when profiling a service
-        Command::new(&bin)
-            .args(["run", "-f", "-p"])
-            .arg(&profile)
-            .arg("--")
-            .args(cmd)
-            .unwrap();
-        let merged_profile = profile_dir.path().join("merged");
+        let profiles: Vec<_> = cmds
+            .iter()
+            .enumerate()
+            .map(|(i, cmd)| {
+                let profile = profile_dir.path().join(format!("profile{i}"));
+                // Socket addresses are decoded with network firewalling, as when profiling a service
+                Command::new(&bin)
+                    .args(["run", "-f", "-p"])
+                    .arg(&profile)
+                    .arg("--")
+                    .args(*cmd)
+                    .unwrap();
+                profile
+            })
+            .collect();
         let all_sd_opts: Vec<_> = shh_opts_sets
             .iter()
             .map(|shh_opts| {
-                // Preserve the original profile for subsequent option sets
-                fs::copy(&profile, &merged_profile).unwrap();
+                // Preserve the original profiles for subsequent option sets
+                let profile_copies = profiles.iter().map(|profile| {
+                    let copy = profile.with_extension("merged");
+                    fs::copy(profile, &copy).unwrap();
+                    copy
+                });
                 let output = Command::new(&bin)
                     .arg("merge-profile-data")
                     .args(shh_opts)
-                    .arg(&merged_profile)
+                    .arg("--")
+                    .args(profile_copies)
                     .unwrap();
                 let opts = suggested_options(&output.stdout);
                 output.assert().success();
@@ -1883,6 +1903,54 @@ else:
         let dst = src.path().with_extension("dst");
         let cmd = ["cp", src.path().to_str().unwrap(), dst.to_str().unwrap()];
         profile_and_run_creating_paths(&cmd, &[&dst]);
+    }
+
+    #[test]
+    fn systemd_run_tmp_file_across_commands() {
+        // Create a file directly in /tmp in an `ExecStartPre=` command, and read it in the main command
+        let existing = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+        let file = existing.path().with_extension("new");
+        let file = file.to_str().unwrap();
+        for (pre_script, script, shh_opts_sets, private_tmp) in [
+            (
+                format!("echo y > {file}"),
+                format!("cat {file}"),
+                ALL_SHH_RUN_OPTS.clone(),
+                true,
+            ),
+            // The read of an existing entry makes InaccessiblePaths try an empty /tmp
+            (
+                format!(
+                    "cat {existing} > /dev/null && echo y > {file}",
+                    existing = existing.path().to_str().unwrap()
+                ),
+                format!("cat {file}"),
+                vec![vec!["-w", "--systemd-options", "InaccessiblePaths"]],
+                false,
+            ),
+            // The append creates the file only on a mount without it
+            (
+                format!("echo y > {file}"),
+                format!("echo z >> {file} && grep -q y {file}"),
+                ALL_SHH_RUN_OPTS.clone(),
+                true,
+            ),
+        ] {
+            let pre_cmd = ["/bin/sh", "-c", &pre_script];
+            let cmd = ["/bin/sh", "-c", &script];
+            let all_sd_opts = generate_service_options(&[&pre_cmd, &cmd], &shh_opts_sets);
+            fs::remove_file(file).unwrap();
+            for mut sd_opts in all_sd_opts {
+                // The commands share the /tmp of PrivateTmp=true
+                assert_eq!(sd_opts.contains(&"PrivateTmp=true".to_owned()), private_tmp);
+                sd_opts.push(format!(r#"ExecStartPre=/bin/sh -c "{pre_script}""#));
+                let _ = systemd_run(&cmd, &sd_opts, false);
+                // The private /tmp of the service is gone with it
+                if !private_tmp {
+                    fs::remove_file(file).unwrap();
+                }
+            }
+        }
     }
 
     #[test]

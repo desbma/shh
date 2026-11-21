@@ -14,7 +14,9 @@ use std::{
 
 use crate::{
     cl::HardeningOptions,
-    summarize::{NetworkActivity, PathWalk, ProgramAction, traverse_path_within},
+    summarize::{
+        NetworkActivity, PathWalk, ProgramAction, split_last_command, traverse_path_within,
+    },
     sysctl,
     systemd::{self, KernelVersion, SystemdVersion, options::specs::OPTION_SPECS},
 };
@@ -31,7 +33,7 @@ pub(crate) trait OptionUpdater: fmt::Debug {
         &self,
         cur_effect: &OptionValueEffect,
         action: &ProgramAction,
-        opts: &HardeningOptions,
+        prev_actions: &[ProgramAction],
     ) -> Option<OptionValueEffect>;
 
     /// Generate the options of a single effect
@@ -270,6 +272,8 @@ pub(crate) struct EmptyPathDescription {
     pub exceptions_ro: Vec<PathBuf>,
     /// Read/write paths below base
     pub exceptions_rw: Vec<PathBuf>,
+    /// Whether the commands of a service share the content of the base
+    pub shared: bool,
 }
 
 impl EmptyPathDescription {
@@ -282,6 +286,7 @@ impl EmptyPathDescription {
             base_ro: false,
             exceptions_ro: vec![],
             exceptions_rw: vec![],
+            shared: false,
         }
     }
 
@@ -388,7 +393,7 @@ pub(crate) enum OptionValueEffect {
     DenySyscalls(DenySyscalls),
     /// Mount path as read only
     DenyWrite(PathDescription),
-    /// Mount an empty tmpfs under given directory
+    /// An initially empty mount at the base path
     EmptyPath(EmptyPathDescription),
     /// Union of multiple effects
     Multiple(Vec<OptionValueEffect>),
@@ -427,8 +432,18 @@ impl OptionValueEffect {
                 _ => true,
             },
             OptionValueEffect::EmptyPath(empty_paths) => {
-                let was_created =
-                    |path: &Path| prev_actions.contains(&ProgramAction::Create(path.to_owned()));
+                let was_created = |path: &Path| {
+                    let creates =
+                        |a: &ProgramAction| matches!(a, ProgramAction::Create(p) if p == path);
+                    if empty_paths.shared {
+                        prev_actions.iter().any(creates)
+                    } else {
+                        let (earlier_commands, last_command) = split_last_command(prev_actions);
+                        // A creation of an entry an earlier command created may be an open expecting its content,
+                        // which this mount lacks
+                        last_command.iter().any(creates) && !earlier_commands.iter().any(creates)
+                    }
+                };
                 // A path created on the empty base, outside the exceptions mounting existing host entries
                 let created = |path: &Path| empty_paths.covers_for_read(path) && was_created(path);
                 match action {

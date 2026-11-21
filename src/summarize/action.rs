@@ -1,4 +1,4 @@
-//! Program actions summarized from syscalls
+//! Program runtime actions
 
 use std::{
     collections::HashSet,
@@ -12,12 +12,13 @@ use std::{
 
 use crate::strace::SyscallName;
 
-/// A high level program runtime action
-/// This does *not* map 1-1 with a syscall, and does *not* necessarily respect chronology
+/// A high level program runtime action, which does *not* map 1-1 with a syscall
 #[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ProgramAction {
     /// Register for a signal on console keyboard requests
     AcceptKeyboardSignal,
+    /// Start of a service command, before its actions
+    CommandStart,
     /// Set the time or parameters of a clock or pulse-per-second source
     ControlClock,
     /// Control a virtual console
@@ -58,6 +59,18 @@ pub(crate) enum ProgramAction {
     Write(PathBuf),
     /// Executable mapping of writable memory, or execute permission set on an existing mapping
     WriteExecuteMemoryMapping,
+}
+
+/// Split actions at the start of the last command, a slice without `CommandStart` being a single command
+pub(crate) fn split_last_command(
+    actions: &[ProgramAction],
+) -> (&[ProgramAction], &[ProgramAction]) {
+    actions.split_at(
+        actions
+            .iter()
+            .rposition(|a| matches!(a, ProgramAction::CommandStart))
+            .unwrap_or(0),
+    )
 }
 
 /// Network (socket) activity

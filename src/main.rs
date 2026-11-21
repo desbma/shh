@@ -216,10 +216,11 @@ fn main() -> anyhow::Result<()> {
             for path in &paths {
                 let profile_data =
                     fs::read(path).with_context(|| format!("Failed to read {path:?}"))?;
-                let (mut profile_actions, _): (Vec<summarize::ProgramAction>, _) =
-                    postcard::take_from_bytes(&profile_data)
+                let profile_actions: Vec<summarize::ProgramAction> =
+                    postcard::from_bytes(&profile_data)
                         .with_context(|| format!("Failed to deserialize profile from {path:?}"))?;
-                actions.append(&mut profile_actions);
+                actions.push(summarize::ProgramAction::CommandStart);
+                actions.extend(profile_actions);
             }
             log::debug!("{actions:?}");
 

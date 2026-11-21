@@ -48,6 +48,7 @@
 
 - [`PrivateTmp`](https://www.freedesktop.org/software/systemd/man/latest/systemd.directives.html#PrivateTmp=)
 
+  - `true`
   - `disconnected`
 
 - [`ProcSubset`](https://www.freedesktop.org/software/systemd/man/latest/systemd.directives.html#ProcSubset=)
@@ -64,8 +65,8 @@
 
 - [`ProtectHome`](https://www.freedesktop.org/software/systemd/man/latest/systemd.directives.html#ProtectHome=)
 
-  - `tmpfs`
   - `read-only`
+  - `tmpfs`
   - `true`
 
 - [`ProtectKernelLogs`](https://www.freedesktop.org/software/systemd/man/latest/systemd.directives.html#ProtectKernelLogs=)

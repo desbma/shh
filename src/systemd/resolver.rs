@@ -42,18 +42,18 @@ fn actions_compatible(
     eff: &OptionValueEffect,
     actions: &[ProgramAction],
     updater: Option<&dyn OptionUpdater>,
-    hardening_opts: &HardeningOptions,
 ) -> ActionOptionEffectCompatibility {
     let mut subeffs: Vec<Cow<'_, OptionValueEffect>> = eff.iter().map(Cow::Borrowed).collect();
     for subeff in &mut subeffs {
         loop {
             let mut changed = false;
             for (i, action) in actions.iter().enumerate() {
-                if subeff.is_compatible_with(action, actions.split_at(i).0) {
+                let (prev_actions, _) = actions.split_at(i);
+                if subeff.is_compatible_with(action, prev_actions) {
                     continue;
                 }
                 let Some(new_subeff) =
-                    updater.and_then(|updater| updater.effect(subeff, action, hardening_opts))
+                    updater.and_then(|updater| updater.effect(subeff, action, prev_actions))
                 else {
                     log::debug!("Option effect {subeff:?} is incompatible with {action:?}");
                     return ActionOptionEffectCompatibility::Incompatible;
@@ -91,13 +91,12 @@ fn resolve_list(
     effects: &[OptionValueEffect],
     actions: &[ProgramAction],
     updater: Option<&dyn OptionUpdater>,
-    hardening_opts: &HardeningOptions,
 ) -> Option<Vec<OptionWithValue<&'static str>>> {
     debug_assert_eq!(list.values.len(), effects.len());
     let mut changed_options = Vec::new();
     let mut enabled_list_vals = Vec::new();
     for (list_val, list_val_eff) in list.values.iter().zip(effects) {
-        let compatible = actions_compatible(list_val_eff, actions, updater, hardening_opts);
+        let compatible = actions_compatible(list_val_eff, actions, updater);
         let enable_opt_val = match list.mode {
             ListMode::WhiteList => {
                 matches!(compatible, ActionOptionEffectCompatibility::Incompatible)
@@ -144,7 +143,7 @@ pub(crate) fn resolve(
                     value: opt_value_desc.value.clone(),
                 }),
                 OptionEffect::Simple(effect) => {
-                    match actions_compatible(effect, actions, opt.updater, hardening_opts) {
+                    match actions_compatible(effect, actions, opt.updater) {
                         ActionOptionEffectCompatibility::Compatible => {
                             resolved_opts.push(OptionWithValue {
                                 name: opt.name,
@@ -161,14 +160,8 @@ pub(crate) fn resolve(
                     let OptionValue::List(list) = &opt_value_desc.value else {
                         unreachable!()
                     };
-                    let Some(options) = resolve_list(
-                        opt.name,
-                        list,
-                        effects,
-                        actions,
-                        opt.updater,
-                        hardening_opts,
-                    ) else {
+                    let Some(options) = resolve_list(opt.name, list, effects, actions, opt.updater)
+                    else {
                         continue;
                     };
                     resolved_opts.extend(options);
@@ -211,14 +204,18 @@ mod tests {
     };
 
     fn test_options_standard(names: &[&str]) -> (Vec<OptionDescription>, HardeningOptions) {
-        test_options_standard_within(tempfile::tempdir().unwrap().path(), names)
+        test_options_standard_within(
+            tempfile::tempdir().unwrap().path(),
+            &SystemdVersion::new(254, 0),
+            names,
+        )
     }
 
     fn test_options_standard_within(
         root: &Path,
+        sd_version: &SystemdVersion,
         names: &[&str],
     ) -> (Vec<OptionDescription>, HardeningOptions) {
-        let sd_version = SystemdVersion::new(254, 0);
         let kernel_version = KernelVersion::new(6, 4, 0);
         let hardening_opts = HardeningOptions {
             systemd_options: Some(names.iter().map(|n| (*n).to_owned()).collect()),
@@ -227,7 +224,7 @@ mod tests {
         let sysctl = sysctl::State::none();
         (
             build_options(
-                &sd_version,
+                sd_version,
                 &kernel_version,
                 &sysctl,
                 &systemd::InstanceKind::System,
@@ -410,6 +407,56 @@ mod tests {
     }
 
     #[test]
+    fn resolve_private_tmp_across_commands() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        for (sd_version, value) in [
+            (SystemdVersion::new(254, 0), OptionValue::Boolean(true)),
+            (
+                SystemdVersion::new(257, 0),
+                OptionValue::String("disconnected".into()),
+            ),
+        ] {
+            let (opts, hardening_opts) = test_options_standard_within(
+                tempfile::tempdir().unwrap().path(),
+                &sd_version,
+                &["PrivateTmp"],
+            );
+            let expected = [OptionWithValue {
+                name: "PrivateTmp",
+                value,
+            }];
+            let expected_across = [OptionWithValue {
+                name: "PrivateTmp",
+                value: OptionValue::Boolean(true),
+            }];
+            for access in [
+                ProgramAction::Read("/tmp/data".into()),
+                ProgramAction::Write("/tmp/data".into()),
+                ProgramAction::Exec("/tmp/data".into()),
+                ProgramAction::Remove("/tmp/data".into()),
+                ProgramAction::Create("/tmp/data/file".into()),
+            ] {
+                let mut actions = vec![
+                    ProgramAction::CommandStart,
+                    ProgramAction::Create("/tmp/data".into()),
+                    access,
+                ];
+                assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
+                // Another entry an earlier command created does not count
+                actions.insert(0, ProgramAction::Create("/tmp/other".into()));
+                actions.insert(0, ProgramAction::CommandStart);
+                assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
+                actions.insert(actions.len() - 1, ProgramAction::CommandStart);
+                assert_eq!(resolve(&opts, &actions, &hardening_opts), expected_across);
+                // A creation may open the entry of the earlier command
+                actions.insert(actions.len() - 1, ProgramAction::Create("/tmp/data".into()));
+                assert_eq!(resolve(&opts, &actions, &hardening_opts), expected_across);
+            }
+        }
+    }
+
+    #[test]
     fn resolve_symlinked_mount_paths() {
         let _ = simple_logger::SimpleLogger::new().init();
 
@@ -431,6 +478,7 @@ mod tests {
         }
         let (opts, hardening_opts) = test_options_standard_within(
             root.path(),
+            &SystemdVersion::new(254, 0),
             &[
                 "ProtectHome",
                 "ProtectSystem",
@@ -1309,6 +1357,97 @@ mod tests {
             [
                 "TemporaryFileSystem=/tmp",
                 "BindPaths=-/tmp/dir",
+                "PrivateMounts=true"
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_inaccessible_paths_created_by_other_command() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        for access in [
+            ProgramAction::Read("/tmp/data".into()),
+            ProgramAction::Write("/tmp/data".into()),
+            ProgramAction::Exec("/tmp/data".into()),
+            ProgramAction::Remove("/tmp/data".into()),
+            ProgramAction::Create("/tmp/data/file".into()),
+            ProgramAction::Read("/tmp/data/file".into()),
+        ] {
+            let mut actions = vec![
+                ProgramAction::CommandStart,
+                ProgramAction::Read("/".into()),
+                ProgramAction::Read("/tmp/existing".into()),
+                ProgramAction::Create("/tmp/data".into()),
+                ProgramAction::Create("/tmp/data/file".into()),
+                access,
+            ];
+            assert_eq!(
+                resolve_merged_paths(&["InaccessiblePaths"], &actions),
+                [
+                    "TemporaryFileSystem=/tmp",
+                    "BindReadOnlyPaths=-/tmp/existing",
+                    "PrivateMounts=true"
+                ]
+            );
+            actions.insert(actions.len() - 1, ProgramAction::CommandStart);
+            assert!(resolve_merged_paths(&["InaccessiblePaths"], &actions).is_empty());
+            // A creation may open the entry of the earlier command
+            actions.insert(actions.len() - 1, ProgramAction::Create("/tmp/data".into()));
+            assert!(resolve_merged_paths(&["InaccessiblePaths"], &actions).is_empty());
+        }
+
+        // An entry read before its creation exists on the host
+        let actions = [
+            ProgramAction::CommandStart,
+            ProgramAction::Read("/".into()),
+            ProgramAction::Read("/tmp/data".into()),
+            ProgramAction::Create("/tmp/data".into()),
+            ProgramAction::CommandStart,
+            ProgramAction::Write("/tmp/data".into()),
+            ProgramAction::Read("/tmp/data".into()),
+        ];
+        assert_eq!(
+            resolve_merged_paths(&["InaccessiblePaths"], &actions),
+            [
+                "TemporaryFileSystem=/tmp",
+                "BindPaths=-/tmp/data",
+                "PrivateMounts=true"
+            ]
+        );
+
+        // A creation elsewhere on the base by an earlier command keeps the host entries
+        let actions = [
+            ProgramAction::CommandStart,
+            ProgramAction::Read("/".into()),
+            ProgramAction::Read("/tmp/existing".into()),
+            ProgramAction::Create("/tmp/unrelated".into()),
+            ProgramAction::CommandStart,
+            ProgramAction::Write("/tmp/existing".into()),
+        ];
+        assert_eq!(
+            resolve_merged_paths(&["InaccessiblePaths"], &actions),
+            [
+                "TemporaryFileSystem=/tmp",
+                "BindPaths=-/tmp/existing",
+                "PrivateMounts=true"
+            ]
+        );
+
+        // An entry created in an existing directory is on the host
+        let actions = [
+            ProgramAction::CommandStart,
+            ProgramAction::Read("/".into()),
+            ProgramAction::Create("/var/lib/app/data".into()),
+            ProgramAction::CommandStart,
+            ProgramAction::Read("/var/lib/app/data".into()),
+            ProgramAction::Remove("/var/lib/app/data".into()),
+        ];
+        assert_eq!(
+            resolve_merged_paths(&["InaccessiblePaths"], &actions),
+            [
+                "TemporaryFileSystem=/var:ro",
+                "BindPaths=-/var/lib/app",
                 "PrivateMounts=true"
             ]
         );
