@@ -23,7 +23,7 @@ use crate::{
             DeniableAction, DenySyscalls, EmptyPathDescription, ListMode, OptionContext,
             OptionEffect, OptionUpdater, OptionValue, OptionValueDescription, OptionValueEffect,
             OptionWithValue, PathDescription, PathMount, SYSCALL_CLASSES, action_path_exception,
-            common_ancestor, merge_similar_paths,
+            common_ancestor, path_merge::drop_descendant_paths,
         },
     },
 };
@@ -67,7 +67,7 @@ impl OptionSpec for ProtectSystem {
         ]
         .map(|p| ctx.mount_path(p));
         // A path below another one gets no mount of its own
-        let mut protect_system_yes_nowrite: Vec<_> = merge_similar_paths(&yes_paths, None)
+        let mut protect_system_yes_nowrite: Vec<_> = drop_descendant_paths(&yes_paths)
             .into_iter()
             .map(|p| OptionValueEffect::DenyWrite(PathDescription::base(p)))
             .collect();
@@ -631,8 +631,8 @@ impl OptionUpdater for ReadOnlyPaths {
         }
     }
 
-    fn options(&self, new_effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
-        match new_effect {
+    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
+        match effect {
             OptionValueEffect::DenyWrite(PathDescription::Base { base, exceptions }) => {
                 vec![
                     OptionWithValue {
@@ -647,7 +647,7 @@ impl OptionUpdater for ReadOnlyPaths {
                     OptionWithValue {
                         name: "ReadWritePaths",
                         value: OptionValue::path_list(
-                            merge_similar_paths(exceptions, None)
+                            drop_descendant_paths(exceptions)
                                 .iter()
                                 .filter_map(|p| p.to_str().map(ToOwned::to_owned))
                                 .collect(),
@@ -752,88 +752,63 @@ impl OptionUpdater for InaccessiblePaths {
         action: &ProgramAction,
         _opts: &HardeningOptions,
     ) -> Option<OptionValueEffect> {
+        let (action_path, action_ro) = match action {
+            ProgramAction::Read(action_path) | ProgramAction::Exec(action_path) => {
+                (action_path.to_owned(), true)
+            }
+            ProgramAction::Write(action_path) => (action_path.to_owned(), false),
+            ProgramAction::Create(action_path)
+            | ProgramAction::Remove(action_path)
+            | ProgramAction::RequireNoMountWithin(action_path) => {
+                (action_path.parent().map(Path::to_path_buf)?, false)
+            }
+            ProgramAction::RequireSameMount(path1, path2) => {
+                (common_ancestor(path1, path2)?, false)
+            }
+            _ => return None,
+        };
+        let mut empty_paths = match cur_effect {
+            OptionValueEffect::RemovePath(PathDescription::Base { base, exceptions }) => {
+                // This will be reached only when first transforming an initial InaccessiblePaths option (RemovePath) into
+                // less restrictive EmptyPath + exceptions
+                assert!(exceptions.is_empty());
+                EmptyPathDescription::base_ro(base)
+            }
+            OptionValueEffect::EmptyPath(empty_paths) => empty_paths.to_owned(),
+            _ => return None,
+        };
+        let new_exception_path = action_path_exception(action_path);
+        if matches!(cur_effect, OptionValueEffect::EmptyPath(_))
+            && matches!(action, ProgramAction::Create(_))
+            && new_exception_path == empty_paths.base
         {
-            let (action_path, action_ro) = match action {
-                ProgramAction::Read(action_path) | ProgramAction::Exec(action_path) => {
-                    (action_path.to_owned(), true)
-                }
-                ProgramAction::Write(action_path) => (action_path.to_owned(), false),
-                ProgramAction::Create(action_path)
-                | ProgramAction::Remove(action_path)
-                | ProgramAction::RequireNoMountWithin(action_path) => {
-                    (action_path.parent().map(Path::to_path_buf)?, false)
-                }
-                ProgramAction::RequireSameMount(path1, path2) => {
-                    (common_ancestor(path1, path2)?, false)
-                }
-                _ => return None,
-            };
-            match cur_effect {
-                OptionValueEffect::RemovePath(PathDescription::Base { base, exceptions }) => {
-                    // This will be reached only when first transforming an initial InaccessiblePaths option (RemovePath) into
-                    // less restrictive EmptyPaths + exceptions
-                    assert!(exceptions.is_empty());
-                    let new_exception_path = action_path_exception(action_path);
-                    if base.starts_with(&new_exception_path) {
-                        return None;
-                    }
-                    let (exceptions_ro, exceptions_rw) = if action_ro {
-                        (vec![new_exception_path], vec![])
-                    } else {
-                        (vec![], vec![new_exception_path])
-                    };
-                    Some(OptionValueEffect::EmptyPath(EmptyPathDescription {
-                        base: base.to_owned(),
-                        base_ro: true,
-                        exceptions_ro,
-                        exceptions_rw,
-                    }))
-                }
-                OptionValueEffect::EmptyPath(EmptyPathDescription {
-                    base,
-                    base_ro,
-                    exceptions_ro,
-                    exceptions_rw,
-                }) => {
-                    let mut new_exceptions_ro =
-                        Vec::with_capacity(exceptions_ro.len() + usize::from(action_ro));
-                    new_exceptions_ro.extend(exceptions_ro.iter().cloned());
-                    let mut new_exceptions_rw =
-                        Vec::with_capacity(exceptions_rw.len() + usize::from(!action_ro));
-                    new_exceptions_rw.extend(exceptions_rw.iter().cloned());
-                    let mut base_ro = *base_ro;
-                    let new_exception_path = action_path_exception(action_path);
-                    if matches!(action, ProgramAction::Create(_)) && new_exception_path == *base {
-                        base_ro = false;
-                    } else {
-                        if base.starts_with(&new_exception_path) {
-                            return None;
-                        }
-                        if action_ro {
-                            new_exceptions_ro.push(new_exception_path);
-                        } else {
-                            // Exceptions below the new one are redundant
-                            new_exceptions_rw.retain(|e| !e.starts_with(&new_exception_path));
-                            new_exceptions_rw.push(new_exception_path);
-                        }
-                    }
-                    // Remove exceptions in ro list if in rw
-                    new_exceptions_ro
-                        .retain(|ero| !new_exceptions_rw.iter().any(|erw| ero.starts_with(erw)));
-                    Some(OptionValueEffect::EmptyPath(EmptyPathDescription {
-                        base: base.to_owned(),
-                        base_ro,
-                        exceptions_ro: new_exceptions_ro,
-                        exceptions_rw: new_exceptions_rw,
-                    }))
-                }
-                _ => None,
+            empty_paths.base_ro = false;
+        } else {
+            if empty_paths.base.starts_with(&new_exception_path) {
+                return None;
+            }
+            if action_ro {
+                empty_paths.exceptions_ro.push(new_exception_path);
+            } else {
+                // Exceptions below the new one are redundant
+                empty_paths
+                    .exceptions_rw
+                    .retain(|e| !e.starts_with(&new_exception_path));
+                empty_paths.exceptions_rw.push(new_exception_path);
             }
         }
+        // Remove the read-only exceptions at or below a writable one
+        empty_paths.exceptions_ro.retain(|ero| {
+            !empty_paths
+                .exceptions_rw
+                .iter()
+                .any(|erw| ero.starts_with(erw))
+        });
+        Some(OptionValueEffect::EmptyPath(empty_paths))
     }
 
-    fn options(&self, new_effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
-        match new_effect {
+    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
+        match effect {
             OptionValueEffect::EmptyPath(EmptyPathDescription {
                 base,
                 base_ro,
@@ -859,7 +834,7 @@ impl OptionUpdater for InaccessiblePaths {
                                 paths: Some(if *base_ro { PathMount::ReadOnly } else { PathMount::Writable }),
                             })),
                 });
-                let merged_exceptions_ro: Vec<_> = merge_similar_paths(exceptions_ro, None)
+                let merged_exceptions_ro: Vec<_> = drop_descendant_paths(exceptions_ro)
                     .into_iter()
                     .filter_map(|p| p.to_str().map(ToOwned::to_owned))
                     .collect();
@@ -873,7 +848,7 @@ impl OptionUpdater for InaccessiblePaths {
                         ),
                     });
                 }
-                let merged_exceptions_rw: Vec<_> = merge_similar_paths(exceptions_rw, None)
+                let merged_exceptions_rw: Vec<_> = drop_descendant_paths(exceptions_rw)
                     .into_iter()
                     .filter_map(|p| p.to_str().map(ToOwned::to_owned))
                     .collect();
@@ -979,8 +954,8 @@ impl OptionUpdater for NoExecPaths {
         }
     }
 
-    fn options(&self, new_effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
-        match new_effect {
+    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
+        match effect {
             OptionValueEffect::DenyExec(PathDescription::Base { base, exceptions }) => {
                 vec![
                     OptionWithValue {
@@ -995,7 +970,7 @@ impl OptionUpdater for NoExecPaths {
                     OptionWithValue {
                         name: "ExecPaths",
                         value: OptionValue::path_list(
-                            merge_similar_paths(exceptions, None)
+                            drop_descendant_paths(exceptions)
                                 .iter()
                                 .filter_map(|p| p.to_str().map(ToOwned::to_owned))
                                 .collect(),
@@ -1191,25 +1166,23 @@ impl OptionUpdater for SocketBindDeny {
         ))
     }
 
-    fn options(&self, new_effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
-        let (af, proto, local_port) = if let OptionValueEffect::DenyAction(
-            DeniableAction::NetworkActivity(na),
-        ) = new_effect
-        {
-            if let NetworkActivity {
-                af: SetSpecifier::One(af),
-                proto: SetSpecifier::One(proto),
-                local_port,
-                ..
-            } = na.as_ref()
-            {
-                (af, proto, local_port)
+    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
+        let (af, proto, local_port) =
+            if let OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(na)) = effect {
+                if let NetworkActivity {
+                    af: SetSpecifier::One(af),
+                    proto: SetSpecifier::One(proto),
+                    local_port,
+                    ..
+                } = na.as_ref()
+                {
+                    (af, proto, local_port)
+                } else {
+                    unreachable!()
+                }
             } else {
-                unreachable!()
-            }
-        } else {
-            unreachable!();
-        };
+                unreachable!();
+            };
         let Some((_, af)) = BIND_RULE_FAMILIES.iter().find(|(f, _)| f == af) else {
             unreachable!()
         };
@@ -1312,8 +1285,8 @@ impl OptionUpdater for IpAddressDeny {
         ))
     }
 
-    fn options(&self, new_effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
-        match new_effect {
+    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
+        match effect {
             OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(na)) => {
                 let NetworkActivity { address, .. } = na.as_ref();
                 vec![

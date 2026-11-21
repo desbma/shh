@@ -1,201 +1,41 @@
 //! Resolver code that finds options compatible with program actions
 
-use std::{
-    collections::HashSet,
-    num::NonZeroUsize,
-    path::{Path, PathBuf},
-};
+use std::borrow::Cow;
 
 use itertools::Itertools as _;
 
 use super::{
     ListOptionValue,
-    options::{MergeConstraints, OptionUpdater, PathMount, merge_similar_paths},
+    options::{OptionUpdater, merge_option_paths},
 };
 use crate::{
     cl::HardeningOptions,
-    strace::SyscallName,
     summarize::ProgramAction,
     systemd::options::{
         ListMode, OptionDescription, OptionEffect, OptionValue, OptionValueEffect, OptionWithValue,
     },
 };
 
-impl OptionValueEffect {
-    /// Check if a single (non-`Multiple`) effect is compatible with an action
-    fn is_compatible_with(&self, action: &ProgramAction, prev_actions: &[ProgramAction]) -> bool {
-        match self {
-            OptionValueEffect::DenyAction(denied) => !denied.denies(action),
-            OptionValueEffect::DenyWrite(ro_paths) => match action {
-                ProgramAction::Write(path_action) | ProgramAction::Create(path_action) => {
-                    !ro_paths.matches(path_action)
-                }
-                // Removal also writes to the parent directory
-                ProgramAction::Remove(path_action) => {
-                    !ro_paths.matches(path_action)
-                        && path_action
-                            .parent()
-                            .is_none_or(|pap| !ro_paths.matches(pap))
-                }
-                ProgramAction::RequireSameMount(a, b) => !ro_paths.splits_mount(a, b),
-                ProgramAction::RequireNoMountWithin(path) => !ro_paths.mounts_within(path),
-                _ => true,
-            },
-            OptionValueEffect::DenyExec(noexec_paths) => match action {
-                ProgramAction::Exec(path_action) => !noexec_paths.matches(path_action),
-                ProgramAction::RequireSameMount(a, b) => !noexec_paths.splits_mount(a, b),
-                ProgramAction::RequireNoMountWithin(path) => !noexec_paths.mounts_within(path),
-                _ => true,
-            },
-            OptionValueEffect::EmptyPath(empty_paths) => {
-                // A path created on the empty base, outside the exceptions mounting existing host entries
-                let created = |path: &Path| {
-                    empty_paths.matches(path, true)
-                        && prev_actions.contains(&ProgramAction::Create(path.to_owned()))
-                };
-                match action {
-                    ProgramAction::Read(path_action) | ProgramAction::Exec(path_action) => {
-                        !empty_paths.matches(path_action, true) || created(path_action)
-                    }
-                    ProgramAction::Write(path_action) => {
-                        !empty_paths.matches(path_action, false)
-                            || created(path_action)
-                            // The writable base itself exists, empty
-                            || (!empty_paths.base_ro && *path_action == empty_paths.base)
-                    }
-                    ProgramAction::Remove(path_action) => {
-                        (!empty_paths.matches(path_action, false)
-                            && path_action
-                                .parent()
-                                .is_none_or(|pap| !empty_paths.matches(pap, false)))
-                            || created(path_action)
-                    }
-                    ProgramAction::Create(path_action) => {
-                        !empty_paths.matches(path_action, false)
-                            || (!empty_paths.base_ro
-                                && path_action
-                                    .parent()
-                                    .is_some_and(|pap| pap == empty_paths.base || created(pap)))
-                    }
-                    ProgramAction::RequireSameMount(a, b) => !empty_paths.splits_mount(a, b),
-                    ProgramAction::RequireNoMountWithin(path) => !empty_paths.mounts_within(path),
-                    _ => true,
-                }
-            }
-            OptionValueEffect::RemovePath(removed_paths) => match action {
-                ProgramAction::Read(path_action)
-                | ProgramAction::Write(path_action)
-                | ProgramAction::Exec(path_action)
-                | ProgramAction::Create(path_action)
-                | ProgramAction::Remove(path_action) => !removed_paths.matches(path_action),
-                ProgramAction::RequireSameMount(a, b) => !removed_paths.splits_mount(a, b),
-                ProgramAction::RequireNoMountWithin(path) => !removed_paths.mounts_within(path),
-                _ => true,
-            },
-            OptionValueEffect::DenySyscalls(denied) => {
-                if let ProgramAction::Syscalls(syscalls) = action {
-                    let denied_syscalls = denied.syscalls();
-                    let syscalls = syscalls.iter().map(SyscallName::as_str).collect();
-                    denied_syscalls.intersection(&syscalls).next().is_none()
-                } else {
-                    true
-                }
-            }
-            OptionValueEffect::Multiple(_) => {
-                unreachable!()
-            }
-        }
-    }
-
-    fn compatible(
-        &self,
-        action: &ProgramAction,
-        prev_actions: &[ProgramAction],
-        updater: Option<&dyn OptionUpdater>,
-        hardening_opts: &HardeningOptions,
-    ) -> ActionOptionEffectCompatibility {
-        if self
-            .iter()
-            .all(|e| e.is_compatible_with(action, prev_actions))
-        {
-            return ActionOptionEffectCompatibility::Compatible;
-        }
-
-        let Some(updater) = updater else {
-            return ActionOptionEffectCompatibility::Incompatible;
-        };
-
-        let mut changed_opt_desc = None;
-        for subeff in self.iter() {
-            let newopt_desc = if subeff.is_compatible_with(action, prev_actions) {
-                ChangedOptionValueDescription {
-                    new_options: updater.options(subeff),
-                    effect: subeff.to_owned(),
-                }
-            } else if let Some(new_subeff) = updater.effect(subeff, action, hardening_opts) {
-                ChangedOptionValueDescription {
-                    new_options: updater.options(&new_subeff),
-                    effect: new_subeff,
-                }
-            } else {
-                return ActionOptionEffectCompatibility::Incompatible;
-            };
-            changed_opt_desc = Some(changed_opt_desc.map_or_else(
-                || newopt_desc.clone(),
-                |mut prev: ChangedOptionValueDescription| {
-                    prev.merge(&newopt_desc);
-                    prev
-                },
-            ));
-        }
-        changed_opt_desc.map_or(ActionOptionEffectCompatibility::Incompatible, |o| {
-            ActionOptionEffectCompatibility::CompatibleIfChanged(o.into())
-        })
-    }
-}
-
-/// A systemd option value and its effect, altered from original
-#[derive(Debug, Clone)]
-pub(crate) struct ChangedOptionValueDescription {
-    pub new_options: Vec<OptionWithValue<&'static str>>,
-    pub effect: OptionValueEffect,
-}
-
-impl ChangedOptionValueDescription {
-    fn merge(&mut self, other: &Self) {
-        let mut to_append = Vec::with_capacity(other.new_options.len());
-        for ooption in &other.new_options {
-            let mut handled = false;
-            for option in &mut self.new_options {
-                handled = option.merge(ooption);
-                if handled {
-                    break;
-                }
-            }
-            if !handled {
-                to_append.push(ooption.clone());
-            }
-        }
-        self.new_options.append(&mut to_append);
-        self.effect.merge(&other.effect);
-    }
-}
-
-/// How compatible is an action with an option effect?
-pub(crate) enum ActionOptionEffectCompatibility {
+/// How compatible are program actions with an option effect?
+enum ActionOptionEffectCompatibility {
     Compatible,
-    CompatibleIfChanged(Box<ChangedOptionValueDescription>),
+    /// Compatible once the option is replaced by these options
+    CompatibleIfChanged(Vec<OptionWithValue<&'static str>>),
     Incompatible,
 }
 
-impl From<bool> for ActionOptionEffectCompatibility {
-    fn from(value: bool) -> Self {
-        if value {
-            Self::Compatible
-        } else {
-            Self::Incompatible
+/// Merge options into a list, appending those no option of the list absorbs
+fn merge_options(
+    options: &mut Vec<OptionWithValue<&'static str>>,
+    others: Vec<OptionWithValue<&'static str>>,
+) {
+    let mut to_append = Vec::with_capacity(others.len());
+    for other in others {
+        if !options.iter_mut().any(|option| option.merge(&other)) {
+            to_append.push(other);
         }
     }
+    options.append(&mut to_append);
 }
 
 fn actions_compatible(
@@ -204,64 +44,59 @@ fn actions_compatible(
     updater: Option<&dyn OptionUpdater>,
     hardening_opts: &HardeningOptions,
 ) -> ActionOptionEffectCompatibility {
-    let mut changed_desc: Option<Box<ChangedOptionValueDescription>> = None;
-    let mut start = 0;
-    loop {
-        let mut changed = false;
-        for i in start..actions.len() {
-            let cur_eff = changed_desc.as_ref().map_or(eff, |d| &d.effect);
-            #[expect(clippy::unwrap_used, clippy::indexing_slicing)]
-            let (cur_action, previous_actions) = actions[..=i].split_last().unwrap();
-            match cur_eff.compatible(cur_action, previous_actions, updater, hardening_opts) {
-                ActionOptionEffectCompatibility::Compatible => {}
-                ActionOptionEffectCompatibility::CompatibleIfChanged(new_desc) => {
-                    log::debug!(
-                        "Option effect {:?} is incompatible with {:?}, changing effect to {:?}",
-                        cur_eff,
-                        cur_action,
-                        new_desc.effect
-                    );
-                    changed_desc = Some(new_desc);
-                    changed = true;
+    let mut subeffs: Vec<Cow<'_, OptionValueEffect>> = eff.iter().map(Cow::Borrowed).collect();
+    for subeff in &mut subeffs {
+        loop {
+            let mut changed = false;
+            for (i, action) in actions.iter().enumerate() {
+                if subeff.is_compatible_with(action, actions.split_at(i).0) {
+                    continue;
                 }
-                ActionOptionEffectCompatibility::Incompatible => {
-                    log::debug!("Option effect {cur_eff:?} is incompatible with {cur_action:?}");
+                let Some(new_subeff) =
+                    updater.and_then(|updater| updater.effect(subeff, action, hardening_opts))
+                else {
+                    log::debug!("Option effect {subeff:?} is incompatible with {action:?}");
                     return ActionOptionEffectCompatibility::Incompatible;
-                }
+                };
+                log::debug!(
+                    "Option effect {subeff:?} is incompatible with {action:?}, changing effect to {new_subeff:?}"
+                );
+                *subeff = Cow::Owned(new_subeff);
+                changed = true;
             }
-        }
-        // A mount added for an action can break a mount requirement checked before it
-        match actions.iter().position(|a| {
-            matches!(
-                a,
-                ProgramAction::RequireSameMount(..) | ProgramAction::RequireNoMountWithin(_)
-            )
-        }) {
-            Some(first_requirement) if changed => start = first_requirement,
-            _ => break,
+            // A change made for an action can break an action checked before it
+            if !changed {
+                break;
+            }
         }
     }
 
-    if let Some(new_desc) = changed_desc {
-        ActionOptionEffectCompatibility::CompatibleIfChanged(new_desc)
+    if let Some(updater) = updater
+        && subeffs.iter().any(|subeff| matches!(subeff, Cow::Owned(_)))
+    {
+        let mut options = Vec::new();
+        for subeff in &subeffs {
+            merge_options(&mut options, updater.options(subeff));
+        }
+        ActionOptionEffectCompatibility::CompatibleIfChanged(options)
     } else {
         ActionOptionEffectCompatibility::Compatible
     }
 }
 
-fn actions_compatible_list(
+/// Build a filtered list option and its replacements unless filtering leaves a blacklist empty
+fn resolve_list(
     opt_name: &'static str,
     list: &ListOptionValue,
     effects: &[OptionValueEffect],
     actions: &[ProgramAction],
     updater: Option<&dyn OptionUpdater>,
     hardening_opts: &HardeningOptions,
-) -> ActionOptionEffectCompatibility {
+) -> Option<Vec<OptionWithValue<&'static str>>> {
     debug_assert_eq!(list.values.len(), effects.len());
-    let mut changed_desc: Option<Box<ChangedOptionValueDescription>> = None;
+    let mut changed_options = Vec::new();
     let mut enabled_list_vals = Vec::new();
-    let mut enabled_list_val_effects = Vec::new();
-    for (list_val, list_val_eff) in list.values.iter().zip(effects.to_vec().iter_mut()) {
+    for (list_val, list_val_eff) in list.values.iter().zip(effects) {
         let compatible = actions_compatible(list_val_eff, actions, updater, hardening_opts);
         let enable_opt_val = match list.mode {
             ListMode::WhiteList => {
@@ -269,12 +104,8 @@ fn actions_compatible_list(
             }
             ListMode::BlackList => match compatible {
                 ActionOptionEffectCompatibility::Compatible => true,
-                ActionOptionEffectCompatibility::CompatibleIfChanged(new_desc) => {
-                    if let Some(changed_desc) = changed_desc.as_mut() {
-                        changed_desc.merge(&new_desc);
-                    } else {
-                        changed_desc = Some(new_desc);
-                    }
+                ActionOptionEffectCompatibility::CompatibleIfChanged(new_options) => {
+                    merge_options(&mut changed_options, new_options);
                     false
                 }
                 ActionOptionEffectCompatibility::Incompatible => false,
@@ -282,77 +113,20 @@ fn actions_compatible_list(
         };
         if enable_opt_val {
             enabled_list_vals.push(list_val.to_owned());
-            enabled_list_val_effects.push(list_val_eff.to_owned());
         }
     }
     if enabled_list_vals.is_empty() && matches!(list.mode, ListMode::BlackList) {
-        return ActionOptionEffectCompatibility::Incompatible;
+        return None;
     }
-    if list.values != enabled_list_vals || changed_desc.is_some() {
-        // Rebuild option with changed list
-        let mut new_list_desc = Box::new(ChangedOptionValueDescription {
-            new_options: vec![OptionWithValue {
-                name: opt_name,
-                value: OptionValue::List(Box::new(ListOptionValue {
-                    values: enabled_list_vals,
-                    ..list.to_owned()
-                })),
-            }],
-            effect: OptionValueEffect::Multiple(enabled_list_val_effects),
-        });
-        if let Some(changed_desc) = changed_desc.as_mut() {
-            new_list_desc.merge(changed_desc);
-            *changed_desc = new_list_desc;
-        } else {
-            changed_desc = Some(new_list_desc);
-        }
-    }
-    if let Some(changed_desc) = changed_desc {
-        ActionOptionEffectCompatibility::CompatibleIfChanged(changed_desc)
-    } else {
-        ActionOptionEffectCompatibility::Compatible
-    }
-}
-
-/// Collect the values of the path lists with a given mount
-fn mount_paths(opts: &[OptionWithValue<&'static str>], mount: PathMount) -> HashSet<PathBuf> {
-    opts.iter()
-        .filter_map(|o| match &o.value {
-            OptionValue::List(list) if list.paths == Some(mount) => Some(&list.values),
-            _ => None,
-        })
-        .flatten()
-        .map(PathBuf::from)
-        .collect()
-}
-
-/// Merge similar paths in the lists with a given mount, never into a forbidden path
-fn merge_mount_paths(
-    opts: &mut [OptionWithValue<&'static str>],
-    mount: PathMount,
-    threshold: NonZeroUsize,
-    forbidden: &HashSet<PathBuf>,
-) {
-    for option in opts {
-        if let OptionValue::List(list) = &mut option.value
-            && list.paths == Some(mount)
-        {
-            list.values = merge_similar_paths(
-                list.values
-                    .iter()
-                    .map(PathBuf::from)
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-                Some(MergeConstraints {
-                    threshold,
-                    forbidden,
-                }),
-            )
-            .into_iter()
-            .filter_map(|p| p.to_str().map(ToOwned::to_owned))
-            .collect();
-        }
-    }
+    let mut options = vec![OptionWithValue {
+        name: opt_name,
+        value: OptionValue::List(Box::new(ListOptionValue {
+            values: enabled_list_vals,
+            ..list.to_owned()
+        })),
+    }];
+    merge_options(&mut options, changed_options);
+    Some(options)
 }
 
 pub(crate) fn resolve(
@@ -360,133 +134,54 @@ pub(crate) fn resolve(
     actions: &[ProgramAction],
     hardening_opts: &HardeningOptions,
 ) -> Vec<OptionWithValue<&'static str>> {
-    // Mount requirements are checked once all other actions have set the mounts
-    let mut actions = actions.to_vec();
-    actions.sort_by_key(|a| {
-        matches!(
-            a,
-            ProgramAction::RequireSameMount(..) | ProgramAction::RequireNoMountWithin(_)
-        )
-    });
-
     let mut resolved_opts = Vec::new();
     for opt in opts {
-        // Options are in the less to most restrictive order,
-        // so for non cumulative options, iterate from the end
+        // Try candidate values from most to least restrictive
         for opt_value_desc in opt.possible_values.iter().rev() {
             match &opt_value_desc.desc {
-                OptionEffect::None => {
-                    resolved_opts.push(OptionWithValue {
-                        name: opt.name,
-                        value: opt_value_desc.value.clone(),
-                    });
-                    break;
-                }
+                OptionEffect::None => resolved_opts.push(OptionWithValue {
+                    name: opt.name,
+                    value: opt_value_desc.value.clone(),
+                }),
                 OptionEffect::Simple(effect) => {
-                    match actions_compatible(effect, &actions, opt.updater, hardening_opts) {
+                    match actions_compatible(effect, actions, opt.updater, hardening_opts) {
                         ActionOptionEffectCompatibility::Compatible => {
                             resolved_opts.push(OptionWithValue {
                                 name: opt.name,
                                 value: opt_value_desc.value.clone(),
                             });
-                            break;
                         }
-                        ActionOptionEffectCompatibility::CompatibleIfChanged(opt_new_desc) => {
-                            resolved_opts.extend(opt_new_desc.new_options);
-                            break;
+                        ActionOptionEffectCompatibility::CompatibleIfChanged(options) => {
+                            resolved_opts.extend(options);
                         }
-                        ActionOptionEffectCompatibility::Incompatible => {}
+                        ActionOptionEffectCompatibility::Incompatible => continue,
                     }
                 }
-                OptionEffect::Cumulative(effects) => match &opt_value_desc.value {
-                    OptionValue::List(lv) => {
-                        match actions_compatible_list(
-                            opt.name,
-                            lv,
-                            effects,
-                            &actions,
-                            opt.updater,
-                            hardening_opts,
-                        ) {
-                            ActionOptionEffectCompatibility::Compatible => {
-                                resolved_opts.push(OptionWithValue {
-                                    name: opt.name,
-                                    value: opt_value_desc.value.clone(),
-                                });
-                                break;
-                            }
-                            ActionOptionEffectCompatibility::CompatibleIfChanged(opt_new_desc) => {
-                                resolved_opts.extend(opt_new_desc.new_options);
-                                break;
-                            }
-                            ActionOptionEffectCompatibility::Incompatible => {}
-                        }
-                    }
-                    _ => unreachable!(),
-                },
+                OptionEffect::Cumulative(effects) => {
+                    let OptionValue::List(list) = &opt_value_desc.value else {
+                        unreachable!()
+                    };
+                    let Some(options) = resolve_list(
+                        opt.name,
+                        list,
+                        effects,
+                        actions,
+                        opt.updater,
+                        hardening_opts,
+                    ) else {
+                        continue;
+                    };
+                    resolved_opts.extend(options);
+                }
             }
+            break;
         }
     }
 
-    // Merge paths in compatible options, post option merging.
-    // A path is read-only when a read-only path sits between it and its closest writable ancestor (both included),
-    // so writable paths are merged first, never into the ancestors of a read-only path with a writable path below,
-    // then read-only paths, never between a writable path and its closest merged writable ancestor.
-    // No merge result may separate paths that need the same mount.
-    // Note: this can still simplify paths to a point where that negates another option of the same mount kind, for
-    // example:
-    // TemporaryFileSystem=/dev:ro
-    // BindReadOnlyPaths=/dev
-    let threshold = hardening_opts.merge_paths_threshold;
-    let split_paths: HashSet<PathBuf> = actions
-        .iter()
-        .filter_map(|a| match a {
-            ProgramAction::RequireSameMount(path1, path2) => Some((path1, path2)),
-            _ => None,
-        })
-        .flat_map(|(path1, path2)| {
-            path1
-                .ancestors()
-                .chain(path2.ancestors())
-                .filter(|p| path1.starts_with(p) != path2.starts_with(p))
-                .map(Path::to_path_buf)
-        })
-        .collect();
-    let ro_paths = mount_paths(&resolved_opts, PathMount::ReadOnly);
-    let rw_paths = mount_paths(&resolved_opts, PathMount::Writable);
-    let rw_forbidden = ro_paths
-        .iter()
-        .filter(|ro| rw_paths.iter().any(|rw| rw.starts_with(ro)))
-        .flat_map(|ro| ro.ancestors().map(Path::to_path_buf))
-        .chain(split_paths.iter().cloned())
-        .collect();
-    merge_mount_paths(
+    merge_option_paths(
         &mut resolved_opts,
-        PathMount::Writable,
-        threshold,
-        &rw_forbidden,
-    );
-    let merged_rw_paths = mount_paths(&resolved_opts, PathMount::Writable);
-    let ro_forbidden = rw_paths
-        .iter()
-        .flat_map(|rw| {
-            rw.ancestors()
-                .take_while_inclusive(|p| !merged_rw_paths.contains(*p))
-                .map(Path::to_path_buf)
-        })
-        .chain(split_paths.iter().cloned())
-        .collect();
-    merge_mount_paths(
-        &mut resolved_opts,
-        PathMount::ReadOnly,
-        threshold,
-        &ro_forbidden,
-    );
-    merge_mount_paths(
-        &mut resolved_opts,
-        PathMount::Other,
-        threshold,
-        &split_paths,
+        actions,
+        hardening_opts.merge_paths_threshold,
     );
 
     // Deduplicate
@@ -496,7 +191,14 @@ pub(crate) fn resolve(
 #[expect(clippy::shadow_unrelated)]
 #[cfg(test)]
 mod tests {
-    use std::{fs, net::IpAddr, num::NonZeroUsize, os::unix, slice};
+    use std::{
+        fs,
+        net::IpAddr,
+        num::NonZeroUsize,
+        os::unix,
+        path::{Path, PathBuf},
+        slice,
+    };
 
     use super::*;
     use crate::{
@@ -700,6 +402,8 @@ mod tests {
             ProgramAction::Remove("/tmp/data".into()),
         ] {
             assert!(resolve(&opts, slice::from_ref(&action), &hardening_opts).is_empty());
+            let actions = [action.clone(), ProgramAction::Create("/tmp/data".into())];
+            assert!(resolve(&opts, &actions, &hardening_opts).is_empty());
             let actions = [ProgramAction::Create("/tmp/data".into()), action];
             assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
         }
@@ -1206,20 +910,16 @@ mod tests {
 
         let actions = vec![ProgramAction::Read("/".into())];
         let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 1);
-        assert!(candidates[0].to_string().starts_with("InaccessiblePaths="));
+        assert_eq!(
+            candidates,
+            [OptionWithValue {
+                name: "InaccessiblePaths",
+                value: opts[0].possible_values[0].value.clone(),
+            }]
+        );
         let OptionValue::List(opt_list) = &candidates[0].value else {
             panic!();
         };
-        assert!(opt_list.values.contains(&"/boot".to_owned()));
-        assert!(opt_list.values.contains(&"/dev".to_owned()));
-        assert!(opt_list.values.contains(&"/etc".to_owned()));
-        assert!(opt_list.values.contains(&"/home".to_owned()));
-        assert!(opt_list.values.contains(&"/root".to_owned()));
-        assert!(opt_list.values.contains(&"/sys".to_owned()));
-        assert!(opt_list.values.contains(&"/tmp".to_owned()));
-        assert!(opt_list.values.contains(&"/usr".to_owned()));
-        assert!(opt_list.values.contains(&"/var".to_owned()));
         assert!(!opt_list.values.contains(&"/proc".to_owned()));
         assert!(!opt_list.values.contains(&"/run".to_owned()));
 

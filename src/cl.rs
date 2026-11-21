@@ -46,7 +46,7 @@ pub(crate) struct HardeningOptions {
     #[arg(short = 'w', long, default_value_t)]
     pub filesystem_whitelisting: bool,
     /// When using whitelist-based filesystem hardening, if path whitelist is longer than this value,
-    /// try to merge paths with the same parent
+    /// try to merge paths into common ancestors
     #[arg(long, default_value = "5")]
     pub merge_paths_threshold: NonZeroUsize,
     /// Disable all systemd options except these (case sensitive).
