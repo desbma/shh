@@ -8,9 +8,7 @@ mod service;
 mod version;
 
 pub(crate) use journal::JournalCursor;
-pub(crate) use options::{
-    ListOptionValue, OptionDescription, SocketFamily, SocketProtocol, build_options,
-};
+pub(crate) use options::{ListOptionValue, OptionDescription, build_options};
 pub(crate) use resolver::resolve;
 pub(crate) use service::Service;
 pub(crate) use version::{KernelVersion, SystemdVersion};

@@ -10,10 +10,12 @@ use crate::{
     strace::{Expression, IntegerExpression, IntegerExpressionValue, NamedSymbol, Syscall},
     summarize::{
         ProgramState,
-        action::{NetworkActivity, NetworkActivityKind, ProgramAction, SetSpecifier},
+        action::{
+            NetworkActivity, NetworkActivityKind, ProgramAction, SetSpecifier, SocketFamily,
+            SocketProtocol,
+        },
         fd::{SocketAfInfo, SocketInfo},
     },
-    systemd::{SocketFamily, SocketProtocol},
 };
 
 /// Handler for socket syscall
@@ -39,9 +41,7 @@ impl SyscallHandler for SocketHandler {
                 ..
             }) => af_name
         );
-        let af: SocketFamily = af_name
-            .parse()
-            .map_err(|()| err_value!(af_name, &str => SocketFamily))?;
+        let Ok(af) = af_name.parse::<SocketFamily>();
 
         let flags =
             unpack_expr!(flags, Expression::Integer(IntegerExpression { value, .. }) => value)
@@ -50,9 +50,7 @@ impl SyscallHandler for SocketHandler {
             .iter()
             .find(|f| f.starts_with("SOCK_"))
             .ok_or_else(|| err_value!(flags, SocketProtocol))?;
-        let proto = proto_flag
-            .parse::<SocketProtocol>()
-            .map_err(|_e| err_value!(proto_flag, &str => SocketProtocol))?;
+        let Ok(proto) = proto_flag.parse::<SocketProtocol>();
         let Some(ret_val) = &sc.ret_val else {
             return Ok(());
         };

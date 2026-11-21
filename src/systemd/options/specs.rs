@@ -10,13 +10,15 @@ use std::{
 };
 
 use itertools::Itertools as _;
-use strum::IntoEnumIterator as _;
 
 use crate::{
     cl::{HardeningMode, HardeningOptions},
-    summarize::{NetworkActivity, NetworkActivityKind, ProgramAction, SetSpecifier},
+    summarize::{
+        NetworkActivity, NetworkActivityKind, ProgramAction, SetSpecifier, SocketFamily,
+        SocketProtocol,
+    },
     systemd::{
-        ListOptionValue, OptionDescription, SocketFamily, SocketProtocol,
+        ListOptionValue, OptionDescription,
         options::{
             DeniableAction, DenySyscalls, EmptyPathDescription, ListMode, OptionContext,
             OptionEffect, OptionUpdater, OptionValue, OptionValueDescription, OptionValueEffect,
@@ -1040,10 +1042,10 @@ impl OptionSpec for RestrictAddressFamilies {
                     ADDRESS_FAMILIES
                         .iter()
                         .map(|af| {
+                            let Ok(af) = af.parse();
                             OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
                                 NetworkActivity {
-                                    #[expect(clippy::unwrap_used)]
-                                    af: SetSpecifier::One(af.parse().unwrap()),
+                                    af: SetSpecifier::One(af),
                                     proto: SetSpecifier::All,
                                     kind: SetSpecifier::All,
                                     local_port: SetSpecifier::All,
@@ -1100,11 +1102,19 @@ impl OptionSpec for PrivateNetwork {
 #[derive(Debug)]
 struct SocketBindDeny;
 
+/// Address families of bind rules, with their names
+const BIND_RULE_FAMILIES: [(SocketFamily, &str); 2] =
+    [(SocketFamily::Ipv4, "ipv4"), (SocketFamily::Ipv6, "ipv6")];
+
+/// Transport protocols of bind rules, with their names
+const BIND_RULE_PROTOCOLS: [(SocketProtocol, &str); 2] =
+    [(SocketProtocol::Tcp, "tcp"), (SocketProtocol::Udp, "udp")];
+
 impl OptionSpec for SocketBindDeny {
     fn build(&'static self, ctx: &OptionContext<'_>) -> OptionDescription {
-        let deny_binds: Vec<_> = SocketFamily::iter()
-            .take(2)
-            .cartesian_product(SocketProtocol::iter().take(2))
+        let deny_binds: Vec<_> = BIND_RULE_FAMILIES
+            .into_iter()
+            .cartesian_product(BIND_RULE_PROTOCOLS)
             .collect();
         OptionDescription {
             name: "SocketBindDeny",
@@ -1112,7 +1122,7 @@ impl OptionSpec for SocketBindDeny {
                 value: OptionValue::List(Box::new(ListOptionValue {
                     values: deny_binds
                         .iter()
-                        .map(|(af, proto)| format!("{af}:{proto}"))
+                        .map(|((_, af), (_, proto))| format!("{af}:{proto}"))
                         .collect(),
                     value_if_empty: None,
                     option_prefix: "",
@@ -1125,7 +1135,7 @@ impl OptionSpec for SocketBindDeny {
                 desc: OptionEffect::Cumulative(
                     deny_binds
                         .into_iter()
-                        .map(|(af, proto)| {
+                        .map(|((af, _), (proto, _))| {
                             OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
                                 NetworkActivity {
                                     af: SetSpecifier::One(af),
@@ -1199,6 +1209,12 @@ impl OptionUpdater for SocketBindDeny {
             }
         } else {
             unreachable!();
+        };
+        let Some((_, af)) = BIND_RULE_FAMILIES.iter().find(|(f, _)| f == af) else {
+            unreachable!()
+        };
+        let Some((_, proto)) = BIND_RULE_PROTOCOLS.iter().find(|(p, _)| p == proto) else {
+            unreachable!()
         };
         let port_exceptions = local_port.excluded_elements();
         let mut opts = Vec::with_capacity(1 + port_exceptions.len());

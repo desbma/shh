@@ -443,64 +443,6 @@ pub(crate) enum DenySyscalls {
     Single(&'static str),
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Eq,
-    PartialEq,
-    strum::EnumIter,
-    strum::Display,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-#[strum(serialize_all = "snake_case")]
-pub(crate) enum SocketFamily {
-    Ipv4,
-    Ipv6,
-    Other(String),
-}
-
-impl FromStr for SocketFamily {
-    type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "AF_INET" => Ok(Self::Ipv4),
-            "AF_INET6" => Ok(Self::Ipv6),
-            _ => Ok(Self::Other(s.to_owned())),
-        }
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Eq,
-    PartialEq,
-    strum::EnumIter,
-    strum::Display,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-#[strum(serialize_all = "snake_case")]
-pub(crate) enum SocketProtocol {
-    Tcp,
-    Udp,
-    Other(String),
-}
-
-impl FromStr for SocketProtocol {
-    type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "SOCK_STREAM" => Ok(Self::Tcp),
-            "SOCK_DGRAM" => Ok(Self::Udp),
-            _ => Ok(Self::Other(s.to_owned())),
-        }
-    }
-}
-
 impl DenySyscalls {
     /// Get denied syscall names
     pub(crate) fn syscalls(&self) -> HashSet<&'static str> {

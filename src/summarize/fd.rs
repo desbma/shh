@@ -4,7 +4,7 @@ use std::{collections::HashMap, os::fd::RawFd};
 
 use nix::libc::pid_t;
 
-use crate::systemd::{SocketFamily, SocketProtocol};
+use crate::summarize::{SocketFamily, SocketProtocol};
 
 /// Address family info for a socket
 #[derive(Debug, Clone)]

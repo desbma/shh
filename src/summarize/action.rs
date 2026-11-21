@@ -2,16 +2,15 @@
 
 use std::{
     collections::HashSet,
+    convert::Infallible,
     fmt::{self, Display},
     net::{IpAddr, Ipv4Addr},
     num::NonZeroU16,
     path::PathBuf,
+    str::FromStr,
 };
 
-use crate::{
-    strace::SyscallName,
-    systemd::{SocketFamily, SocketProtocol},
-};
+use crate::strace::SyscallName;
 
 /// A high level program runtime action
 /// This does *not* map 1-1 with a syscall, and does *not* necessarily respect chronology
@@ -219,5 +218,43 @@ impl From<IpAddr> for NetworkAddress {
 impl Display for NetworkAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum SocketFamily {
+    Ipv4,
+    Ipv6,
+    Other(String),
+}
+
+impl FromStr for SocketFamily {
+    type Err = Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "AF_INET" => Ok(Self::Ipv4),
+            "AF_INET6" => Ok(Self::Ipv6),
+            _ => Ok(Self::Other(s.to_owned())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum SocketProtocol {
+    Tcp,
+    Udp,
+    Other(String),
+}
+
+impl FromStr for SocketProtocol {
+    type Err = Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "SOCK_STREAM" => Ok(Self::Tcp),
+            "SOCK_DGRAM" => Ok(Self::Udp),
+            _ => Ok(Self::Other(s.to_owned())),
+        }
     }
 }

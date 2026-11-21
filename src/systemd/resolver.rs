@@ -501,12 +501,11 @@ mod tests {
     use super::*;
     use crate::{
         cl::HardeningOptions,
-        summarize::{NetworkActivity, NetworkActivityKind, SetSpecifier},
-        sysctl,
-        systemd::{
-            self, KernelVersion, SystemdVersion, build_options,
-            options::{SocketFamily, SocketProtocol},
+        summarize::{
+            NetworkActivity, NetworkActivityKind, SetSpecifier, SocketFamily, SocketProtocol,
         },
+        sysctl,
+        systemd::{self, KernelVersion, SystemdVersion, build_options},
     };
 
     fn test_options_standard(names: &[&str]) -> (Vec<OptionDescription>, HardeningOptions) {

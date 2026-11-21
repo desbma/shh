@@ -23,10 +23,9 @@ use crate::{
         ProgramState,
         action::{
             NetworkActivity, NetworkActivityKind, NetworkAddress, NetworkPort, ProgramAction,
-            SetSpecifier,
+            SetSpecifier, SocketFamily, SocketProtocol,
         },
     },
-    systemd::{SocketFamily, SocketProtocol},
 };
 
 /// Map an address specifier to its IPv4 dual-stack equivalent.
