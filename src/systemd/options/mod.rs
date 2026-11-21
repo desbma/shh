@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    convert::Infallible,
     fmt,
     io::{self, Write},
     iter,
@@ -168,7 +169,7 @@ impl OptionValue {
 }
 
 impl FromStr for OptionValue {
-    type Err = ();
+    type Err = Infallible;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
@@ -534,10 +535,10 @@ impl FromStr for OptionWithValue<String> {
             .split_once('=')
             .ok_or_else(|| anyhow::anyhow!("Missing '=' char in {s:?}"))?;
 
+        let Ok(value) = value.parse();
         Ok(Self {
             name: name.to_owned(),
-            #[expect(clippy::unwrap_used)] // never fails
-            value: value.parse().unwrap(),
+            value,
         })
     }
 }

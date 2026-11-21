@@ -64,8 +64,7 @@ impl HardeningOptions {
             mode: HardeningMode::Standard,
             network_firewalling: false,
             filesystem_whitelisting: false,
-            #[expect(clippy::unwrap_used)]
-            merge_paths_threshold: NonZeroUsize::new(1).unwrap(),
+            merge_paths_threshold: NonZeroUsize::MIN,
             systemd_options: None,
         }
     }
@@ -76,8 +75,7 @@ impl HardeningOptions {
             mode: HardeningMode::Aggressive,
             network_firewalling: true,
             filesystem_whitelisting: true,
-            #[expect(clippy::unwrap_used)]
-            merge_paths_threshold: NonZeroUsize::new(usize::MAX).unwrap(),
+            merge_paths_threshold: NonZeroUsize::MAX,
             systemd_options: None,
         }
     }

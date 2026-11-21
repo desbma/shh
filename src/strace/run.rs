@@ -11,6 +11,7 @@ use std::{
 };
 
 use anyhow::Context as _;
+use nix::sys::stat::Mode;
 
 use crate::strace::{STRACE_BIN, parser::LogParser};
 
@@ -86,9 +87,7 @@ impl Strace {
     }
 
     fn make_pipe(path: &Path) -> io::Result<()> {
-        #[expect(clippy::unwrap_used)]
-        nix::unistd::mkfifo(path, nix::sys::stat::Mode::from_bits(0o600).unwrap())
-            .map_err(Into::into)
+        nix::unistd::mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR).map_err(Into::into)
     }
 
     pub(crate) fn stop(&self) {
