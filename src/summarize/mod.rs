@@ -54,7 +54,6 @@ pub(crate) fn handled_syscall_names() -> HashSet<&'static str> {
 
 pub(crate) fn summarize<I>(
     syscalls: I,
-    env_paths: &[PathBuf],
     mut program_state: ProgramState,
 ) -> anyhow::Result<Vec<ProgramAction>>
 where
@@ -90,9 +89,6 @@ where
 
     // Create single action with all syscalls for efficient handling of seccomp filters
     actions.push(ProgramAction::Syscalls(stats.keys().cloned().collect()));
-
-    // Directories in PATH env var need to be accessible, otherwise systemd errors
-    actions.extend(env_paths.iter().cloned().map(ProgramAction::Read));
 
     // Report stats
     if log::log_enabled!(log::Level::Debug) {

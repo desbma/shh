@@ -368,7 +368,7 @@ mod tests {
             }),
         })))];
         assert_eq!(
-            summarize(syscalls, &[], state).unwrap(),
+            summarize(syscalls, state).unwrap(),
             vec![ProgramAction::Syscalls(
                 ["fstat".into()].into_iter().collect()
             )]

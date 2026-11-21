@@ -161,7 +161,6 @@ mod tests {
     use std::{
         fs::{self, File},
         os::unix::{self, ffi::OsStrExt as _},
-        path::PathBuf,
     };
 
     use super::*;
@@ -283,10 +282,6 @@ mod tests {
     fn relative_rename() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        let env_paths = [
-            PathBuf::from("/path/from/env/1"),
-            PathBuf::from("/path/from/env/2"),
-        ];
         let state = program_state();
 
         let temp_dir_src = tempfile::tempdir().unwrap();
@@ -329,7 +324,7 @@ mod tests {
             }),
         })))];
         assert_eq!(
-            summarize(syscalls, &env_paths, state).unwrap(),
+            summarize(syscalls, state).unwrap(),
             vec![
                 ProgramAction::RequireSameMount(
                     temp_dir_src.path().to_owned(),
@@ -344,8 +339,6 @@ mod tests {
                     temp_dir_dst.path().to_owned()
                 ),
                 ProgramAction::Syscalls(["renameat".into()].into()),
-                ProgramAction::Read("/path/from/env/1".into()),
-                ProgramAction::Read("/path/from/env/2".into()),
             ]
         );
     }
@@ -394,7 +387,7 @@ mod tests {
             buf_expr(new.as_os_str().as_bytes()),
         ];
         assert_eq!(
-            summarize([Ok(syscall("renameat", args))], &[], program_state()).unwrap(),
+            summarize([Ok(syscall("renameat", args))], program_state()).unwrap(),
             vec![
                 ProgramAction::Read(src_dir_link.clone()),
                 ProgramAction::RequireSameMount(src_dir.clone(), temp_dir.path().to_path_buf()),
@@ -426,7 +419,7 @@ mod tests {
             buf_expr(dst.as_os_str().as_bytes()),
         ];
         assert_eq!(
-            summarize([Ok(syscall("renameat", args))], &[], program_state()).unwrap(),
+            summarize([Ok(syscall("renameat", args))], program_state()).unwrap(),
             vec![
                 ProgramAction::Read(src.clone()),
                 ProgramAction::Remove(src.clone()),
@@ -494,7 +487,7 @@ mod tests {
             buf_expr(new.as_os_str().as_bytes()),
         ];
         assert_eq!(
-            summarize([Ok(syscall("renameat", args))], &[], program_state()).unwrap(),
+            summarize([Ok(syscall("renameat", args))], program_state()).unwrap(),
             vec![
                 ProgramAction::Read(alias),
                 ProgramAction::Read(bridge),
@@ -526,7 +519,7 @@ mod tests {
             ("rmdir", vec![buf_expr(b"/var/lib/test")]),
         ] {
             assert_eq!(
-                summarize([Ok(syscall(name, args))], &[], program_state()).unwrap(),
+                summarize([Ok(syscall(name, args))], program_state()).unwrap(),
                 vec![
                     ProgramAction::Remove("/var/lib/test".into()),
                     ProgramAction::RequireSameMount("/var/lib/test".into(), "/var/lib".into()),
@@ -604,7 +597,7 @@ mod tests {
             let same_mount = hard_link
                 .then(|| ProgramAction::RequireSameMount("/src".into(), target_dir.clone()));
             assert_eq!(
-                summarize([Ok(syscall(name, args))], &[], program_state()).unwrap(),
+                summarize([Ok(syscall(name, args))], program_state()).unwrap(),
                 old.into_iter()
                     .chain([
                         ProgramAction::Read(link_dir.clone()),
@@ -677,7 +670,7 @@ mod tests {
                 ProgramAction::Syscalls([name.into()].into()),
             ]);
             assert_eq!(
-                summarize([Ok(syscall(name, args))], &[], program_state()).unwrap(),
+                summarize([Ok(syscall(name, args))], program_state()).unwrap(),
                 expected
             );
         }

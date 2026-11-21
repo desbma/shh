@@ -373,7 +373,7 @@ fn metadata_peer(metadata: &[u8]) -> Option<IpAddr> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, fs, os::unix, path::PathBuf};
+    use std::{collections::HashMap, fs, os::unix};
 
     use nix::libc::pid_t;
 
@@ -393,10 +393,6 @@ mod tests {
     fn connect_bind_uds() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        let env_paths = [
-            PathBuf::from("/path/from/env/1"),
-            PathBuf::from("/path/from/env/2"),
-        ];
         let read = ProgramAction::Read("/run/test/sock".into());
         let create = ProgramAction::Create("/run/test/sock".into());
         for (name, path_actions) in [
@@ -414,13 +410,9 @@ mod tests {
                     int_literal(17),
                 ],
             ))];
-            let other_actions = vec![
-                ProgramAction::Syscalls([name.into()].into()),
-                ProgramAction::Read("/path/from/env/1".into()),
-                ProgramAction::Read("/path/from/env/2".into()),
-            ];
+            let other_actions = vec![ProgramAction::Syscalls([name.into()].into())];
             assert_eq!(
-                summarize(syscalls, &env_paths, program_state()).unwrap(),
+                summarize(syscalls, program_state()).unwrap(),
                 [path_actions, other_actions].concat()
             );
         }
@@ -448,7 +440,7 @@ mod tests {
             ],
         ))];
         assert_eq!(
-            summarize(syscalls, &[], program_state()).unwrap(),
+            summarize(syscalls, program_state()).unwrap(),
             vec![ProgramAction::Syscalls(["bind".into()].into())]
         );
     }
@@ -902,7 +894,7 @@ mod tests {
             .into_iter()
             .map(|sc| Ok(SyscallItem::Complete(Box::new(sc))));
         assert_eq!(
-            summarize(syscalls, &[], program_state()).unwrap(),
+            summarize(syscalls, program_state()).unwrap(),
             [activities, vec![ProgramAction::Syscalls(names)]].concat()
         );
     }
@@ -1524,7 +1516,7 @@ mod tests {
             socket.ret_val.as_mut().unwrap().metadata = Some(b"socket:[7]".to_vec());
             let syscalls = [socket, read(sock())].map(|sc| Ok(SyscallItem::Complete(Box::new(sc))));
             assert_eq!(
-                summarize(syscalls, &[], ProgramState::new("/", bindv6only)).unwrap(),
+                summarize(syscalls, ProgramState::new("/", bindv6only)).unwrap(),
                 [
                     activities,
                     vec![ProgramAction::Syscalls(

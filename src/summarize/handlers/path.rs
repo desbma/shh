@@ -423,7 +423,7 @@ mod tests {
                 ],
             ))];
             assert_eq!(
-                summarize(syscalls, &[], program_state()).unwrap(),
+                summarize(syscalls, program_state()).unwrap(),
                 vec![
                     ProgramAction::Write("/var/lib/test".into()),
                     ProgramAction::Syscalls([name.into()].into()),
@@ -491,7 +491,7 @@ mod tests {
             )),
         ];
         assert_eq!(
-            summarize(syscalls, &[], state).unwrap(),
+            summarize(syscalls, state).unwrap(),
             vec![
                 ProgramAction::Write(link.clone()),
                 ProgramAction::Read(link.clone()),
@@ -545,7 +545,7 @@ mod tests {
             ],
         ))];
         assert_eq!(
-            summarize(syscalls, &[], state).unwrap(),
+            summarize(syscalls, state).unwrap(),
             vec![
                 ProgramAction::Write(link),
                 ProgramAction::Syscalls(["fchownat".into()].into()),
@@ -644,7 +644,7 @@ mod tests {
                 ),
             ] {
                 assert_eq!(
-                    summarize([Ok(syscall(name, args))], &[], program_state()).unwrap(),
+                    summarize([Ok(syscall(name, args))], program_state()).unwrap(),
                     [
                         path_actions.clone(),
                         vec![ProgramAction::Syscalls([name.into()].into())]
@@ -671,7 +671,7 @@ mod tests {
             ],
         ))];
         assert_eq!(
-            summarize(syscalls, &[], state).unwrap(),
+            summarize(syscalls, state).unwrap(),
             vec![ProgramAction::Syscalls(["utimensat".into()].into())]
         );
     }
@@ -726,7 +726,7 @@ mod tests {
                 ProgramAction::RequireSameMount("/src".into(), temp_dir.path().to_owned())
             });
             assert_eq!(
-                summarize([Ok(syscall(name, args))], &[], program_state()).unwrap(),
+                summarize([Ok(syscall(name, args))], program_state()).unwrap(),
                 old.into_iter()
                     .chain([ProgramAction::Create(link.clone())])
                     .chain(same_mount)
@@ -801,7 +801,7 @@ mod tests {
                 buf_expr(path.as_os_str().as_bytes()),
             ];
             assert_eq!(
-                summarize([Ok(syscall("symlink", args))], &[], program_state()).unwrap(),
+                summarize([Ok(syscall("symlink", args))], program_state()).unwrap(),
                 [
                     reads.into_iter().map(ProgramAction::Read).collect(),
                     vec![
@@ -832,7 +832,7 @@ mod tests {
             int_literal(0o755),
         ];
         assert_eq!(
-            summarize([Ok(syscall("mkdir", args))], &[], program_state()).unwrap(),
+            summarize([Ok(syscall("mkdir", args))], program_state()).unwrap(),
             vec![
                 ProgramAction::Read(public),
                 ProgramAction::Read(bridge),
@@ -884,7 +884,7 @@ mod tests {
             let lchown =
                 |path: &[u8]| syscall(name, vec![buf_expr(path), int_literal(0), int_literal(0)]);
             assert_eq!(
-                summarize([Ok(lchown(link_bytes))], &[], program_state()).unwrap(),
+                summarize([Ok(lchown(link_bytes))], program_state()).unwrap(),
                 vec![
                     ProgramAction::Write(link.clone()),
                     ProgramAction::Syscalls([name.into()].into()),
@@ -894,7 +894,6 @@ mod tests {
                 assert_eq!(
                     summarize(
                         [Ok(lchown(&[link_bytes, suffix].concat()))],
-                        &[],
                         program_state()
                     )
                     .unwrap(),
@@ -966,7 +965,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                summarize([Ok(syscall(name, args))], &[], program_state()).unwrap(),
+                summarize([Ok(syscall(name, args))], program_state()).unwrap(),
                 vec![
                     ProgramAction::Read(link.clone()),
                     ProgramAction::Read(target.clone()),
@@ -1175,7 +1174,7 @@ mod tests {
                 ),
             ] {
                 assert_eq!(
-                    summarize([Ok(syscall(name, args))], &[], program_state()).unwrap(),
+                    summarize([Ok(syscall(name, args))], program_state()).unwrap(),
                     [
                         path_actions.clone(),
                         vec![ProgramAction::Syscalls([name.into()].into())]
@@ -1274,7 +1273,7 @@ mod tests {
                 ),
             ] {
                 assert_eq!(
-                    summarize([Ok(syscall(name, args))], &[], program_state()).unwrap(),
+                    summarize([Ok(syscall(name, args))], program_state()).unwrap(),
                     [
                         path_actions.clone(),
                         vec![ProgramAction::Syscalls([name.into()].into())]

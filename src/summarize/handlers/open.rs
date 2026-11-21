@@ -199,7 +199,7 @@ mod tests {
             vec![buf_expr(b"/var/lib/test"), int_literal(0o644)],
         ))];
         assert_eq!(
-            summarize(syscalls, &[], program_state()).unwrap(),
+            summarize(syscalls, program_state()).unwrap(),
             vec![
                 ProgramAction::Create("/var/lib/test".into()),
                 ProgramAction::Write("/var/lib/test".into()),
@@ -217,7 +217,7 @@ mod tests {
             vec![buf_expr(b"backup:[20261115]"), int_literal(0o644)],
         ))];
         assert_eq!(
-            summarize(syscalls, &[], program_state()).unwrap(),
+            summarize(syscalls, program_state()).unwrap(),
             vec![
                 ProgramAction::Create("/backup:[20261115]".into()),
                 ProgramAction::Write("/backup:[20261115]".into()),
@@ -262,7 +262,7 @@ mod tests {
                 &[],
             ))];
             assert_eq!(
-                summarize(syscalls, &[], program_state()).unwrap(),
+                summarize(syscalls, program_state()).unwrap(),
                 [
                     actions,
                     vec![ProgramAction::Syscalls(["openat2".into()].into())]
@@ -321,7 +321,7 @@ mod tests {
                     &["RESOLVE_IN_ROOT"],
                 ))];
                 assert_eq!(
-                    summarize(syscalls, &[], ProgramState::new(cur_dir, false)).unwrap(),
+                    summarize(syscalls, ProgramState::new(cur_dir, false)).unwrap(),
                     links
                         .iter()
                         .map(|l| ProgramAction::Read(root.join(l)))
@@ -418,7 +418,7 @@ mod tests {
         ] {
             let syscalls = [Ok(openat2_resolve(dirfd, path, &["O_RDONLY"], resolve))];
             actions.push(ProgramAction::Syscalls(["openat2".into()].into()));
-            assert_eq!(summarize(syscalls, &[], program_state()).unwrap(), actions);
+            assert_eq!(summarize(syscalls, program_state()).unwrap(), actions);
         }
     }
 
@@ -456,7 +456,7 @@ mod tests {
                 &["RESOLVE_NO_XDEV"],
             ))];
             actions.push(ProgramAction::Syscalls(["openat2".into()].into()));
-            assert_eq!(summarize(syscalls, &[], program_state()).unwrap(), actions);
+            assert_eq!(summarize(syscalls, program_state()).unwrap(), actions);
         }
     }
 
@@ -482,7 +482,7 @@ mod tests {
             )
         })))];
         assert_eq!(
-            summarize(syscalls, &[], program_state()).unwrap(),
+            summarize(syscalls, program_state()).unwrap(),
             vec![
                 ProgramAction::Create("/tmp/#80".into()),
                 ProgramAction::Syscalls(["openat".into()].into()),
@@ -504,7 +504,7 @@ mod tests {
             ],
         ))];
         assert_eq!(
-            summarize(syscalls, &[], program_state()).unwrap(),
+            summarize(syscalls, program_state()).unwrap(),
             vec![
                 ProgramAction::Read("/tmp/cache".into()),
                 ProgramAction::Syscalls(["openat".into()].into()),
@@ -761,7 +761,7 @@ mod tests {
         ] {
             let args = vec![dir_fd, path, binary_or_flags(&["S_IFIFO"])];
             assert_eq!(
-                summarize([Ok(syscall("mknodat", args))], &[], program_state()).unwrap(),
+                summarize([Ok(syscall("mknodat", args))], program_state()).unwrap(),
                 vec![
                     ProgramAction::Create(fifo.clone()),
                     ProgramAction::Syscalls(["mknodat".into()].into()),
@@ -796,7 +796,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                summarize([Ok(syscall(name, args))], &[], program_state()).unwrap(),
+                summarize([Ok(syscall(name, args))], program_state()).unwrap(),
                 vec![
                     ProgramAction::Read(link_dir.clone()),
                     ProgramAction::Create(target_dir.join("fifo")),

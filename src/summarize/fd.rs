@@ -270,7 +270,7 @@ mod tests {
             ]
             .map(|sc| Ok(SyscallItem::Complete(Box::new(sc))));
             assert_eq!(
-                summarize(syscalls, &[], program_state()).unwrap(),
+                summarize(syscalls, program_state()).unwrap(),
                 vec![
                     ProgramAction::NetworkActivity(
                         NetworkActivity {

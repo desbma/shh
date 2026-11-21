@@ -156,11 +156,6 @@ fn main() -> anyhow::Result<()> {
                 }
             });
 
-            // Get & parse PATH env var
-            let env_paths: Vec<_> = env::var_os("PATH")
-                .map(|ev| env::split_paths(&ev).collect())
-                .unwrap_or_default();
-
             // Initialize state
             let state = summarize::ProgramState::new(
                 env::current_dir().context("Failed to read current directory")?,
@@ -172,8 +167,8 @@ fn main() -> anyhow::Result<()> {
             let logs = st
                 .log_lines(handled)
                 .context("Failed to setup strace output reader")?;
-            let actions = summarize::summarize(logs, &env_paths, state)
-                .context("Failed to summarize syscalls")?;
+            let actions =
+                summarize::summarize(logs, state).context("Failed to summarize syscalls")?;
             log::debug!("{actions:?}");
 
             if let Some(profile_data_path) = profile_data_path {

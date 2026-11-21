@@ -335,7 +335,7 @@ pub(crate) mod tests {
 
     pub(crate) fn summarize_syscall(sc: Syscall) -> Vec<ProgramAction> {
         let item = SyscallItem::Complete(Box::new(sc));
-        summarize([Ok(item)], &[], program_state()).unwrap()
+        summarize([Ok(item)], program_state()).unwrap()
     }
 
     #[test]

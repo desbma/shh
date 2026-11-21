@@ -2148,4 +2148,34 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
 ";
         profile_and_run(&["python3", "-c", script, &oldest_test_user_pid()], false);
     }
+
+    #[test]
+    fn systemd_run_path_dirs_unused() {
+        // Profile under the default search path of the service manager, then let the manager look the command up
+        // there, through directories the program never uses
+        const SEARCH_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin";
+        let cmd = ["true"];
+        let output = Command::new(shh_bin())
+            .env("PATH", SEARCH_PATH)
+            .args(["run", "-w", "--merge-paths-threshold", "100", "--"])
+            .args(cmd)
+            .unwrap();
+        let mut sd_opts = suggested_options(&output.stdout);
+        let bind_ro_paths: Vec<_> = sd_opts
+            .iter()
+            .find_map(|o| o.strip_prefix("BindReadOnlyPaths="))
+            .unwrap()
+            .split(' ')
+            .collect();
+        for path in ["-/usr/local/sbin", "-/usr/local/bin", "-/usr/sbin"] {
+            assert!(!bind_ro_paths.contains(&path));
+        }
+        sd_opts.push(format!(
+            "ExecSearchPath={paths}",
+            paths = SEARCH_PATH.replace(':', " ")
+        ));
+        for user in [false, true] {
+            systemd_run(&cmd, &sd_opts, user);
+        }
+    }
 }
