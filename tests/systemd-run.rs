@@ -2024,6 +2024,43 @@ fcntl.ioctl(fd, RTC_SET_TIME, fcntl.ioctl(fd, RTC_RD_TIME, bytes(36)))
     }
 
     #[test]
+    fn systemd_run_capability_files_without_write() {
+        // Open a clock control or wake lock file read-only through a walk staying on one mount, or fail to create
+        // one, none of which needs the capability its writes need
+        let check_open = |dir: &str, file: &str, cap: &str| {
+            profile_and_run_dropping(
+                &[
+                    "python3",
+                    "-c",
+                    OPENAT2_RESOLVE_SCRIPT,
+                    "RESOLVE_NO_XDEV",
+                    dir,
+                    file,
+                ],
+                &[cap],
+            );
+        };
+        check_open("/proc/self", "timens_offsets", "CAP_SYS_TIME");
+        profile_and_run_dropping(
+            &[
+                "python3",
+                "-c",
+                CREATE_ENTRY_SCRIPT,
+                "mkdir",
+                "/proc/1/timens_offsets",
+                "",
+                "free",
+            ],
+            &["CAP_SYS_TIME"],
+        );
+        if fs::exists("/sys/power/wake_lock").unwrap() {
+            check_open("/sys/power", "wake_lock", "CAP_BLOCK_SUSPEND");
+        } else {
+            eprintln!("Kernel built without CONFIG_PM_WAKELOCKS, skipping wake lock case");
+        }
+    }
+
+    #[test]
     fn systemd_run_timer_cpu_clock() {
         // Create a timer on the CPU clock of the thread, a dynamic clock
         let script = "

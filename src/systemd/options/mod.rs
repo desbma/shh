@@ -200,24 +200,44 @@ pub(crate) enum OptionEffect {
     Cumulative(Vec<OptionValueEffect>),
 }
 
+/// Subtree of a base path that a mount covers, except the subtrees of exception paths mounted over it
 #[derive(Debug, Clone)]
-pub(crate) enum PathDescription {
-    Base {
-        base: PathBuf,
-        exceptions: Vec<PathBuf>,
-    },
-    Pattern(regex::bytes::Regex),
+pub(crate) struct MountedSubtree {
+    pub base: PathBuf,
+    pub exceptions: Vec<PathBuf>,
 }
 
-impl PathDescription {
+impl MountedSubtree {
     pub(crate) fn base<P>(base: P) -> Self
     where
         P: Into<PathBuf>,
     {
-        Self::Base {
+        Self {
             base: base.into(),
             exceptions: vec![],
         }
+    }
+
+    pub(crate) fn matches(&self, path: &Path) -> bool {
+        assert!(path.is_absolute(), "{path:?}");
+        path.starts_with(&self.base) && !self.exceptions.iter().any(|e| path.starts_with(e))
+    }
+}
+
+/// Paths a denial applies to
+#[derive(Debug, Clone)]
+pub(crate) enum PathDescription {
+    /// A path and the paths below it
+    Fixed(PathBuf),
+    Pattern(regex::bytes::Regex),
+}
+
+impl PathDescription {
+    pub(crate) fn fixed<P>(path: P) -> Self
+    where
+        P: Into<PathBuf>,
+    {
+        Self::Fixed(path.into())
     }
 
     pub(crate) fn pattern(pattern: &'static str) -> Self {
@@ -228,36 +248,8 @@ impl PathDescription {
     pub(crate) fn matches(&self, path: &Path) -> bool {
         assert!(path.is_absolute(), "{path:?}");
         match self {
-            PathDescription::Base { base, exceptions } => {
-                path.starts_with(base) && !exceptions.iter().any(|e| path.starts_with(e))
-            }
+            PathDescription::Fixed(fixed) => path.starts_with(fixed),
             PathDescription::Pattern(r) => r.is_match(path.as_os_str().as_bytes()),
-        }
-    }
-
-    /// Check whether mounts of the described paths put two paths on different mounts
-    pub(crate) fn splits_mount(&self, a: &Path, b: &Path) -> bool {
-        match self {
-            PathDescription::Base { base, exceptions } => iter::once(base)
-                .chain(exceptions)
-                .any(|m| a.starts_with(m) != b.starts_with(m)),
-            // Matching paths are on a mount apart from non-matching ones
-            PathDescription::Pattern(r) => {
-                r.is_match(a.as_os_str().as_bytes()) != r.is_match(b.as_os_str().as_bytes())
-            }
-        }
-    }
-
-    /// Check whether mounts of the described paths sit on a path or below it
-    pub(crate) fn mounts_within(&self, path: &Path) -> bool {
-        match self {
-            PathDescription::Base { base, exceptions } => iter::once(base)
-                .chain(exceptions)
-                .any(|m| m.starts_with(path)),
-            // A pattern only tells whether a path is on another mount than its directory
-            PathDescription::Pattern(_) => path
-                .parent()
-                .is_some_and(|dir| self.splits_mount(path, dir)),
         }
     }
 }
@@ -310,26 +302,10 @@ impl EmptyPathDescription {
         assert!(path.is_absolute(), "{path:?}");
         path.starts_with(&self.base) && !self.exceptions_rw.iter().any(|e| path.starts_with(e))
     }
-
-    /// Check whether the base or exception mounts put two paths on different mounts
-    pub(crate) fn splits_mount(&self, a: &Path, b: &Path) -> bool {
-        iter::once(&self.base)
-            .chain(&self.exceptions_ro)
-            .chain(&self.exceptions_rw)
-            .any(|m| a.starts_with(m) != b.starts_with(m))
-    }
-
-    /// Check whether the base or exception mounts sit on a path or below it
-    pub(crate) fn mounts_within(&self, path: &Path) -> bool {
-        iter::once(&self.base)
-            .chain(&self.exceptions_ro)
-            .chain(&self.exceptions_rw)
-            .any(|m| m.starts_with(path))
-    }
 }
 
 /// A program action that can be directly denied by a systemd option.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum DeniableAction {
     AcceptKeyboardSignal,
     ControlClock,
@@ -340,10 +316,13 @@ pub(crate) enum DeniableAction {
     LockMemoryMapping,
     MknodSpecial,
     NetworkActivity(Box<NetworkActivity>),
+    /// Any `Read`, `Write`, `Exec`, `Create` or `Remove` program action on a matching path
+    PathAnyAccess(PathDescription),
     Read(PathBuf),
     SetAlarm,
     SetRealtimeScheduler,
     Wakeup,
+    Write(PathDescription),
     WriteExecuteMemoryMapping,
 }
 
@@ -372,10 +351,19 @@ impl DeniableAction {
             Self::KillOther => matches!(action, ProgramAction::KillOther),
             Self::LockMemoryMapping => matches!(action, ProgramAction::LockMemoryMapping),
             Self::MknodSpecial => matches!(action, ProgramAction::MknodSpecial),
+            Self::PathAnyAccess(paths) => matches!(
+                action,
+                ProgramAction::Read(p)
+                | ProgramAction::Write(p)
+                | ProgramAction::Exec(p)
+                | ProgramAction::Create(p)
+                | ProgramAction::Remove(p) if paths.matches(p)
+            ),
             Self::Read(path) => matches!(action, ProgramAction::Read(p) if p == path),
             Self::SetAlarm => matches!(action, ProgramAction::SetAlarm),
             Self::SetRealtimeScheduler => matches!(action, ProgramAction::SetRealtimeScheduler),
             Self::Wakeup => matches!(action, ProgramAction::Wakeup),
+            Self::Write(paths) => matches!(action, ProgramAction::Write(p) if paths.matches(p)),
             Self::WriteExecuteMemoryMapping => {
                 matches!(action, ProgramAction::WriteExecuteMemoryMapping)
             }
@@ -387,30 +375,59 @@ impl DeniableAction {
 pub(crate) enum OptionValueEffect {
     /// Deny an action
     DenyAction(DeniableAction),
-    /// Mount path as noexec
-    DenyExec(PathDescription),
     /// Deny syscall(s)
     DenySyscalls(DenySyscalls),
-    /// Mount path as read only
-    DenyWrite(PathDescription),
     /// An initially empty mount at the base path
-    EmptyPath(EmptyPathDescription),
+    EmptyMount(EmptyPathDescription),
+    /// Mount hiding paths
+    HiddenMount(MountedSubtree),
     /// Union of multiple effects
     Multiple(Vec<OptionValueEffect>),
-    /// Don't mount path in target namespace
-    RemovePath(PathDescription),
+    /// Mount paths as noexec
+    NoExecMount(MountedSubtree),
+    /// Mount paths as read only
+    ReadOnlyMount(MountedSubtree),
 }
 
 impl OptionValueEffect {
+    /// List the mount points a single (non-`Multiple`) effect sets up
+    fn mount_points(&self) -> Vec<&PathBuf> {
+        match self {
+            OptionValueEffect::ReadOnlyMount(paths)
+            | OptionValueEffect::NoExecMount(paths)
+            | OptionValueEffect::HiddenMount(paths) => {
+                iter::once(&paths.base).chain(&paths.exceptions).collect()
+            }
+            OptionValueEffect::EmptyMount(paths) => iter::once(&paths.base)
+                .chain(&paths.exceptions_ro)
+                .chain(&paths.exceptions_rw)
+                .collect(),
+            OptionValueEffect::DenyAction(_) | OptionValueEffect::DenySyscalls(_) => vec![],
+            OptionValueEffect::Multiple(_) => unreachable!(),
+        }
+    }
+
     /// Check if a single (non-`Multiple`) effect is compatible with an action
     pub(crate) fn is_compatible_with(
         &self,
         action: &ProgramAction,
         prev_actions: &[ProgramAction],
     ) -> bool {
+        match action {
+            ProgramAction::RequireSameMount(a, b) => {
+                return self
+                    .mount_points()
+                    .iter()
+                    .all(|m| a.starts_with(m) == b.starts_with(m));
+            }
+            ProgramAction::RequireNoMountWithin(path) => {
+                return !self.mount_points().iter().any(|m| m.starts_with(path));
+            }
+            _ => (),
+        }
         match self {
             OptionValueEffect::DenyAction(denied) => !denied.denies(action),
-            OptionValueEffect::DenyWrite(ro_paths) => match action {
+            OptionValueEffect::ReadOnlyMount(ro_paths) => match action {
                 ProgramAction::Write(path_action) | ProgramAction::Create(path_action) => {
                     !ro_paths.matches(path_action)
                 }
@@ -421,17 +438,13 @@ impl OptionValueEffect {
                             .parent()
                             .is_none_or(|pap| !ro_paths.matches(pap))
                 }
-                ProgramAction::RequireSameMount(a, b) => !ro_paths.splits_mount(a, b),
-                ProgramAction::RequireNoMountWithin(path) => !ro_paths.mounts_within(path),
                 _ => true,
             },
-            OptionValueEffect::DenyExec(noexec_paths) => match action {
+            OptionValueEffect::NoExecMount(noexec_paths) => match action {
                 ProgramAction::Exec(path_action) => !noexec_paths.matches(path_action),
-                ProgramAction::RequireSameMount(a, b) => !noexec_paths.splits_mount(a, b),
-                ProgramAction::RequireNoMountWithin(path) => !noexec_paths.mounts_within(path),
                 _ => true,
             },
-            OptionValueEffect::EmptyPath(empty_paths) => {
+            OptionValueEffect::EmptyMount(empty_paths) => {
                 let was_created = |path: &Path| {
                     let creates =
                         |a: &ProgramAction| matches!(a, ProgramAction::Create(p) if p == path);
@@ -470,19 +483,15 @@ impl OptionValueEffect {
                                     .parent()
                                     .is_some_and(|pap| pap == empty_paths.base || created(pap)))
                     }
-                    ProgramAction::RequireSameMount(a, b) => !empty_paths.splits_mount(a, b),
-                    ProgramAction::RequireNoMountWithin(path) => !empty_paths.mounts_within(path),
                     _ => true,
                 }
             }
-            OptionValueEffect::RemovePath(removed_paths) => match action {
+            OptionValueEffect::HiddenMount(removed_paths) => match action {
                 ProgramAction::Read(path_action)
                 | ProgramAction::Write(path_action)
                 | ProgramAction::Exec(path_action)
                 | ProgramAction::Create(path_action)
                 | ProgramAction::Remove(path_action) => !removed_paths.matches(path_action),
-                ProgramAction::RequireSameMount(a, b) => !removed_paths.splits_mount(a, b),
-                ProgramAction::RequireNoMountWithin(path) => !removed_paths.mounts_within(path),
                 _ => true,
             },
             OptionValueEffect::DenySyscalls(denied) => match action {

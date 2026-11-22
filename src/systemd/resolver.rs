@@ -650,6 +650,18 @@ mod tests {
                 ProgramAction::Read("/proc/1234/timens_offsets".into()),
                 false,
             ),
+            // A walk staying on one mount, and a creation failing on the existing file
+            (
+                ProgramAction::RequireSameMount(
+                    "/proc/1234".into(),
+                    "/proc/1234/timens_offsets".into(),
+                ),
+                false,
+            ),
+            (
+                ProgramAction::Create("/proc/1234/timens_offsets".into()),
+                false,
+            ),
         ] {
             let candidates = resolve(&opts, &[action], &hardening_opts);
             assert_eq!(
@@ -664,6 +676,57 @@ mod tests {
                     .any(|c| c.to_string().contains("CAP_SYS_TIME")),
                 !needs_sys_time
             );
+        }
+    }
+
+    #[test]
+    fn resolve_proc_mount_requirements() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let (opts, hardening_opts) = test_options_standard(&["ProtectProc", "ProcSubset"]);
+
+        for action in [
+            ProgramAction::RequireSameMount("/proc".into(), "/proc/1234".into()),
+            ProgramAction::RequireNoMountWithin("/proc/1234".into()),
+            ProgramAction::RequireSameMount("/proc".into(), "/proc/sys/kernel".into()),
+            ProgramAction::RequireNoMountWithin("/proc/sys".into()),
+        ] {
+            let candidates = resolve(&opts, &[action], &hardening_opts);
+            assert_eq!(
+                candidates
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                ["ProtectProc=ptraceable", "ProcSubset=pid"]
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_proc_accesses_without_read() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let (opts, hardening_opts) = test_options_standard(&["ProtectProc", "ProcSubset"]);
+
+        for (path, kept) in [
+            ("/proc/1234/comm", "ProcSubset=pid"),
+            ("/proc/sys/kernel/hostname", "ProtectProc=ptraceable"),
+        ] {
+            for access in [
+                ProgramAction::Write,
+                ProgramAction::Exec,
+                ProgramAction::Create,
+                ProgramAction::Remove,
+            ] {
+                let candidates = resolve(&opts, &[access(path.into())], &hardening_opts);
+                assert_eq!(
+                    candidates
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>(),
+                    [kept]
+                );
+            }
         }
     }
 
@@ -1566,11 +1629,23 @@ mod tests {
 
         let (opts, hardening_opts) = test_options_standard(&["CapabilityBoundingSet"]);
 
-        for path in ["/sys/power/wake_lock", "/sys/power/wake_unlock"] {
-            let actions = vec![ProgramAction::Write(path.into())];
-            let candidates = resolve(&opts, &actions, &hardening_opts);
+        let path = "/sys/power/wake_lock";
+        for (action, drops_cap_block_suspend) in [
+            (ProgramAction::Write(path.into()), false),
+            (ProgramAction::Write("/sys/power/wake_unlock".into()), false),
+            // A walk staying on one mount, and a creation failing on the existing file
+            (
+                ProgramAction::RequireSameMount("/sys/power".into(), path.into()),
+                true,
+            ),
+            (ProgramAction::Create(path.into()), true),
+        ] {
+            let candidates = resolve(&opts, &[action], &hardening_opts);
             assert_eq!(candidates.len(), 1);
-            assert!(!candidates[0].to_string().contains("CAP_BLOCK_SUSPEND"));
+            assert_eq!(
+                candidates[0].to_string().contains("CAP_BLOCK_SUSPEND"),
+                drops_cap_block_suspend
+            );
         }
     }
 

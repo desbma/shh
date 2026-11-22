@@ -20,10 +20,10 @@ use crate::{
     systemd::{
         ListOptionValue, OptionDescription,
         options::{
-            DeniableAction, DenySyscalls, EmptyPathDescription, ListMode, OptionContext,
-            OptionEffect, OptionUpdater, OptionValue, OptionValueDescription, OptionValueEffect,
-            OptionWithValue, PathDescription, PathMount, SYSCALL_CLASSES, action_path_exception,
-            common_ancestor, path_merge::drop_descendant_paths,
+            DeniableAction, DenySyscalls, EmptyPathDescription, ListMode, MountedSubtree,
+            OptionContext, OptionEffect, OptionUpdater, OptionValue, OptionValueDescription,
+            OptionValueEffect, OptionWithValue, PathDescription, PathMount, SYSCALL_CLASSES,
+            action_path_exception, common_ancestor, path_merge::drop_descendant_paths,
         },
     },
 };
@@ -41,7 +41,9 @@ fn cap_sys_time_effects() -> Vec<OptionValueEffect> {
         OptionValueEffect::DenySyscalls(DenySyscalls::Class("clock")),
         OptionValueEffect::DenySyscalls(DenySyscalls::Single("stime")),
         OptionValueEffect::DenyAction(DeniableAction::ControlClock),
-        OptionValueEffect::DenyWrite(PathDescription::pattern(CLOCK_CONTROL_FILE_PATTERN)),
+        OptionValueEffect::DenyAction(DeniableAction::Write(PathDescription::pattern(
+            CLOCK_CONTROL_FILE_PATTERN,
+        ))),
     ]
 }
 
@@ -69,13 +71,13 @@ impl OptionSpec for ProtectSystem {
         // A path below another one gets no mount of its own
         let mut protect_system_yes_nowrite: Vec<_> = drop_descendant_paths(&yes_paths)
             .into_iter()
-            .map(|p| OptionValueEffect::DenyWrite(PathDescription::base(p)))
+            .map(|p| OptionValueEffect::ReadOnlyMount(MountedSubtree::base(p)))
             .collect();
         protect_system_yes_nowrite.push(OptionValueEffect::DenyAction(
             DeniableAction::HostMountNamespace,
         ));
         let mut protect_system_full_nowrite = protect_system_yes_nowrite.clone();
-        protect_system_full_nowrite.push(OptionValueEffect::DenyWrite(PathDescription::base(
+        protect_system_full_nowrite.push(OptionValueEffect::ReadOnlyMount(MountedSubtree::base(
             ctx.mount_path("/etc/"),
         )));
         OptionDescription {
@@ -97,7 +99,7 @@ impl OptionSpec for ProtectSystem {
                     value: OptionValue::String("strict".to_owned()),
                     desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
                         // Kernel API file systems and home directories stay writable, each on its own mount
-                        OptionValueEffect::DenyWrite(PathDescription::Base {
+                        OptionValueEffect::ReadOnlyMount(MountedSubtree {
                             base: "/".into(),
                             exceptions: [
                                 "/dev/",
@@ -138,7 +140,7 @@ impl OptionSpec for ProtectHome {
                     desc: OptionEffect::Simple(OptionValueEffect::Multiple(
                         home_paths
                             .iter()
-                            .map(|p| OptionValueEffect::DenyWrite(PathDescription::base(p)))
+                            .map(|p| OptionValueEffect::ReadOnlyMount(MountedSubtree::base(p)))
                             .chain(iter::once(OptionValueEffect::DenyAction(
                                 DeniableAction::HostMountNamespace,
                             )))
@@ -150,7 +152,9 @@ impl OptionSpec for ProtectHome {
                     desc: OptionEffect::Simple(OptionValueEffect::Multiple(
                         home_paths
                             .iter()
-                            .map(|p| OptionValueEffect::EmptyPath(EmptyPathDescription::base_ro(p)))
+                            .map(|p| {
+                                OptionValueEffect::EmptyMount(EmptyPathDescription::base_ro(p))
+                            })
                             .chain(iter::once(OptionValueEffect::DenyAction(
                                 DeniableAction::HostMountNamespace,
                             )))
@@ -162,7 +166,7 @@ impl OptionSpec for ProtectHome {
                     desc: OptionEffect::Simple(OptionValueEffect::Multiple(
                         home_paths
                             .iter()
-                            .map(|p| OptionValueEffect::RemovePath(PathDescription::base(p)))
+                            .map(|p| OptionValueEffect::HiddenMount(MountedSubtree::base(p)))
                             .chain(iter::once(OptionValueEffect::DenyAction(
                                 DeniableAction::HostMountNamespace,
                             )))
@@ -192,7 +196,7 @@ impl OptionSpec for PrivateTmp {
                 tmp_paths
                     .iter()
                     .map(|p| {
-                        OptionValueEffect::EmptyPath(EmptyPathDescription {
+                        OptionValueEffect::EmptyMount(EmptyPathDescription {
                             shared: true,
                             ..EmptyPathDescription::base(p)
                         })
@@ -210,7 +214,7 @@ impl OptionSpec for PrivateTmp {
                 desc: OptionEffect::Simple(OptionValueEffect::Multiple(
                     tmp_paths
                         .iter()
-                        .map(|p| OptionValueEffect::EmptyPath(EmptyPathDescription::base(p)))
+                        .map(|p| OptionValueEffect::EmptyMount(EmptyPathDescription::base(p)))
                         .chain(iter::once(OptionValueEffect::DenyAction(
                             DeniableAction::HostMountNamespace,
                         )))
@@ -243,7 +247,7 @@ impl OptionSpec for PrivateDevices {
                 value: OptionValue::Boolean(true),
                 desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
                     // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L912
-                    OptionValueEffect::RemovePath(PathDescription::Base {
+                    OptionValueEffect::HiddenMount(MountedSubtree {
                         base: "/dev/".into(),
                         exceptions: [
                             "null", "zero", "full", "random", "urandom", "tty", "ptmx", "log",
@@ -254,13 +258,13 @@ impl OptionSpec for PrivateDevices {
                         .collect(),
                     }),
                     // The new /dev is read only, unlike the host mounts kept below it
-                    OptionValueEffect::DenyWrite(PathDescription::Base {
+                    OptionValueEffect::ReadOnlyMount(MountedSubtree {
                         base: "/dev/".into(),
                         exceptions: host_mounts.into(),
                     }),
                     OptionValueEffect::DenySyscalls(DenySyscalls::Class("raw-io")),
                     OptionValueEffect::DenyAction(DeniableAction::MknodSpecial),
-                    OptionValueEffect::DenyExec(PathDescription::base("/dev")),
+                    OptionValueEffect::NoExecMount(MountedSubtree::base("/dev")),
                     OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
                 ])),
             }],
@@ -322,20 +326,22 @@ impl OptionSpec for ProtectKernelTunables {
                     ]
                     .iter()
                     .map(|p| {
-                        OptionValueEffect::DenyWrite(PathDescription::Base {
+                        OptionValueEffect::ReadOnlyMount(MountedSubtree {
                             base: PathBuf::from("/proc/").join(p),
                             exceptions: vec![],
                         })
                     })
                     .chain(["kallsyms", "kcore"].iter().map(|p| {
-                        OptionValueEffect::RemovePath(PathDescription::Base {
+                        OptionValueEffect::HiddenMount(MountedSubtree {
                             base: PathBuf::from("/proc/").join(p),
                             exceptions: vec![],
                         })
                     }))
                     .chain(
                         // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L130
-                        iter::once(OptionValueEffect::DenyWrite(PathDescription::base("/sys"))),
+                        iter::once(OptionValueEffect::ReadOnlyMount(MountedSubtree::base(
+                            "/sys",
+                        ))),
                     )
                     .chain(iter::once(OptionValueEffect::DenyAction(
                         DeniableAction::HostMountNamespace,
@@ -363,10 +369,10 @@ impl OptionSpec for ProtectKernelModules {
                 value: OptionValue::Boolean(true),
                 desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
                     // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L140
-                    OptionValueEffect::RemovePath(PathDescription::base(
+                    OptionValueEffect::HiddenMount(MountedSubtree::base(
                         ctx.mount_path("/lib/modules/"),
                     )),
-                    OptionValueEffect::RemovePath(PathDescription::base(
+                    OptionValueEffect::HiddenMount(MountedSubtree::base(
                         ctx.mount_path("/usr/lib/modules/"),
                     )),
                     OptionValueEffect::DenySyscalls(DenySyscalls::Class("module")),
@@ -393,8 +399,8 @@ impl OptionSpec for ProtectKernelLogs {
                 value: OptionValue::Boolean(true),
                 desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
                     // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L148
-                    OptionValueEffect::RemovePath(PathDescription::base("/proc/kmsg")),
-                    OptionValueEffect::RemovePath(PathDescription::base("/dev/kmsg")),
+                    OptionValueEffect::HiddenMount(MountedSubtree::base("/proc/kmsg")),
+                    OptionValueEffect::HiddenMount(MountedSubtree::base("/dev/kmsg")),
                     OptionValueEffect::DenySyscalls(DenySyscalls::Single("syslog")),
                     // TODO figure out about this one, systemd doc says it doesn't but tests seem to say otherwise?
                     OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
@@ -420,7 +426,7 @@ impl OptionSpec for ProtectControlGroups {
             possible_values: vec![OptionValueDescription {
                 value: OptionValue::Boolean(true),
                 desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::DenyWrite(PathDescription::base("/sys/fs/cgroup/")),
+                    OptionValueEffect::ReadOnlyMount(MountedSubtree::base("/sys/fs/cgroup/")),
                     OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
                 ])),
             }],
@@ -450,7 +456,10 @@ impl OptionSpec for ProtectProc {
             possible_values: vec![OptionValueDescription {
                 value: OptionValue::String("ptraceable".to_owned()),
                 desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::RemovePath(PathDescription::pattern("^/proc/[0-9]+(/|$)")),
+                    // The procfs mount hides these entries, mounting nothing over them
+                    OptionValueEffect::DenyAction(DeniableAction::PathAnyAccess(
+                        PathDescription::pattern("^/proc/[0-9]+(/|$)"),
+                    )),
                     OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
                 ])),
             }],
@@ -475,8 +484,9 @@ impl OptionSpec for ProcSubset {
             possible_values: vec![OptionValueDescription {
                 value: OptionValue::String("pid".to_owned()),
                 desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::RemovePath(PathDescription::pattern(
-                        "^/proc/[^/]*[^0-9/]+[^/]*",
+                    // The procfs mount hides these entries, mounting nothing over them
+                    OptionValueEffect::DenyAction(DeniableAction::PathAnyAccess(
+                        PathDescription::pattern("^/proc/[^/]*[^0-9/]+[^/]*"),
                     )),
                     OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
                 ])),
@@ -609,7 +619,7 @@ impl OptionSpec for ReadOnlyPaths {
                     PathMount::ReadOnly,
                 ),
                 desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::DenyWrite(PathDescription::base("/")),
+                    OptionValueEffect::ReadOnlyMount(MountedSubtree::base("/")),
                     OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
                 ])),
             }],
@@ -634,14 +644,14 @@ impl OptionUpdater for ReadOnlyPaths {
             _ => return None,
         };
         match cur_effect {
-            OptionValueEffect::DenyWrite(PathDescription::Base { base, exceptions })
+            OptionValueEffect::ReadOnlyMount(MountedSubtree { base, exceptions })
                 if action_path != Path::new("/") =>
             {
                 // Exceptions below the new one are redundant
                 let mut new_exceptions = exceptions.clone();
                 new_exceptions.retain(|e| !e.starts_with(&action_path));
                 new_exceptions.push(action_path);
-                Some(OptionValueEffect::DenyWrite(PathDescription::Base {
+                Some(OptionValueEffect::ReadOnlyMount(MountedSubtree {
                     base: base.to_owned(),
                     exceptions: new_exceptions,
                 }))
@@ -652,7 +662,7 @@ impl OptionUpdater for ReadOnlyPaths {
 
     fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
         match effect {
-            OptionValueEffect::DenyWrite(PathDescription::Base { base, exceptions }) => {
+            OptionValueEffect::ReadOnlyMount(MountedSubtree { base, exceptions }) => {
                 vec![
                     OptionWithValue {
                         name: "ReadOnlyPaths",
@@ -708,7 +718,7 @@ impl OptionSpec for InaccessiblePaths {
                 PathMount::Other,
             ),
             desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                OptionValueEffect::RemovePath(PathDescription::base("/")),
+                OptionValueEffect::HiddenMount(MountedSubtree::base("/")),
                 OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
             ])),
         }];
@@ -745,7 +755,7 @@ impl OptionSpec for InaccessiblePaths {
                             .iter()
                             .map(|p| {
                                 OptionValueEffect::Multiple(vec![
-                                    OptionValueEffect::RemovePath(PathDescription::base(p)),
+                                    OptionValueEffect::HiddenMount(MountedSubtree::base(p)),
                                     OptionValueEffect::DenyAction(
                                         DeniableAction::HostMountNamespace,
                                     ),
@@ -787,13 +797,13 @@ impl OptionUpdater for InaccessiblePaths {
             _ => return None,
         };
         let mut empty_paths = match cur_effect {
-            OptionValueEffect::RemovePath(PathDescription::Base { base, exceptions }) => {
-                // This will be reached only when first transforming an initial InaccessiblePaths option (RemovePath) into
-                // less restrictive EmptyPath + exceptions
+            OptionValueEffect::HiddenMount(MountedSubtree { base, exceptions }) => {
+                // This will be reached only when first transforming an initial InaccessiblePaths option (HiddenMount) into
+                // less restrictive EmptyMount + exceptions
                 assert!(exceptions.is_empty());
                 EmptyPathDescription::base_ro(base)
             }
-            OptionValueEffect::EmptyPath(empty_paths) => empty_paths.to_owned(),
+            OptionValueEffect::EmptyMount(empty_paths) => empty_paths.to_owned(),
             _ => return None,
         };
         let new_exception_path = action_path_exception(action_path);
@@ -807,7 +817,7 @@ impl OptionUpdater for InaccessiblePaths {
         {
             return None;
         }
-        if matches!(cur_effect, OptionValueEffect::EmptyPath(_))
+        if matches!(cur_effect, OptionValueEffect::EmptyMount(_))
             && matches!(action, ProgramAction::Create(_))
             && new_exception_path == empty_paths.base
         {
@@ -833,12 +843,12 @@ impl OptionUpdater for InaccessiblePaths {
                 .iter()
                 .any(|erw| ero.starts_with(erw))
         });
-        Some(OptionValueEffect::EmptyPath(empty_paths))
+        Some(OptionValueEffect::EmptyMount(empty_paths))
     }
 
     fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
         match effect {
-            OptionValueEffect::EmptyPath(EmptyPathDescription {
+            OptionValueEffect::EmptyMount(EmptyPathDescription {
                 base,
                 base_ro,
                 exceptions_ro,
@@ -846,10 +856,7 @@ impl OptionUpdater for InaccessiblePaths {
                 ..
             }) => {
                 // TemporayFileSystem nullifies ReadOnlyPaths, so we must apply read only restrictions here too
-                let mut new_opts = Vec::with_capacity(
-                    1 + usize::from(!exceptions_ro.is_empty())
-                        + usize::from(!exceptions_rw.is_empty()),
-                );
+                let mut new_opts = Vec::with_capacity(3);
                 new_opts.push(OptionWithValue {
                     name: "TemporaryFileSystem",
                     value: OptionValue::List(Box::new(ListOptionValue {
@@ -864,33 +871,20 @@ impl OptionUpdater for InaccessiblePaths {
                                 paths: Some(if *base_ro { PathMount::ReadOnly } else { PathMount::Writable }),
                             })),
                 });
-                let merged_exceptions_ro: Vec<_> = drop_descendant_paths(exceptions_ro)
-                    .into_iter()
-                    .filter_map(|p| p.to_str().map(ToOwned::to_owned))
-                    .collect();
-                if !merged_exceptions_ro.is_empty() {
-                    new_opts.push(OptionWithValue {
-                        name: "BindReadOnlyPaths",
-                        value: OptionValue::path_list(
-                            merged_exceptions_ro,
-                            ListMode::WhiteList,
-                            PathMount::ReadOnly,
-                        ),
-                    });
-                }
-                let merged_exceptions_rw: Vec<_> = drop_descendant_paths(exceptions_rw)
-                    .into_iter()
-                    .filter_map(|p| p.to_str().map(ToOwned::to_owned))
-                    .collect();
-                if !merged_exceptions_rw.is_empty() {
-                    new_opts.push(OptionWithValue {
-                        name: "BindPaths",
-                        value: OptionValue::path_list(
-                            merged_exceptions_rw,
-                            ListMode::WhiteList,
-                            PathMount::Writable,
-                        ),
-                    });
+                for (name, paths, mount) in [
+                    ("BindReadOnlyPaths", exceptions_ro, PathMount::ReadOnly),
+                    ("BindPaths", exceptions_rw, PathMount::Writable),
+                ] {
+                    let values: Vec<_> = drop_descendant_paths(paths)
+                        .into_iter()
+                        .filter_map(|p| p.to_str().map(ToOwned::to_owned))
+                        .collect();
+                    if !values.is_empty() {
+                        new_opts.push(OptionWithValue {
+                            name,
+                            value: OptionValue::path_list(values, ListMode::WhiteList, mount),
+                        });
+                    }
                 }
                 new_opts
             }
@@ -901,7 +895,7 @@ impl OptionUpdater for InaccessiblePaths {
                 }]
             }
             #[expect(clippy::unwrap_used)]
-            OptionValueEffect::RemovePath(PathDescription::Base { base, exceptions }) => {
+            OptionValueEffect::HiddenMount(MountedSubtree { base, exceptions }) => {
                 assert!(exceptions.is_empty());
                 vec![OptionWithValue {
                     name: "InaccessiblePaths",
@@ -945,7 +939,7 @@ impl OptionSpec for NoExecPaths {
                     PathMount::Other,
                 ),
                 desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::DenyExec(PathDescription::base("/")),
+                    OptionValueEffect::NoExecMount(MountedSubtree::base("/")),
                     OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
                 ])),
             }],
@@ -968,14 +962,14 @@ impl OptionUpdater for NoExecPaths {
             _ => return None,
         };
         match cur_effect {
-            OptionValueEffect::DenyExec(PathDescription::Base { base, exceptions })
+            OptionValueEffect::NoExecMount(MountedSubtree { base, exceptions })
                 if action_path != Path::new("/") =>
             {
                 // Exceptions below the new one are redundant
                 let mut new_exceptions = exceptions.clone();
                 new_exceptions.retain(|e| !e.starts_with(&action_path));
                 new_exceptions.push(action_path);
-                Some(OptionValueEffect::DenyExec(PathDescription::Base {
+                Some(OptionValueEffect::NoExecMount(MountedSubtree {
                     base: base.to_owned(),
                     exceptions: new_exceptions,
                 }))
@@ -986,7 +980,7 @@ impl OptionUpdater for NoExecPaths {
 
     fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
         match effect {
-            OptionValueEffect::DenyExec(PathDescription::Base { base, exceptions }) => {
+            OptionValueEffect::NoExecMount(MountedSubtree { base, exceptions }) => {
                 vec![
                     OptionWithValue {
                         name: "NoExecPaths",
@@ -1373,8 +1367,12 @@ impl OptionSpec for CapabilityBoundingSet {
                     // wake_{lock,unlock} files of the /sys/power directory:
                     // https://github.com/torvalds/linux/blob/v6.12/Documentation/ABI/testing/sysfs-power#L216
                     // https://github.com/torvalds/linux/blob/v6.12/Documentation/ABI/testing/sysfs-power#L243
-                    OptionValueEffect::DenyWrite(PathDescription::base("/sys/power/wake_lock")),
-                    OptionValueEffect::DenyWrite(PathDescription::base("/sys/power/wake_unlock")),
+                    OptionValueEffect::DenyAction(DeniableAction::Write(PathDescription::fixed(
+                        "/sys/power/wake_lock",
+                    ))),
+                    OptionValueEffect::DenyAction(DeniableAction::Write(PathDescription::fixed(
+                        "/sys/power/wake_unlock",
+                    ))),
                     OptionValueEffect::DenyAction(DeniableAction::Wakeup),
                 ]),
             ),
@@ -1620,6 +1618,8 @@ impl OptionSpec for SystemCallFilter {
 include!(concat!(env!("OUT_DIR"), "/address_families.rs"));
 
 /// Static registry of option specifications with their enable conditions
+///
+/// Each specification is a type of its own, named after the systemd option it builds
 pub(crate) static OPTION_SPECS: &[&dyn OptionSpec] = &[
     &ProtectSystem,
     &ProtectHome,
