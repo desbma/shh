@@ -28,29 +28,6 @@ pub(crate) struct Syscall {
 }
 
 impl Syscall {
-    pub(crate) fn should_retain(&self) -> bool {
-        self.ret_val
-            .as_ref()
-            .is_none_or(Self::should_retain_ret_val)
-            || self.is_path_dependent_failure()
-    }
-
-    /// Tell whether the call failed with an error that a hidden or read-only path would change
-    fn is_path_dependent_failure(&self) -> bool {
-        matches!(
-            (self.errno(), self.name.as_str()),
-            // Syscalls writing to the directory of an absent entry
-            (
-                Some("ENOENT"),
-                "rename" | "renameat" | "renameat2" | "rmdir" | "unlink" | "unlinkat"
-            )
-            // The entry exists, but is not a symlink
-            | (Some("EINVAL"), "readlink" | "readlinkat")
-            // The entry exists, but its handle exceeds the given size
-            | (Some("EOVERFLOW"), "name_to_handle_at")
-        )
-    }
-
     /// Return the error name recorded for a failed call
     pub(crate) fn errno(&self) -> Option<&str> {
         let rv = self.ret_val.as_ref()?;
@@ -66,29 +43,6 @@ impl Syscall {
             .as_ref()
             .and_then(IntegerExpression::value)
             .is_some_and(|v| v >= 0)
-    }
-
-    pub(crate) fn should_retain_ret_val(rv: &IntegerExpression) -> bool {
-        // Strace `--successful-only` argument can make us miss interesting stuff,
-        // so identify syscalls to retain with our own logic
-
-        /// Error codes of pending calls, and of calls failing on an existing entry or address
-        const RETAINED_ERRNOS: [&str; 7] = [
-            "EADDRINUSE",
-            "EAGAIN",
-            "EEXIST",
-            "EINPROGRESS",
-            "ENODATA",
-            "ENOTEMPTY",
-            "EWOULDBLOCK",
-        ];
-
-        rv.value().is_some_and(|v| v != -1)
-            || rv
-                .metadata
-                .as_ref()
-                .and_then(|m| str::from_utf8(m).ok())
-                .is_some_and(|m| RETAINED_ERRNOS.iter().any(|e| m.starts_with(e)))
     }
 }
 
@@ -442,7 +396,7 @@ mod benchs {
                     let v = test::black_box(*val);
                     let v2 = test::black_box(v);
 
-                    // Comparison with -1 (should_retain)
+                    // Comparison with -1 (call retention)
                     let _ = test::black_box(v != -1);
                     // Comparison with 0 (BooleanAnd logic)
                     let _ = test::black_box(v != 0);
@@ -470,7 +424,7 @@ mod benchs {
                     let v = test::black_box(*val);
                     let v2 = test::black_box(v);
 
-                    // Comparison with -1 (should_retain)
+                    // Comparison with -1 (call retention)
                     let _ = test::black_box(v != -1);
                     // Comparison with 0 (BooleanAnd logic)
                     let _ = test::black_box(v != 0);

@@ -3,11 +3,13 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    str,
 };
 
 use anyhow::Context as _;
+use itertools::Itertools as _;
 
-use crate::strace::{SyscallItem, SyscallName};
+use crate::strace::{IntegerExpression, Syscall, SyscallItem, SyscallName};
 
 mod action;
 mod fd;
@@ -52,6 +54,55 @@ pub(crate) fn handled_syscall_names() -> HashSet<&'static str> {
     SYSCALL_MAP.keys().copied().collect()
 }
 
+/// Tell whether a call is summarized
+fn should_retain(item: &SyscallItem) -> bool {
+    match item {
+        SyscallItem::Complete(sc) => {
+            sc.ret_val.as_ref().is_none_or(should_retain_ret_val) || is_path_dependent_failure(sc)
+        }
+        SyscallItem::Name { ret_val, .. } => ret_val.as_ref().is_none_or(should_retain_ret_val),
+    }
+}
+
+/// Tell whether the call failed with an error that a hidden or read-only path would change
+fn is_path_dependent_failure(sc: &Syscall) -> bool {
+    matches!(
+        (sc.errno(), sc.name.as_str()),
+        // Syscalls writing to the directory of an absent entry
+        (
+            Some("ENOENT"),
+            "rename" | "renameat" | "renameat2" | "rmdir" | "unlink" | "unlinkat"
+        )
+        // The entry exists, but is not a symlink
+        | (Some("EINVAL"), "readlink" | "readlinkat")
+        // The entry exists, but its handle exceeds the given size
+        | (Some("EOVERFLOW"), "name_to_handle_at")
+    )
+}
+
+fn should_retain_ret_val(rv: &IntegerExpression) -> bool {
+    // Strace `--successful-only` argument can make us miss interesting stuff,
+    // so identify syscalls to retain with our own logic
+
+    /// Error codes of pending calls, and of calls failing on an existing entry or address
+    const RETAINED_ERRNOS: [&str; 7] = [
+        "EADDRINUSE",
+        "EAGAIN",
+        "EEXIST",
+        "EINPROGRESS",
+        "ENODATA",
+        "ENOTEMPTY",
+        "EWOULDBLOCK",
+    ];
+
+    rv.value().is_some_and(|v| v != -1)
+        || rv
+            .metadata
+            .as_ref()
+            .and_then(|m| str::from_utf8(m).ok())
+            .is_some_and(|m| RETAINED_ERRNOS.iter().any(|e| m.starts_with(e)))
+}
+
 pub(crate) fn summarize<I>(
     syscalls: I,
     mut program_state: ProgramState,
@@ -63,43 +114,36 @@ where
     let mut stats: HashMap<SyscallName, u64> = HashMap::new();
     for item in syscalls {
         let item = item?;
-        match item {
-            SyscallItem::NameOnly(name) => {
-                stats.entry(name).and_modify(|c| *c += 1).or_insert(1);
-            }
+        if !should_retain(&item) {
+            continue;
+        }
+        let name = match item {
+            SyscallItem::Name { name, .. } => name,
             SyscallItem::Complete(syscall) => {
                 log::trace!("{syscall:?}");
-                stats
-                    .entry(syscall.name.clone())
-                    .and_modify(|c| *c += 1)
-                    .or_insert(1);
-                let name = syscall.name.as_str();
-
-                if let Some(handler) = SYSCALL_MAP.get(name) {
+                if let Some(handler) = SYSCALL_MAP.get(syscall.name.as_str()) {
                     handler
                         .handle(syscall.as_ref(), &mut actions, &mut program_state)
                         .with_context(|| format!("Failed to summarize syscall {syscall:?}"))?;
                 }
+                syscall.name
             }
-        }
+        };
+        *stats.entry(name).or_default() += 1;
     }
 
     // Almost free optimization
     actions.dedup();
 
-    // Create single action with the names of all syscalls
-    actions.push(ProgramAction::Syscalls(stats.keys().cloned().collect()));
-
     // Report stats
     if log::log_enabled!(log::Level::Debug) {
-        let mut syscall_names = stats.keys().collect::<Vec<_>>();
-        syscall_names.sort_unstable();
-        for syscall_name in syscall_names {
-            #[expect(clippy::unwrap_used)]
-            let count = stats.get(syscall_name).unwrap();
-            log::debug!("{:24} {: >12}", format!("{syscall_name}:"), count);
+        for (name, count) in stats.iter().sorted_unstable_by_key(|&(name, _)| name) {
+            log::debug!("{label:24} {count: >12}", label = format!("{name}:"));
         }
     }
+
+    // Create single action with the names of retained syscalls
+    actions.push(ProgramAction::Syscalls(stats.into_keys().collect()));
 
     Ok(actions)
 }
@@ -107,4 +151,87 @@ where
 #[cfg(test)]
 pub(crate) fn program_state() -> ProgramState {
     ProgramState::new("/", false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::summarize::handlers::tests::{make_failed_syscall, make_syscall};
+
+    fn failed(name: &str, errno: &str) -> SyscallItem {
+        SyscallItem::Complete(Box::new(make_failed_syscall(name, vec![], errno)))
+    }
+
+    #[test]
+    fn failed_syscalls_dropped() {
+        // Failures no retention rule covers are dropped, handled or not, unlike successful calls
+        let access = make_failed_syscall("access", vec![], "ENOENT");
+        let sched_yield = make_syscall("sched_yield", vec![], 0);
+        let items = [
+            failed("connect", "ECONNREFUSED"),
+            SyscallItem::Name {
+                name: access.name,
+                ret_val: access.ret_val,
+            },
+            SyscallItem::Name {
+                name: sched_yield.name,
+                ret_val: sched_yield.ret_val,
+            },
+        ];
+        assert_eq!(
+            summarize(items.map(Ok), program_state()).unwrap(),
+            [ProgramAction::Syscalls(["sched_yield".into()].into())]
+        );
+    }
+
+    #[test]
+    fn failed_syscall_retention() {
+        let cases = [
+            // Failures on an existing entry or address
+            ("rmdir", "ENOTEMPTY", true),
+            ("bind", "EADDRINUSE", true),
+            ("removexattr", "ENODATA", true),
+            // Removals and renames of an absent entry
+            ("unlink", "ENOENT", true),
+            ("unlinkat", "ENOENT", true),
+            ("rmdir", "ENOENT", true),
+            ("rename", "ENOENT", true),
+            ("renameat", "ENOENT", true),
+            ("renameat2", "ENOENT", true),
+            // Path queries failing after their lookup
+            ("readlink", "EINVAL", true),
+            ("readlinkat", "EINVAL", true),
+            ("name_to_handle_at", "EOVERFLOW", true),
+            // Other calls failing with the same errors, or other errors failing the same calls
+            ("mkdir", "ENOENT", false),
+            ("stat", "ENOENT", false),
+            ("unlink", "EACCES", false),
+            ("openat", "EINVAL", false),
+            ("openat", "EOVERFLOW", false),
+        ];
+        assert_eq!(
+            cases.map(|(name, errno, _)| (name, errno, should_retain(&failed(name, errno)))),
+            cases
+        );
+    }
+
+    #[test]
+    fn pending_syscalls_retained() {
+        // Calls interrupted before returning, or failing until retried, are kept, handled or not
+        let futex = make_failed_syscall("futex", vec![], "EAGAIN");
+        let mut clock_nanosleep = make_syscall("clock_nanosleep", vec![], 0);
+        clock_nanosleep.ret_val = None;
+        let items = [
+            SyscallItem::Name {
+                name: futex.name.clone(),
+                ret_val: futex.ret_val,
+            },
+            SyscallItem::Name {
+                name: futex.name,
+                ret_val: None,
+            },
+            SyscallItem::Complete(Box::new(clock_nanosleep)),
+        ];
+        assert_eq!(items.each_ref().map(should_retain), [true; 3]);
+    }
 }

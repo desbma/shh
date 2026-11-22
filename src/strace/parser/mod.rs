@@ -15,14 +15,18 @@ use nix::libc::pid_t;
 
 use super::{Expression, IntegerExpression};
 
-/// Result of parsing a syscall line, for the summarize pipeline
+/// Syscall parsed from strace output
+#[expect(clippy::large_enum_variant)]
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq))]
 pub(crate) enum SyscallItem {
     /// Fully parsed syscall (has a handler)
     Complete(Box<Syscall>),
-    /// Only the syscall name was parsed (no handler needed)
-    NameOnly(SyscallName),
+    /// Only the syscall name and return value were parsed (no handler needed)
+    Name {
+        name: SyscallName,
+        ret_val: Option<IntegerExpression>,
+    },
 }
 
 pub(crate) struct LogParser {
@@ -73,7 +77,7 @@ enum ParsedSyscall {
     /// Complete syscall
     Syscall(Syscall),
     /// Syscall name and return value only
-    NameOnly {
+    Name {
         name: SyscallName,
         ret_val: Option<IntegerExpression>,
     },
@@ -91,15 +95,13 @@ pub(crate) struct SyscallStart {
 
 impl SyscallStart {
     /// Merge syscall start and end to build a complete syscall invocation description
-    pub(crate) fn end(self, end: &SyscallEnd) -> Syscall {
-        debug_assert_eq!(self.pid, end.pid);
-        debug_assert_eq!(self.name, end.name);
+    pub(crate) fn end(self, end: SyscallEnd) -> Syscall {
         Syscall {
             pid: self.pid,
             rel_ts: end.rel_ts,
             name: self.name,
             args: self.args,
-            ret_val: end.ret_val.clone(),
+            ret_val: end.ret_val,
         }
     }
 }
@@ -144,9 +146,7 @@ impl Iterator for LogParser {
                     log::trace!("Parsed line: {line:?}");
                     match parsed {
                         ParsedSyscall::Syscall(sc) => {
-                            if sc.should_retain() {
-                                break SyscallItem::Complete(Box::new(sc));
-                            }
+                            break SyscallItem::Complete(Box::new(sc));
                         }
                         ParsedSyscall::SyscallStart(sc) => {
                             self.unfinished_syscalls.push(sc);
@@ -159,18 +159,12 @@ impl Iterator for LogParser {
                             {
                                 let sc_start =
                                     self.unfinished_syscalls.swap_remove(unfinished_index); // I fucking love Rust <3
-                                let sc = sc_start.end(&sc_end);
-                                if sc.should_retain() {
-                                    break SyscallItem::Complete(Box::new(sc));
-                                }
-                            } else {
-                                log::warn!("Unable to find first part of syscall");
+                                break SyscallItem::Complete(Box::new(sc_start.end(sc_end)));
                             }
+                            log::warn!("Unable to find first part of syscall");
                         }
-                        ParsedSyscall::NameOnly { name, ret_val } => {
-                            if ret_val.as_ref().is_none_or(Syscall::should_retain_ret_val) {
-                                break SyscallItem::NameOnly(name);
-                            }
+                        ParsedSyscall::Name { name, ret_val } => {
+                            break SyscallItem::Name { name, ret_val };
                         }
                     }
                 }
@@ -198,7 +192,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
-    use crate::strace::IntegerExpressionValue;
+    use crate::strace::{BufferExpression, BufferType, IntegerExpressionValue};
 
     macro_rules! assert_snapshot {
         ($e:expr) => {
@@ -421,9 +415,7 @@ mod tests {
         let lines = Cursor::new(
             "1       0.000001 select(4, [3], NULL, NULL, NULL <unfinished ...>
 2       0.000002 clock_gettime(CLOCK_REALTIME, {tv_sec=1130322148, tv_nsec=3977000}) = 0
-1       0.000003 <... select resumed> )      = 1 (in [3])"
-                .as_bytes()
-                .to_vec(),
+1       0.000003 <... select resumed> )      = 1 (in [3])",
         );
         let handled = HashSet::from(["select", "clock_gettime"]);
         let parser = LogParser::new(Box::new(lines), None, handled).unwrap();
@@ -431,7 +423,7 @@ mod tests {
             .into_iter()
             .map(|r| match r.unwrap() {
                 SyscallItem::Complete(sc) => *sc,
-                SyscallItem::NameOnly(_) => panic!(),
+                SyscallItem::Name { .. } => panic!(),
             })
             .collect();
 
@@ -468,149 +460,57 @@ mod tests {
     }
 
     #[test]
-    fn failed_unhandled_syscall_filtered_by_iterator() {
+    fn syscalls_yielded_by_iterator() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        // A failed unhandled syscall (access returning -1 ENOENT) should be filtered out
-        // by the iterator, just like failed handled syscalls are
+        // Calls are yielded, failed or successful, complete, resumed or unhandled
         let lines = Cursor::new(
-            "382944      0.000036 access(\"/etc/ld.so.preload\", R_OK) = -1 ENOENT (No such file or directory)\n"
-                .as_bytes()
-                .to_vec(),
+            "1       0.000001 rmdir(\"\\x2f\\x61\") = -1 EACCES (Permission denied)\n\
+             1       0.000002 unlink(\"\\x2f\\x61\" <unfinished ...>\n\
+             1       0.000003 <... unlink resumed> ) = -1 EACCES (Permission denied)\n\
+             1       0.000004 access(\"\\x2f\\x61\", R_OK) = -1 ENOENT (No such file or directory)\n\
+             1       0.000005 sched_yield() = 0\n",
         );
-        let handled = HashSet::from(["openat"]);
+        let handled = HashSet::from(["rmdir", "unlink"]);
         let parser = LogParser::new(Box::new(lines), None, handled).unwrap();
         let items: Vec<SyscallItem> = parser.into_iter().collect::<Result<_, _>>().unwrap();
-        assert!(items.is_empty());
-    }
 
-    #[test]
-    fn failed_unhandled_resumed_syscall_filtered_by_iterator() {
-        let _ = simple_logger::SimpleLogger::new().init();
-
-        // A failed unhandled resumed syscall should also be filtered out
-        let lines = Cursor::new(
-            "1       0.000001 connect(3, {sa_family=AF_INET}, 16 <unfinished ...>\n\
-             1       0.000003 <... connect resumed> ) = -1 ECONNREFUSED (Connection refused)\n"
-                .as_bytes()
-                .to_vec(),
-        );
-        // connect is not in the handled set
-        let handled = HashSet::from(["openat"]);
-        let parser = LogParser::new(Box::new(lines), None, handled).unwrap();
-        let items: Vec<SyscallItem> = parser.into_iter().collect::<Result<_, _>>().unwrap();
-        assert!(items.is_empty());
-    }
-
-    #[test]
-    fn failure_on_existing_entry_kept_by_iterator() {
-        let _ = simple_logger::SimpleLogger::new().init();
-
-        // Failures on an existing entry are kept, complete or resumed, unlike a creation in an absent directory
-        let lines = Cursor::new(
-            "1       0.000001 rmdir(\"\\x2f\\x74\\x6d\\x70\\x2f\\x64\\x69\\x72\") = -1 ENOTEMPTY (Directory not empty)\n\
-             1       0.000002 mkdir(\"\\x2f\\x74\\x6d\\x70\\x2f\\x61\\x62\\x73\\x65\\x6e\\x74\", 0777) = -1 ENOENT (No such file or directory)\n\
-             1       0.000003 bind(3, {sa_family=AF_UNIX, sun_path=\"\\x2f\\x74\\x6d\\x70\\x2f\\x73\\x6f\\x63\\x6b\"}, 110 <unfinished ...>\n\
-             1       0.000004 <... bind resumed> ) = -1 EADDRINUSE (Address already in use)\n\
-             1       0.000005 removexattr(\"\\x2f\\x74\\x6d\\x70\\x2f\\x66\", \"\\x75\\x73\\x65\\x72\\x2e\\x78\") = -1 ENODATA (No data available)\n"
-                .as_bytes()
-                .to_vec(),
-        );
-        let handled = HashSet::from(["bind", "mkdir", "removexattr", "rmdir"]);
-        let parser = LogParser::new(Box::new(lines), None, handled).unwrap();
-        let syscalls: Vec<Syscall> = parser
-            .into_iter()
-            .map(|r| match r.unwrap() {
-                SyscallItem::Complete(sc) => *sc,
-                SyscallItem::NameOnly(_) => panic!(),
+        let failure = |error: &str| {
+            Some(IntegerExpression {
+                value: IntegerExpressionValue::Literal(-1),
+                metadata: Some(error.as_bytes().to_vec()),
             })
-            .collect();
-
-        assert_snapshot!(syscalls);
-    }
-
-    #[test]
-    fn absent_entry_removal_kept_by_iterator() {
-        let _ = simple_logger::SimpleLogger::new().init();
-
-        // Removals and renames of an absent entry are kept, unlike other calls failing on one
-        let lines = Cursor::new(
-            "1       0.000001 unlink(\"\\x2f\\x61\") = -1 ENOENT (No such file or directory)\n\
-             1       0.000002 unlinkat(AT_FDCWD, \"\\x2f\\x61\", AT_REMOVEDIR) = -1 ENOENT (No such file or directory)\n\
-             1       0.000003 mkdir(\"\\x2f\\x61\\x2f\\x62\", 0777) = -1 ENOENT (No such file or directory)\n\
-             1       0.000004 rmdir(\"\\x2f\\x61\") = -1 ENOENT (No such file or directory)\n\
-             1       0.000005 rename(\"\\x2f\\x61\", \"\\x2f\\x62\") = -1 ENOENT (No such file or directory)\n\
-             1       0.000006 stat(\"\\x2f\\x61\", 0x7ffd5e4b8c10) = -1 ENOENT (No such file or directory)\n\
-             1       0.000007 renameat(AT_FDCWD, \"\\x2f\\x61\", AT_FDCWD, \"\\x2f\\x62\") = -1 ENOENT (No such file or directory)\n\
-             1       0.000008 renameat2(AT_FDCWD, \"\\x2f\\x61\", AT_FDCWD, \"\\x2f\\x62\", RENAME_NOREPLACE <unfinished ...>\n\
-             1       0.000009 <... renameat2 resumed> ) = -1 ENOENT (No such file or directory)\n\
-             1       0.000010 unlink(\"\\x2f\\x61\") = -1 EACCES (Permission denied)\n"
-                .as_bytes()
-                .to_vec(),
+        };
+        let full_failure = |name: &str, rel_ts, error| {
+            SyscallItem::Complete(Box::new(Syscall {
+                pid: 1,
+                rel_ts,
+                name: name.into(),
+                args: vec![Expression::Buffer(BufferExpression {
+                    value: b"/a".to_vec(),
+                    type_: BufferType::Unknown,
+                })],
+                ret_val: failure(error),
+            }))
+        };
+        assert_eq!(
+            items,
+            vec![
+                full_failure("rmdir", 1e-6, "EACCES (Permission denied)"),
+                full_failure("unlink", 3e-6, "EACCES (Permission denied)"),
+                SyscallItem::Name {
+                    name: "access".into(),
+                    ret_val: failure("ENOENT (No such file or directory)"),
+                },
+                SyscallItem::Name {
+                    name: "sched_yield".into(),
+                    ret_val: Some(IntegerExpression {
+                        value: IntegerExpressionValue::Literal(0),
+                        metadata: None,
+                    }),
+                },
+            ]
         );
-        let retained = [
-            "unlink",
-            "unlinkat",
-            "rmdir",
-            "rename",
-            "renameat",
-            "renameat2",
-        ];
-        let handled = retained.into_iter().chain(["mkdir", "stat"]).collect();
-        let parser = LogParser::new(Box::new(lines), None, handled).unwrap();
-        let names: Vec<SyscallName> = parser
-            .into_iter()
-            .map(|r| match r.unwrap() {
-                SyscallItem::Complete(sc) => sc.name,
-                SyscallItem::NameOnly(_) => panic!(),
-            })
-            .collect();
-
-        assert_eq!(names, retained.map(SyscallName::from));
-    }
-
-    #[test]
-    fn existing_path_query_failures_kept_by_iterator() {
-        let _ = simple_logger::SimpleLogger::new().init();
-
-        // Path queries failing after their lookup are kept, unlike other calls failing with the same errors
-        let lines = Cursor::new(
-            "1       0.000001 readlink(\"\\x2f\\x61\", 0x7ffd5e4b8c10, 4096) = -1 EINVAL (Invalid argument)\n\
-             1       0.000002 readlinkat(AT_FDCWD, \"\\x2f\\x61\", 0x7ffd5e4b8c10, 4096) = -1 EINVAL (Invalid argument)\n\
-             1       0.000003 name_to_handle_at(AT_FDCWD, \"\\x2f\\x61\", {handle_bytes=0 => 12}, 0x7ffd5e4b8c0c, AT_HANDLE_FID) = -1 EOVERFLOW (Value too large for defined data type)\n\
-             1       0.000004 openat(AT_FDCWD, \"\\x2f\\x61\", O_RDONLY|O_TMPFILE) = -1 EINVAL (Invalid argument)\n\
-             1       0.000005 openat(AT_FDCWD, \"\\x2f\\x61\", O_RDONLY) = -1 EOVERFLOW (Value too large for defined data type)\n"
-                .as_bytes()
-                .to_vec(),
-        );
-        let retained = ["readlink", "readlinkat", "name_to_handle_at"];
-        let handled = retained.into_iter().chain(["openat"]).collect();
-        let parser = LogParser::new(Box::new(lines), None, handled).unwrap();
-        let names: Vec<SyscallName> = parser
-            .into_iter()
-            .map(|r| match r.unwrap() {
-                SyscallItem::Complete(sc) => sc.name,
-                SyscallItem::NameOnly(_) => panic!(),
-            })
-            .collect();
-
-        assert_eq!(names, retained.map(SyscallName::from));
-    }
-
-    #[test]
-    fn successful_unhandled_syscall_yielded_by_iterator() {
-        let _ = simple_logger::SimpleLogger::new().init();
-
-        // A successful unhandled syscall should still be yielded as NameOnly
-        let lines = Cursor::new(
-            "382944      0.000054 sched_yield() = 0\n"
-                .as_bytes()
-                .to_vec(),
-        );
-        let handled = HashSet::from(["openat"]);
-        let parser = LogParser::new(Box::new(lines), None, handled).unwrap();
-        let items: Vec<SyscallItem> = parser.into_iter().collect::<Result<_, _>>().unwrap();
-        assert_eq!(items, vec![SyscallItem::NameOnly("sched_yield".into())]);
     }
 
     #[test]

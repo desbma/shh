@@ -2,7 +2,7 @@
 source: src/strace/parser/mod.rs
 expression: result
 ---
-Parsed(NameOnly(
+Parsed(Name(
   name: "select",
   ret_val: Some(IntegerExpression(
     value: Literal(1),

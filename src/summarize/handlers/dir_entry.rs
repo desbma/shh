@@ -349,7 +349,7 @@ mod tests {
     fn rename_absent_entry_removes_absent() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        // Failing with ENOENT, which the parser keeps for renames
+        // Failing with ENOENT, which `summarize` keeps for renames
         let sc = make_failed_syscall(
             "rename",
             vec![
@@ -439,8 +439,8 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let existing = temp_dir.path().join("existing");
         File::create(&existing).unwrap();
-        // Failing with EEXIST, which the parser keeps
-        let sc = make_syscall(
+        // Failing with EEXIST, which `summarize` keeps
+        let sc = make_failed_syscall(
             "renameat2",
             vec![
                 named_symbol("AT_FDCWD"),
@@ -449,7 +449,7 @@ mod tests {
                 buf_expr(existing.as_os_str().as_bytes()),
                 named_symbol("RENAME_NOREPLACE"),
             ],
-            -1,
+            "EEXIST",
         );
         assert_eq!(
             summarize_syscall(sc),
@@ -534,7 +534,7 @@ mod tests {
     fn unlink_absent_entry_removes_absent() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        // Failing with ENOENT, which the parser keeps for removals
+        // Failing with ENOENT, which `summarize` keeps for removals
         let sc = make_failed_syscall("unlink", vec![buf_expr(b"/var/lib/absent")], "ENOENT");
         assert_eq!(
             summarize_syscall(sc),
@@ -549,7 +549,7 @@ mod tests {
     fn rmdir_non_empty_requires_same_mount() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        // Failing with ENOTEMPTY, which the parser keeps
+        // Failing with ENOTEMPTY, which `summarize` keeps
         let sc = make_failed_syscall("rmdir", vec![buf_expr(b"/var/lib/full")], "ENOTEMPTY");
         assert_eq!(
             summarize_syscall(sc),
@@ -689,7 +689,7 @@ mod tests {
         unix::fs::symlink(&target_dir, &link_dir).unwrap();
         unix::fs::symlink(temp_dir.path().join("missing"), &existing).unwrap();
         let dir_fd = fd_expr(3, temp_dir.path());
-        // Failing with EEXIST, which the parser keeps, as hard linking a directory never succeeds
+        // Failing with EEXIST, which `summarize` keeps, as hard linking a directory never succeeds
         for (name, args) in [
             (
                 "link",
@@ -709,7 +709,7 @@ mod tests {
                 ],
             ),
         ] {
-            let sc = make_syscall(name, args, -1);
+            let sc = make_failed_syscall(name, args, "EEXIST");
             assert_eq!(
                 summarize_syscall(sc),
                 vec![
@@ -731,11 +731,11 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let existing = temp_dir.path().join("existing");
         File::create(&existing).unwrap();
-        // Failing with EEXIST, which the parser keeps
-        let link = make_syscall(
+        // Failing with EEXIST, which `summarize` keeps
+        let link = make_failed_syscall(
             "link",
             vec![buf_expr(b"/src"), buf_expr(existing.as_os_str().as_bytes())],
-            -1,
+            "EEXIST",
         );
         assert_eq!(
             summarize_syscall(link),

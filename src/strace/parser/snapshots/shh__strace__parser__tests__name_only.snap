@@ -2,7 +2,7 @@
 source: src/strace/parser/mod.rs
 expression: result
 ---
-Parsed(NameOnly(
+Parsed(Name(
   name: "sched_yield",
   ret_val: Some(IntegerExpression(
     value: Literal(0),

@@ -57,7 +57,7 @@ pub(crate) enum ProgramAction {
     SetAttributes(PathBuf),
     /// Set scheduler to a real time one
     SetRealtimeScheduler,
-    /// Names of the syscalls made by the program
+    /// Names of the syscalls retained during summarization
     Syscalls(HashSet<SyscallName>),
     /// Inhibit suspend
     Wakeup,

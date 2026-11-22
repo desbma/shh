@@ -73,7 +73,7 @@ fn parse_syscall_line<'a>(
                         ret_val,
                     }))
                 } else {
-                    ParseLineResult::Parsed(ParsedSyscall::NameOnly {
+                    ParseLineResult::Parsed(ParsedSyscall::Name {
                         name: name.into(),
                         ret_val,
                     })
@@ -112,7 +112,7 @@ fn parse_syscall_line<'a>(
                 }))
             },
         ),
-        // "name only" syscall
+        // Unhandled syscall
         map(
             (
                 verify(parse_name, |name: &str| !names_complete.contains(name)),
@@ -120,7 +120,7 @@ fn parse_syscall_line<'a>(
                 parse_ret_val,
             ),
             |(name, (), ret_val)| {
-                ParseLineResult::Parsed(ParsedSyscall::NameOnly {
+                ParseLineResult::Parsed(ParsedSyscall::Name {
                     name: name.into(),
                     ret_val,
                 })

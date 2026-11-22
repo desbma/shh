@@ -1235,12 +1235,6 @@ mod tests {
                 2,
                 false,
             ),
-            // A failed call returns no descriptor
-            (
-                make_failed_syscall("dup", vec![sock()], "EMFILE"),
-                -1,
-                false,
-            ),
         ] {
             let mut activities = vec![inet_activity(
                 SocketProtocol::Udp,

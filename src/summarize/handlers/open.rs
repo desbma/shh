@@ -179,8 +179,8 @@ mod tests {
             handlers::{
                 FollowSymlink,
                 tests::{
-                    binary_or_flags, buf_expr, fd_expr, int_literal, make_syscall, named_symbol,
-                    summarize_syscall, syscall,
+                    binary_or_flags, buf_expr, fd_expr, int_literal, make_failed_syscall,
+                    make_syscall, named_symbol, summarize_syscall, syscall,
                 },
             },
             program_state, summarize,
@@ -518,7 +518,7 @@ mod tests {
         File::create(&existing).unwrap();
         let existing_bytes = existing.as_os_str().as_bytes();
         let flags = ["O_RDWR", "O_CREAT", "O_EXCL"];
-        // Failing with EEXIST, which the parser keeps
+        // Failing with EEXIST, which `summarize` keeps
         for (name, args) in [
             (
                 "open",
@@ -551,7 +551,7 @@ mod tests {
                 ],
             ),
         ] {
-            let sc = make_syscall(name, args, -1);
+            let sc = make_failed_syscall(name, args, "EEXIST");
             assert_eq!(
                 summarize_syscall(sc),
                 vec![
@@ -601,10 +601,10 @@ mod tests {
             assert_eq!(summarize_syscall(sc), expected);
         }
 
-        // Failing with EEXIST, which the parser keeps, on a symlink the exclusive creation does not follow
+        // Failing with EEXIST, which `summarize` keeps, on a symlink the exclusive creation does not follow
         let link = temp_dir.path().join("link");
         unix::fs::symlink("/dev/null", &link).unwrap();
-        let sc = make_syscall(
+        let sc = make_failed_syscall(
             "openat",
             vec![
                 named_symbol("AT_FDCWD"),
@@ -612,7 +612,7 @@ mod tests {
                 binary_or_flags(&["O_WRONLY", "O_CREAT", "O_EXCL"]),
                 int_literal(0o666),
             ],
-            -1,
+            "EEXIST",
         );
         assert_eq!(
             summarize_syscall(sc),
@@ -638,8 +638,8 @@ mod tests {
         let link = parent.join("link");
         File::create(&target).unwrap();
         unix::fs::symlink(&target, &link).unwrap();
-        // Failing with EEXIST, which the parser keeps
-        let sc = make_syscall(
+        // Failing with EEXIST, which `summarize` keeps
+        let sc = make_failed_syscall(
             "openat",
             vec![
                 named_symbol("AT_FDCWD"),
@@ -647,7 +647,7 @@ mod tests {
                 binary_or_flags(&["O_WRONLY", "O_CREAT", "O_EXCL"]),
                 int_literal(0o644),
             ],
-            -1,
+            "EEXIST",
         );
         assert_eq!(
             summarize_syscall(sc),
@@ -740,9 +740,9 @@ mod tests {
                 ],
             ),
         ] {
-            // Failing with EEXIST, which the parser keeps
+            // Failing with EEXIST, which `summarize` keeps
             assert_eq!(
-                summarize_syscall(make_syscall(name, args, -1)),
+                summarize_syscall(make_failed_syscall(name, args, "EEXIST")),
                 vec![
                     ProgramAction::Read(existing.clone()),
                     ProgramAction::Create(existing.clone()),

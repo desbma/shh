@@ -741,11 +741,11 @@ mod tests {
         let link = temp_dir.path().join("link");
         unix::fs::symlink(temp_dir.path().join("missing"), &link).unwrap();
         for path in [dir, link] {
-            // Failing with EEXIST, which the parser keeps
-            let mkdir = make_syscall(
+            // Failing with EEXIST, which `summarize` keeps
+            let mkdir = make_failed_syscall(
                 "mkdir",
                 vec![buf_expr(path.as_os_str().as_bytes()), int_literal(0o755)],
-                -1,
+                "EEXIST",
             );
             assert_eq!(
                 summarize_syscall(mkdir),
@@ -845,7 +845,7 @@ mod tests {
         let link = temp_dir.path().join("link");
         unix::fs::symlink(temp_dir.path().join("missing"), &link).unwrap();
         // Failing with EEXIST on an existing attribute, after the mount write check
-        let lsetxattr = make_syscall(
+        let lsetxattr = make_failed_syscall(
             "lsetxattr",
             vec![
                 buf_expr(link.as_os_str().as_bytes()),
@@ -854,7 +854,7 @@ mod tests {
                 int_literal(0),
                 named_symbol("XATTR_CREATE"),
             ],
-            -1,
+            "EEXIST",
         );
         assert_eq!(
             summarize_syscall(lsetxattr),
@@ -1184,7 +1184,7 @@ mod tests {
     fn readlink_non_symlink_reads() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        // Failing with EINVAL on an entry that is not a symlink, which the parser keeps
+        // Failing with EINVAL on an entry that is not a symlink, which `summarize` keeps
         let sc = make_failed_syscall(
             "readlink",
             vec![
