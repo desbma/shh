@@ -2,7 +2,7 @@
 
 use std::{
     ffi::OsStr,
-    os::unix::{ffi::OsStrExt as _, fs::FileTypeExt as _},
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
 };
 
@@ -11,6 +11,7 @@ use super::{
     path::PathHandler,
     path_arg,
     walk::{PathWalk, is_pseudo_path, lookup_dir, resolve_path, traverse_path_within},
+    write_action,
 };
 use crate::{
     strace::{Expression, IntegerExpression, Syscall},
@@ -114,28 +115,22 @@ impl SyscallHandler for OpenHandler {
         // A creation failing on an existing entry, like with O_EXCL, depends on it
         let existing = create && !sc.is_successful();
         if !is_pseudo_path(&path) {
-            let char_device = path
-                .metadata()
-                .is_ok_and(|m| m.file_type().is_char_device());
-            if char_device && sc.is_successful() {
-                // A char device is never created by the open that returns it
-                actions.push(ProgramAction::Read(path));
-            } else {
-                // Set actions from flags
-                if existing {
-                    actions.push(ProgramAction::Read(path.clone()));
-                }
-                if create {
-                    actions.push(ProgramAction::Create(path.clone()));
-                }
-                // Character devices remain writable on a read-only filesystem
-                if write && !char_device {
-                    actions.push(ProgramAction::Write(path.clone()));
-                }
-                if read && !existing {
-                    assert!(!path.to_str().is_some_and(|p| p.starts_with("net:")));
-                    actions.push(ProgramAction::Read(path.clone()));
-                }
+            let file_type = path.metadata().ok().map(|m| m.file_type());
+            // An open only creates regular files
+            let create = create && !(sc.is_successful() && file_type.is_some_and(|t| !t.is_file()));
+            // Set actions from flags
+            if existing {
+                actions.push(ProgramAction::Read(path.clone()));
+            }
+            if create {
+                actions.push(ProgramAction::Create(path.clone()));
+            }
+            if write {
+                actions.push(write_action(path.clone(), file_type));
+            }
+            if read && !existing {
+                assert!(!path.to_str().is_some_and(|p| p.starts_with("net:")));
+                actions.push(ProgramAction::Read(path.clone()));
             }
         }
 
@@ -174,6 +169,8 @@ mod tests {
         fs::{self, File},
         os::unix,
     };
+
+    use nix::{sys::stat, unistd};
 
     use super::*;
     use crate::{
@@ -568,35 +565,43 @@ mod tests {
     }
 
     #[test]
-    fn open_char_device_reads() {
+    fn open_special_file_writes() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        for flags in [
-            &["O_WRONLY"][..],
-            &["O_WRONLY", "O_CREAT", "O_TRUNC"],
-            &["O_RDWR"],
+        let temp_dir = tempfile::tempdir().unwrap();
+        let fifo = temp_dir.path().join("fifo");
+        unistd::mkfifo(&fifo, stat::Mode::from_bits(0o666).unwrap()).unwrap();
+        let dev_null = PathBuf::from("/dev/null");
+        let write = ProgramAction::WriteSpecial as fn(PathBuf) -> ProgramAction;
+        let read = ProgramAction::Read as fn(PathBuf) -> ProgramAction;
+        for (path, flags, path_actions) in [
+            (&dev_null, &["O_WRONLY"][..], &[write][..]),
+            (&dev_null, &["O_WRONLY", "O_CREAT", "O_TRUNC"], &[write]),
+            (&dev_null, &["O_RDWR"], &[write, read]),
+            (&dev_null, &["O_RDONLY"], &[read]),
+            (&fifo, &["O_WRONLY"], &[write]),
+            (&fifo, &["O_WRONLY", "O_CREAT", "O_TRUNC"], &[write]),
+            (&fifo, &["O_RDWR"], &[write, read]),
         ] {
             let sc = make_syscall(
                 "openat",
                 vec![
                     named_symbol("AT_FDCWD"),
-                    buf_expr(b"/dev/null"),
+                    buf_expr(path.as_os_str().as_bytes()),
                     binary_or_flags(flags),
                     int_literal(0o666),
                 ],
                 3,
             );
-            assert_eq!(
-                summarize_syscall(sc),
-                vec![
-                    ProgramAction::Read("/dev/null".into()),
-                    ProgramAction::Syscalls(["openat".into()].into()),
-                ]
-            );
+            let mut expected: Vec<_> = path_actions
+                .iter()
+                .map(|action| action(path.clone()))
+                .collect();
+            expected.push(ProgramAction::Syscalls(["openat".into()].into()));
+            assert_eq!(summarize_syscall(sc), expected);
         }
 
         // Failing with EEXIST, which the parser keeps, on a symlink the exclusive creation does not follow
-        let temp_dir = tempfile::tempdir().unwrap();
         let link = temp_dir.path().join("link");
         unix::fs::symlink("/dev/null", &link).unwrap();
         let sc = make_syscall(
@@ -613,7 +618,8 @@ mod tests {
             summarize_syscall(sc),
             vec![
                 ProgramAction::Read(link.clone()),
-                ProgramAction::Create(link),
+                ProgramAction::Create(link.clone()),
+                ProgramAction::WriteSpecial(link),
                 ProgramAction::Syscalls(["openat".into()].into()),
             ]
         );

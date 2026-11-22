@@ -4,6 +4,7 @@ use std::{
     any::{type_name, type_name_of_val},
     collections::HashMap,
     ffi::OsStr,
+    fs::FileType,
     os::{fd::RawFd, unix::ffi::OsStrExt as _},
     path::{Path, PathBuf},
 };
@@ -90,7 +91,7 @@ mod timer;
 mod walk;
 
 pub(crate) use dir_entry::{LinkHandler, RemoveHandler, RenameHandler};
-pub(crate) use fd_fs::{FdWriteHandler, IoctlHandler, StatFdHandler};
+pub(crate) use fd_fs::{FdSetAttributesHandler, IoctlHandler, StatFdHandler};
 pub(crate) use memory::{MemfdCreateHandler, MmapHandler, ShmAtHandler, ShmCtlHandler};
 pub(crate) use open::{MknodHandler, OpenHandler};
 pub(crate) use path::{
@@ -199,6 +200,15 @@ fn path_arg(path: &Expression) -> Result<&Path, HandlerError> {
             type_: BufferType::Unknown,
         }) => Path::new(OsStr::from_bytes(b))
     ))
+}
+
+/// Classify write access by file type, defaulting to `Write` when the type is unknown
+fn write_action(path: PathBuf, file_type: Option<FileType>) -> ProgramAction {
+    if file_type.is_some_and(|t| !(t.is_file() || t.is_dir() || t.is_symlink())) {
+        ProgramAction::WriteSpecial(path)
+    } else {
+        ProgramAction::Write(path)
+    }
 }
 
 /// Get the label of descriptor metadata, its part before any bracketed details

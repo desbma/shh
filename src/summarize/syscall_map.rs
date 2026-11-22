@@ -4,12 +4,12 @@ use super::{
     action::ProgramAction,
     handlers::{
         AccessHandler, ChdirHandler, Clone3Handler, DupHandler, DupQualifier, EpollCtlHandler,
-        ExecHandler, FanotifyMarkHandler, FdOrPath, FdWriteHandler, FollowSymlink, ForkHandler,
-        IoctlHandler, KillHandler, LinkHandler, MemfdCreateHandler, MknodHandler, MmapHandler,
-        MountHandler, NetworkHandler, OpenHandler, PathHandler, PidfdSendSignalHandler,
-        RemoveHandler, RenameHandler, SetSchedulerHandler, SetsockoptHandler, ShmAtHandler,
-        ShmCtlHandler, SockaddrArg, SocketHandler, StatFdHandler, SyscallHandler, TimerHandler,
-        UnshareHandler,
+        ExecHandler, FanotifyMarkHandler, FdOrPath, FdSetAttributesHandler, FollowSymlink,
+        ForkHandler, IoctlHandler, KillHandler, LinkHandler, MemfdCreateHandler, MknodHandler,
+        MmapHandler, MountHandler, NetworkHandler, OpenHandler, PathHandler,
+        PidfdSendSignalHandler, RemoveHandler, RenameHandler, SetSchedulerHandler,
+        SetsockoptHandler, ShmAtHandler, ShmCtlHandler, SockaddrArg, SocketHandler, StatFdHandler,
+        SyscallHandler, TimerHandler, UnshareHandler,
     },
 };
 
@@ -41,13 +41,13 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         relfd: None,
         path: 0,
         follow: FollowSymlink::Always,
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "chown" | "chown32" => &PathHandler {
         relfd: None,
         path: 0,
         follow: FollowSymlink::Always,
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "clock_nanosleep" | "clock_nanosleep_time64" => &TimerHandler { clockid: 0 },
     // Note: strace decodes clone's arguments as a struct, like clone3
@@ -107,12 +107,12 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
     "fchdir" => &ChdirHandler {
         path: FdOrPath::Fd(0),
     },
-    "fchmod" => &FdWriteHandler { fd: 0 },
+    "fchmod" => &FdSetAttributesHandler { fd: 0 },
     "fchmodat" => &PathHandler {
         relfd: Some(0),
         path: 1,
         follow: FollowSymlink::Always,
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "fchmodat2" => &PathHandler {
         relfd: Some(0),
@@ -121,9 +121,9 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
             flags: 3,
             no_follow_flag: "AT_SYMLINK_NOFOLLOW",
         },
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
-    "fchown" | "fchown32" => &FdWriteHandler { fd: 0 },
+    "fchown" | "fchown32" => &FdSetAttributesHandler { fd: 0 },
     "fchownat" => &PathHandler {
         relfd: Some(0),
         path: 1,
@@ -131,7 +131,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
             flags: 4,
             no_follow_flag: "AT_SYMLINK_NOFOLLOW",
         },
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "fcntl" | "fcntl64" => &DupHandler { fd: 0, qualifier: Some(DupQualifier::FcntlCmd(1)) },
     "file_getattr" => &PathHandler {
@@ -150,17 +150,17 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
             flags: 4,
             no_follow_flag: "AT_SYMLINK_NOFOLLOW",
         },
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "fork" => &ForkHandler,
-    "fremovexattr" => &FdWriteHandler { fd: 0 },
-    "fsetxattr" => &FdWriteHandler { fd: 0 },
+    "fremovexattr" => &FdSetAttributesHandler { fd: 0 },
+    "fsetxattr" => &FdSetAttributesHandler { fd: 0 },
     "fstat" | "fstat64" | "oldfstat" => &StatFdHandler { fd: 0 },
     "futimesat" => &PathHandler {
         relfd: Some(0),
         path: 1,
         follow: FollowSymlink::Always,
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "getdents" | "readdir" => &StatFdHandler { fd: 0 },
     "getxattr" => &PathHandler {
@@ -193,7 +193,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         relfd: None,
         path: 0,
         follow: FollowSymlink::OnTrailingSlash,
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "lgetxattr" => &PathHandler {
         relfd: None,
@@ -254,13 +254,13 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         relfd: None,
         path: 0,
         follow: FollowSymlink::OnTrailingSlash,
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "lsetxattr" => &PathHandler {
         relfd: None,
         path: 0,
         follow: FollowSymlink::OnTrailingSlash,
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "lstat" | "lstat64" | "oldlstat" => &PathHandler {
         relfd: None,
@@ -367,7 +367,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         relfd: None,
         path: 0,
         follow: FollowSymlink::Always,
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "removexattrat" => &PathHandler {
         relfd: Some(0),
@@ -376,7 +376,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
             flags: 2,
             no_follow_flag: "AT_SYMLINK_NOFOLLOW",
         },
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "rename" => &RenameHandler {
         relfd_src: None,
@@ -424,7 +424,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         relfd: None,
         path: 0,
         follow: FollowSymlink::Always,
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "setxattrat" => &PathHandler {
         relfd: Some(0),
@@ -433,7 +433,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
             flags: 2,
             no_follow_flag: "AT_SYMLINK_NOFOLLOW",
         },
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "shmat" => &ShmAtHandler { flags: 2 },
     "shmctl" => &ShmCtlHandler { op: 1 },
@@ -502,7 +502,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         relfd: None,
         path: 0,
         follow: FollowSymlink::Always,
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "utimensat" | "utimensat_time64" => &PathHandler {
         relfd: Some(0),
@@ -511,13 +511,13 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
             flags: 3,
             no_follow_flag: "AT_SYMLINK_NOFOLLOW",
         },
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "utimes" => &PathHandler {
         relfd: None,
         path: 0,
         follow: FollowSymlink::Always,
-        action: ProgramAction::Write,
+        action: ProgramAction::SetAttributes,
     },
     "vfork" => &ForkHandler,
 };

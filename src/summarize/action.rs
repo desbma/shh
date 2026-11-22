@@ -43,20 +43,26 @@ pub(crate) enum ProgramAction {
     Read(PathBuf),
     /// Remove a path
     Remove(PathBuf),
+    /// Remove or move an entry of a directory, failing on its absence
+    RemoveAbsentFrom(PathBuf),
     /// Path requiring no mount at or below it
     RequireNoMountWithin(PathBuf),
     /// Paths required to share a mount
     RequireSameMount(PathBuf, PathBuf),
     /// Set privileged timer alarm
     SetAlarm,
+    /// Change the metadata of a path
+    SetAttributes(PathBuf),
     /// Set scheduler to a real time one
     SetRealtimeScheduler,
     /// Names of the syscalls made by the program
     Syscalls(HashSet<SyscallName>),
     /// Inhibit suspend
     Wakeup,
-    /// Modify a path on its filesystem (content, metadata...)
+    /// Open a path not known to be a device, FIFO or socket for writing, truncate it, or check write access to it
     Write(PathBuf),
+    /// Open a device, FIFO or socket for writing, or check write access to it
+    WriteSpecial(PathBuf),
     /// Executable mapping of writable memory, or execute permission set on an existing mapping
     WriteExecuteMemoryMapping,
 }

@@ -316,12 +316,13 @@ pub(crate) enum DeniableAction {
     LockMemoryMapping,
     MknodSpecial,
     NetworkActivity(Box<NetworkActivity>),
-    /// Any `Read`, `Write`, `Exec`, `Create` or `Remove` program action on a matching path
+    /// Any action on a matching path, or a failing removal from a matching directory
     PathAnyAccess(PathDescription),
     Read(PathBuf),
     SetAlarm,
     SetRealtimeScheduler,
     Wakeup,
+    /// Write to a matching path, its attributes excluded
     Write(PathDescription),
     WriteExecuteMemoryMapping,
 }
@@ -351,19 +352,15 @@ impl DeniableAction {
             Self::KillOther => matches!(action, ProgramAction::KillOther),
             Self::LockMemoryMapping => matches!(action, ProgramAction::LockMemoryMapping),
             Self::MknodSpecial => matches!(action, ProgramAction::MknodSpecial),
-            Self::PathAnyAccess(paths) => matches!(
-                action,
-                ProgramAction::Read(p)
-                | ProgramAction::Write(p)
-                | ProgramAction::Exec(p)
-                | ProgramAction::Create(p)
-                | ProgramAction::Remove(p) if paths.matches(p)
-            ),
+            Self::PathAnyAccess(paths) => accessed_path(action).is_some_and(|p| paths.matches(p)),
             Self::Read(path) => matches!(action, ProgramAction::Read(p) if p == path),
             Self::SetAlarm => matches!(action, ProgramAction::SetAlarm),
             Self::SetRealtimeScheduler => matches!(action, ProgramAction::SetRealtimeScheduler),
             Self::Wakeup => matches!(action, ProgramAction::Wakeup),
-            Self::Write(paths) => matches!(action, ProgramAction::Write(p) if paths.matches(p)),
+            Self::Write(paths) => matches!(
+                action,
+                ProgramAction::Write(p) | ProgramAction::WriteSpecial(p) if paths.matches(p)
+            ),
             Self::WriteExecuteMemoryMapping => {
                 matches!(action, ProgramAction::WriteExecuteMemoryMapping)
             }
@@ -428,9 +425,10 @@ impl OptionValueEffect {
         match self {
             OptionValueEffect::DenyAction(denied) => !denied.denies(action),
             OptionValueEffect::ReadOnlyMount(ro_paths) => match action {
-                ProgramAction::Write(path_action) | ProgramAction::Create(path_action) => {
-                    !ro_paths.matches(path_action)
-                }
+                // A special file stays writable on a read-only mount
+                ProgramAction::Write(path_action)
+                | ProgramAction::SetAttributes(path_action)
+                | ProgramAction::Create(path_action) => !ro_paths.matches(path_action),
                 // Removal also writes to the parent directory
                 ProgramAction::Remove(path_action) => {
                     !ro_paths.matches(path_action)
@@ -438,6 +436,8 @@ impl OptionValueEffect {
                             .parent()
                             .is_none_or(|pap| !ro_paths.matches(pap))
                 }
+                // The read-only mount fails the removal before it looks the entry up
+                ProgramAction::RemoveAbsentFrom(dir) => !ro_paths.matches(dir),
                 _ => true,
             },
             OptionValueEffect::NoExecMount(noexec_paths) => match action {
@@ -459,16 +459,23 @@ impl OptionValueEffect {
                 };
                 // A path created on the empty base, outside the exceptions mounting existing host entries
                 let created = |path: &Path| empty_paths.covers_for_read(path) && was_created(path);
+                let writable = |path: &Path| {
+                    !empty_paths.covers_for_write(path)
+                        || created(path)
+                        // The writable base itself exists, empty
+                        || (!empty_paths.base_ro && path == empty_paths.base)
+                };
                 match action {
-                    ProgramAction::Read(path_action) | ProgramAction::Exec(path_action) => {
+                    // A special file stays writable on a read-only mount, so it only needs to exist
+                    ProgramAction::Read(path_action)
+                    | ProgramAction::WriteSpecial(path_action)
+                    | ProgramAction::Exec(path_action) => {
                         !empty_paths.covers_for_read(path_action) || was_created(path_action)
                     }
-                    ProgramAction::Write(path_action) => {
-                        !empty_paths.covers_for_write(path_action)
-                            || created(path_action)
-                            // The writable base itself exists, empty
-                            || (!empty_paths.base_ro && *path_action == empty_paths.base)
-                    }
+                    ProgramAction::Write(path_action)
+                    | ProgramAction::SetAttributes(path_action) => writable(path_action),
+                    // The removal needs a writable directory to fail on the absent entry
+                    ProgramAction::RemoveAbsentFrom(dir) => writable(dir),
                     ProgramAction::Remove(path_action) => {
                         (!empty_paths.covers_for_write(path_action)
                             && path_action
@@ -486,14 +493,9 @@ impl OptionValueEffect {
                     _ => true,
                 }
             }
-            OptionValueEffect::HiddenMount(removed_paths) => match action {
-                ProgramAction::Read(path_action)
-                | ProgramAction::Write(path_action)
-                | ProgramAction::Exec(path_action)
-                | ProgramAction::Create(path_action)
-                | ProgramAction::Remove(path_action) => !removed_paths.matches(path_action),
-                _ => true,
-            },
+            OptionValueEffect::HiddenMount(removed_paths) => {
+                accessed_path(action).is_none_or(|p| !removed_paths.matches(p))
+            }
             OptionValueEffect::DenySyscalls(denied) => match action {
                 ProgramAction::Syscalls(syscalls) => {
                     let denied_syscalls = denied.syscalls();
@@ -670,6 +672,21 @@ impl<T: fmt::Display> fmt::Display for OptionWithValue<T> {
 
 // Syscall groups generated at build time
 include!(concat!(env!("OUT_DIR"), "/systemd_syscall_groups.rs"));
+
+/// Get the path an action accesses, if any
+fn accessed_path(action: &ProgramAction) -> Option<&Path> {
+    match action {
+        ProgramAction::Read(p)
+        | ProgramAction::Write(p)
+        | ProgramAction::WriteSpecial(p)
+        | ProgramAction::SetAttributes(p)
+        | ProgramAction::Exec(p)
+        | ProgramAction::Create(p)
+        | ProgramAction::Remove(p)
+        | ProgramAction::RemoveAbsentFrom(p) => Some(p),
+        _ => None,
+    }
+}
 
 /// Find the deepest common ancestor of two paths
 fn common_ancestor(a: &Path, b: &Path) -> Option<PathBuf> {

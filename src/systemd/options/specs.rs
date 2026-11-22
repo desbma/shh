@@ -636,10 +636,13 @@ impl OptionUpdater for ReadOnlyPaths {
         _prev_actions: &[ProgramAction],
     ) -> Option<OptionValueEffect> {
         let action_path = match action {
-            ProgramAction::Write(action_path) => action_path_exception(action_path.to_owned()),
+            ProgramAction::Write(action_path) | ProgramAction::SetAttributes(action_path) => {
+                action_path_exception(action_path.to_owned())
+            }
             ProgramAction::Create(action_path)
             | ProgramAction::Remove(action_path)
             | ProgramAction::RequireNoMountWithin(action_path) => action_path.parent()?.to_owned(),
+            ProgramAction::RemoveAbsentFrom(dir) => dir.to_owned(),
             ProgramAction::RequireSameMount(path1, path2) => common_ancestor(path1, path2)?,
             _ => return None,
         };
@@ -782,15 +785,18 @@ impl OptionUpdater for InaccessiblePaths {
         prev_actions: &[ProgramAction],
     ) -> Option<OptionValueEffect> {
         let (action_path, action_ro) = match action {
-            ProgramAction::Read(action_path) | ProgramAction::Exec(action_path) => {
-                (action_path.to_owned(), true)
+            ProgramAction::Read(action_path)
+            | ProgramAction::WriteSpecial(action_path)
+            | ProgramAction::Exec(action_path) => (action_path.to_owned(), true),
+            ProgramAction::Write(action_path) | ProgramAction::SetAttributes(action_path) => {
+                (action_path.to_owned(), false)
             }
-            ProgramAction::Write(action_path) => (action_path.to_owned(), false),
             ProgramAction::Create(action_path)
             | ProgramAction::Remove(action_path)
             | ProgramAction::RequireNoMountWithin(action_path) => {
                 (action_path.parent().map(Path::to_path_buf)?, false)
             }
+            ProgramAction::RemoveAbsentFrom(dir) => (dir.to_owned(), false),
             ProgramAction::RequireSameMount(path1, path2) => {
                 (common_ancestor(path1, path2)?, false)
             }

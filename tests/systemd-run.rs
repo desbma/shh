@@ -365,6 +365,15 @@ else:
         }
     }
 
+    /// Profile a command, and run it as a system service with the options generated for every `shh run` option
+    /// set, each checked to include `opt`
+    fn profile_and_run_requiring(cmd: &[&str], opt: &str) {
+        for sd_opts in generate_options(cmd, &ALL_SHH_RUN_OPTS) {
+            assert!(sd_opts.iter().any(|o| o == opt));
+            let _ = systemd_run(cmd, &sd_opts, false);
+        }
+    }
+
     /// PID of the oldest process of the test user, kept running by lingering in the test environment
     fn oldest_test_user_pid() -> String {
         let pgrep = Command::new("pgrep")
@@ -581,13 +590,29 @@ else:
 
     #[test]
     fn systemd_run_write_dev_kmsg() {
-        // Only root can open /dev/kmsg for writing
+        // Only root can open /dev/kmsg for writing, which unlike reading needs no CAP_SYSLOG
         let cmd = [
             "python3",
             "-c",
             "import os; os.close(os.open('/dev/kmsg', os.O_WRONLY))",
         ];
-        profile_and_run(&cmd, false);
+        profile_and_run_dropping(&cmd, &["CAP_SYSLOG"]);
+    }
+
+    #[test]
+    fn systemd_run_write_fifo_read_only() {
+        // Open an existing FIFO for writing on a read-only mount, which a FIFO ignores, with a creation flag that
+        // only creates a regular file; a read-write open does not wait for the other end
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        let fifo = dir.path().join("fifo");
+        create_entry("fifo", &fifo);
+        let cmd = [
+            "python3",
+            "-c",
+            "import os, sys; os.close(os.open(sys.argv[1], os.O_RDWR | os.O_CREAT))",
+            fifo.to_str().unwrap(),
+        ];
+        profile_and_run_requiring(&cmd, "ProtectSystem=strict");
     }
 
     #[test]
@@ -1254,10 +1279,7 @@ ptrace(PTRACE_DETACH, target_pid)
         // Read a file in /home, which ProtectHome=read-only shows
         let home_file = tempfile::NamedTempFile::new_in("/home").unwrap();
         let cmd = ["cat", home_file.path().to_str().unwrap()];
-        for sd_opts in generate_options(&cmd, &ALL_SHH_RUN_OPTS) {
-            assert!(sd_opts.contains(&"ProtectHome=read-only".to_owned()));
-            let _ = systemd_run(&cmd, &sd_opts, false);
-        }
+        profile_and_run_requiring(&cmd, "ProtectHome=read-only");
     }
 
     #[test]
@@ -2021,6 +2043,17 @@ fcntl.ioctl(fd, RTC_SET_TIME, fcntl.ioctl(fd, RTC_RD_TIME, bytes(36)))
         // Set the clock offsets of a new time namespace, which needs CAP_SYS_TIME; creating the namespace needs
         // CAP_SYS_ADMIN, which a user service lacks
         profile_and_run(&["unshare", "--time", "--boottime", "100", "true"], false);
+    }
+
+    #[test]
+    fn systemd_run_clock_file_attributes() {
+        // Change the times of a clock control file, which unlike writing it needs no CAP_SYS_TIME
+        let cmd = [
+            "python3",
+            "-c",
+            "import os; os.utime('/proc/self/timens_offsets')",
+        ];
+        profile_and_run_requiring(&cmd, "ProtectClock=true");
     }
 
     #[test]

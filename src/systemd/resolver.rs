@@ -264,29 +264,44 @@ mod tests {
 
         let (opts, hardening_opts) = test_options_standard(&["ProtectSystem"]);
 
-        let actions = vec![];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].to_string(), "ProtectSystem=strict");
-
-        let actions = vec![ProgramAction::Write("/sys/whatever".into())];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].to_string(), "ProtectSystem=strict");
-
-        let actions = vec![ProgramAction::Write("/var/cache/whatever".into())];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].to_string(), "ProtectSystem=full");
-
-        let actions = vec![ProgramAction::Write("/etc/plop.conf".into())];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].to_string(), "ProtectSystem=true");
-
-        let actions = vec![ProgramAction::Write("/usr/bin/false".into())];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 0);
+        for (actions, expected) in [
+            (vec![], Some("strict")),
+            (
+                vec![ProgramAction::Write("/sys/whatever".into())],
+                Some("strict"),
+            ),
+            (
+                vec![ProgramAction::Write("/var/cache/whatever".into())],
+                Some("full"),
+            ),
+            (
+                vec![ProgramAction::Write("/etc/plop.conf".into())],
+                Some("true"),
+            ),
+            (vec![ProgramAction::Write("/usr/bin/false".into())], None),
+            // A special file stays writable on a read-only mount, unlike its attributes
+            (
+                vec![ProgramAction::WriteSpecial("/usr/lib/fifo".into())],
+                Some("strict"),
+            ),
+            (
+                vec![ProgramAction::SetAttributes("/var/lib/fifo".into())],
+                Some("full"),
+            ),
+            (
+                vec![ProgramAction::SetAttributes("/usr/bin/false".into())],
+                None,
+            ),
+        ] {
+            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(
+                candidates,
+                expected.map(|v| format!("ProtectSystem={v}")).as_slice()
+            );
+        }
     }
 
     #[test]
@@ -342,6 +357,14 @@ mod tests {
             (vec![ProgramAction::Write("/home/user/data".into())], None),
             (vec![ProgramAction::Write("/home/data".into())], None),
             (
+                vec![ProgramAction::WriteSpecial("/home/user/fifo".into())],
+                Some("read-only"),
+            ),
+            (
+                vec![ProgramAction::SetAttributes("/home/user/data".into())],
+                None,
+            ),
+            (
                 vec![ProgramAction::Read("/run/user/1000/data".into())],
                 Some("read-only"),
             ),
@@ -391,10 +414,22 @@ mod tests {
             let actions = [ProgramAction::Write(path.into())];
             assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
         }
+        // An absent entry is absent from the empty mount too, and so is a host directory a rename moves it to
+        let actions = [ProgramAction::RemoveAbsentFrom("/tmp".into())];
+        assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
+        let actions = [
+            ProgramAction::RequireSameMount("/tmp".into(), "/tmp/dir".into()),
+            ProgramAction::RemoveAbsentFrom("/tmp".into()),
+        ];
+        assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
+        let actions = [ProgramAction::RemoveAbsentFrom("/tmp/dir".into())];
+        assert!(resolve(&opts, &actions, &hardening_opts).is_empty());
 
         for action in [
             ProgramAction::Read("/tmp/data".into()),
             ProgramAction::Write("/tmp/data".into()),
+            ProgramAction::WriteSpecial("/tmp/data".into()),
+            ProgramAction::SetAttributes("/tmp/data".into()),
             ProgramAction::Exec("/tmp/data".into()),
             ProgramAction::Remove("/tmp/data".into()),
         ] {
@@ -597,6 +632,8 @@ mod tests {
             ProgramAction::Read("/dev/tty".into()),
             ProgramAction::Read("/dev/ptmx".into()),
             ProgramAction::Read("/dev/log".into()),
+            ProgramAction::WriteSpecial("/dev/null".into()),
+            ProgramAction::WriteSpecial("/dev/log".into()),
             ProgramAction::Write("/dev/pts/0".into()),
             ProgramAction::Write("/dev/shm".into()),
             ProgramAction::Write("/dev/mqueue".into()),
@@ -612,6 +649,9 @@ mod tests {
             ProgramAction::Write("/dev".into()),
             ProgramAction::Write("/dev/null".into()),
             ProgramAction::Write("/dev/log".into()),
+            ProgramAction::SetAttributes("/dev/null".into()),
+            ProgramAction::WriteSpecial("/dev/sda".into()),
+            ProgramAction::RemoveAbsentFrom("/dev".into()),
             ProgramAction::Create("/dev/null".into()),
             ProgramAction::Remove("/dev/null".into()),
             ProgramAction::Remove("/dev/shm".into()),
@@ -629,10 +669,21 @@ mod tests {
         let (opts, hardening_opts) =
             test_options_standard(&["ProtectClock", "CapabilityBoundingSet"]);
         let write = |path: &str| ProgramAction::Write(path.into());
+        let set_attributes = |path: &str| ProgramAction::SetAttributes(path.into());
         // Actions, with whether they need CAP_SYS_TIME
         for (action, needs_sys_time) in [
             (ProgramAction::ControlClock, true),
             (write("/dev/rtc0"), false),
+            (ProgramAction::WriteSpecial("/dev/rtc0".into()), false),
+            (set_attributes("/proc/1234/timens_offsets"), false),
+            (
+                set_attributes("/sys/devices/virtual/ptp/ptp1/pps_enable"),
+                false,
+            ),
+            (
+                set_attributes("/sys/kernel/time/aux_clocks/0/aux_clock_enable"),
+                false,
+            ),
             (write("/proc/1234/timens_offsets"), true),
             (
                 write("/sys/devices/pci0000:00/0000:00:1f.6/ptp/ptp0/pps_enable"),
@@ -736,15 +787,28 @@ mod tests {
 
         let (opts, hardening_opts) = test_options_standard(&["ProtectSystem"]);
 
-        let actions = vec![ProgramAction::Remove("/var/cache/whatever".into())];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].to_string(), "ProtectSystem=full");
-
-        let actions = vec![ProgramAction::Remove("/etc/plop.conf".into())];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].to_string(), "ProtectSystem=true");
+        for (action, expected) in [
+            (
+                ProgramAction::Remove("/var/cache/whatever".into()),
+                "ProtectSystem=full",
+            ),
+            (
+                ProgramAction::RemoveAbsentFrom("/var/cache".into()),
+                "ProtectSystem=full",
+            ),
+            (
+                ProgramAction::Remove("/etc/plop.conf".into()),
+                "ProtectSystem=true",
+            ),
+            (
+                ProgramAction::RemoveAbsentFrom("/etc".into()),
+                "ProtectSystem=true",
+            ),
+        ] {
+            let candidates = resolve(&opts, &[action], &hardening_opts);
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].to_string(), expected);
+        }
     }
 
     #[test]
@@ -753,15 +817,19 @@ mod tests {
 
         let (opts, hardening_opts) = test_options_strict(&["ReadOnlyPaths"]);
 
-        let actions = vec![
-            ProgramAction::Write("/var/dir/data".into()),
-            ProgramAction::Remove("/var/dir/data".into()),
-        ];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 3);
-        assert_eq!(candidates[0].to_string(), "ReadOnlyPaths=-/");
-        assert_eq!(candidates[1].to_string(), "ReadWritePaths=-/var/dir");
-        assert_eq!(candidates[2].to_string(), "PrivateMounts=true");
+        for actions in [
+            vec![
+                ProgramAction::Write("/var/dir/data".into()),
+                ProgramAction::Remove("/var/dir/data".into()),
+            ],
+            vec![ProgramAction::RemoveAbsentFrom("/var/dir".into())],
+        ] {
+            let candidates = resolve(&opts, &actions, &hardening_opts);
+            assert_eq!(candidates.len(), 3);
+            assert_eq!(candidates[0].to_string(), "ReadOnlyPaths=-/");
+            assert_eq!(candidates[1].to_string(), "ReadWritePaths=-/var/dir");
+            assert_eq!(candidates[2].to_string(), "PrivateMounts=true");
+        }
     }
 
     #[test]
@@ -774,12 +842,111 @@ mod tests {
         for actions in [
             vec![remove.clone()],
             vec![ProgramAction::Write("/var/dir/data".into()), remove],
+            vec![ProgramAction::RemoveAbsentFrom("/var/dir".into())],
         ] {
             let candidates = resolve(&opts, &actions, &hardening_opts);
             assert_eq!(candidates.len(), 3);
             assert_eq!(candidates[0].to_string(), "TemporaryFileSystem=/:ro");
             assert_eq!(candidates[1].to_string(), "BindPaths=-/var/dir");
             assert_eq!(candidates[2].to_string(), "PrivateMounts=true");
+        }
+    }
+
+    #[test]
+    fn resolve_read_only_paths_special_file() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let (opts, hardening_opts) = test_options_strict(&["ReadOnlyPaths"]);
+
+        let write = ProgramAction::WriteSpecial("/var/lib/fifo".into());
+        let set_attributes = ProgramAction::SetAttributes("/var/lib/fifo".into());
+        let writable = [
+            "ReadOnlyPaths=-/",
+            "ReadWritePaths=-/var/lib/fifo",
+            "PrivateMounts=true",
+        ];
+        for (actions, expected) in [
+            (vec![write.clone()], &["ReadOnlyPaths=-/"][..]),
+            (vec![set_attributes.clone()], &writable),
+            (vec![write.clone(), set_attributes.clone()], &writable),
+            (vec![set_attributes, write], &writable),
+        ] {
+            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(candidates, expected);
+        }
+    }
+
+    #[test]
+    fn resolve_inaccessible_paths_special_file() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let (opts, hardening_opts) = test_options_strict(&["InaccessiblePaths"]);
+
+        let write = ProgramAction::WriteSpecial("/var/lib/fifo".into());
+        let set_attributes = ProgramAction::SetAttributes("/var/lib/fifo".into());
+        let writable = [
+            "TemporaryFileSystem=/:ro",
+            "BindPaths=-/var/lib/fifo",
+            "PrivateMounts=true",
+        ];
+        for (actions, expected) in [
+            (
+                vec![write.clone()],
+                [
+                    "TemporaryFileSystem=/:ro",
+                    "BindReadOnlyPaths=-/var/lib/fifo",
+                    "PrivateMounts=true",
+                ],
+            ),
+            (vec![set_attributes.clone()], writable),
+            (vec![write.clone(), set_attributes.clone()], writable),
+            (vec![set_attributes, write], writable),
+        ] {
+            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(candidates, expected);
+        }
+    }
+
+    #[test]
+    fn resolve_rename_absent_entry() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        // A rename across two directories failing on an absent entry
+        let actions = [
+            ProgramAction::RequireSameMount("/var/lib/a".into(), "/var/lib/b".into()),
+            ProgramAction::RemoveAbsentFrom("/var/lib/a".into()),
+        ];
+        for (name, expected) in [
+            ("ProtectSystem", &["ProtectSystem=full"][..]),
+            (
+                "ReadOnlyPaths",
+                &[
+                    "ReadOnlyPaths=-/",
+                    "ReadWritePaths=-/var/lib",
+                    "PrivateMounts=true",
+                ],
+            ),
+            (
+                "InaccessiblePaths",
+                &[
+                    "TemporaryFileSystem=/:ro",
+                    "BindPaths=-/var/lib",
+                    "PrivateMounts=true",
+                ],
+            ),
+        ] {
+            let (opts, hardening_opts) = test_options_strict(&[name]);
+            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(candidates, expected);
         }
     }
 
@@ -1633,6 +1800,7 @@ mod tests {
         for (action, drops_cap_block_suspend) in [
             (ProgramAction::Write(path.into()), false),
             (ProgramAction::Write("/sys/power/wake_unlock".into()), false),
+            (ProgramAction::SetAttributes(path.into()), true),
             // A walk staying on one mount, and a creation failing on the existing file
             (
                 ProgramAction::RequireSameMount("/sys/power".into(), path.into()),
@@ -1645,6 +1813,25 @@ mod tests {
             assert_eq!(
                 candidates[0].to_string().contains("CAP_BLOCK_SUSPEND"),
                 drops_cap_block_suspend
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_capability_bounding_set_syslog() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let (opts, hardening_opts) = test_options_standard(&["CapabilityBoundingSet"]);
+
+        for (action, drops_cap_syslog) in [
+            (ProgramAction::Read("/dev/kmsg".into()), false),
+            (ProgramAction::WriteSpecial("/dev/kmsg".into()), true),
+        ] {
+            let candidates = resolve(&opts, &[action], &hardening_opts);
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(
+                candidates[0].to_string().contains("CAP_SYSLOG"),
+                drops_cap_syslog
             );
         }
     }

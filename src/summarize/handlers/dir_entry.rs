@@ -70,11 +70,10 @@ impl SyscallHandler for RenameHandler {
                 dir_dst.clone(),
             ));
         }
-        // A rename of an absent entry still writes to both directories
+        // A rename failing on an absent entry
         if sc.errno() == Some("ENOENT") {
-            if let (Some(dir_src), Some(dir_dst)) = (dir_src, dir_dst) {
-                actions.push(ProgramAction::Write(dir_src));
-                actions.push(ProgramAction::Write(dir_dst));
+            if let Some(dir_src) = dir_src {
+                actions.push(ProgramAction::RemoveAbsentFrom(dir_src));
             }
             return Ok(());
         }
@@ -118,14 +117,17 @@ impl SyscallHandler for RemoveHandler {
         actions: &mut Vec<ProgramAction>,
         state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
-        let path = self.path.handle_path(sc, actions, state)?;
-        // Unless absent, the entry must not be a mount point, so it must share the mount of its directory
-        if sc.errno() != Some("ENOENT")
-            && let Some(path) = path
+        if let Some(path) = self.path.handle_path(sc, actions, state)?
             && let Some(dir) = path.parent()
         {
             let dir = dir.to_owned();
-            actions.push(ProgramAction::RequireSameMount(path, dir));
+            actions.push(if sc.errno() == Some("ENOENT") {
+                // A removal failing on an absent entry
+                ProgramAction::RemoveAbsentFrom(dir)
+            } else {
+                // The entry must not be a mount point, so it must share the mount of its directory
+                ProgramAction::RequireSameMount(path, dir)
+            });
         }
         Ok(())
     }
@@ -344,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn rename_absent_entry_writes_dirs() {
+    fn rename_absent_entry_removes_absent() {
         let _ = simple_logger::SimpleLogger::new().init();
 
         // Failing with ENOENT, which the parser keeps for renames
@@ -360,8 +362,7 @@ mod tests {
             summarize_syscall(sc),
             vec![
                 ProgramAction::RequireSameMount("/var/lib/apt".into(), "/var/lib/misc".into()),
-                ProgramAction::Write("/var/lib/apt".into()),
-                ProgramAction::Write("/var/lib/misc".into()),
+                ProgramAction::RemoveAbsentFrom("/var/lib/apt".into()),
                 ProgramAction::Syscalls(["rename".into()].into()),
             ]
         );
@@ -530,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn unlink_absent_entry_writes_dir() {
+    fn unlink_absent_entry_removes_absent() {
         let _ = simple_logger::SimpleLogger::new().init();
 
         // Failing with ENOENT, which the parser keeps for removals
@@ -538,7 +539,7 @@ mod tests {
         assert_eq!(
             summarize_syscall(sc),
             vec![
-                ProgramAction::Write("/var/lib".into()),
+                ProgramAction::RemoveAbsentFrom("/var/lib".into()),
                 ProgramAction::Syscalls(["unlink".into()].into()),
             ]
         );

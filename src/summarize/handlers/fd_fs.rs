@@ -47,11 +47,11 @@ impl SyscallHandler for StatFdHandler {
 }
 
 /// Handler for syscalls changing the attributes of the file of a descriptor
-pub(crate) struct FdWriteHandler {
+pub(crate) struct FdSetAttributesHandler {
     pub fd: usize,
 }
 
-impl SyscallHandler for FdWriteHandler {
+impl SyscallHandler for FdSetAttributesHandler {
     fn handle(
         &self,
         sc: &Syscall,
@@ -59,7 +59,7 @@ impl SyscallHandler for FdWriteHandler {
         state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
         if let Some(path) = fd_path(self.fd.extract(sc)?, actions, &state.cur_dir) {
-            actions.push(ProgramAction::Write(path));
+            actions.push(ProgramAction::SetAttributes(path));
         }
         Ok(())
     }
@@ -79,7 +79,7 @@ impl SyscallHandler for IoctlHandler {
         state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
         /// Requests changing the attributes of the file of the descriptor
-        const ATTR_WRITE_REQUESTS: [&str; 7] = [
+        const SET_ATTRIBUTES_REQUESTS: [&str; 7] = [
             "FS_IOC32_SETFLAGS",
             "FS_IOC32_SETVERSION",
             "FS_IOC_ENABLE_VERITY",
@@ -147,10 +147,10 @@ impl SyscallHandler for IoctlHandler {
         if request.is_any_flag_set(&VIRTUAL_CONSOLE_CONTROL_REQUESTS) {
             actions.push(ProgramAction::ControlVirtualConsole);
         }
-        if request.is_any_flag_set(&ATTR_WRITE_REQUESTS)
+        if request.is_any_flag_set(&SET_ATTRIBUTES_REQUESTS)
             && let Some(path) = fd_path(self.fd.extract(sc)?, actions, &state.cur_dir)
         {
-            actions.push(ProgramAction::Write(path));
+            actions.push(ProgramAction::SetAttributes(path));
         }
         Ok(())
     }
@@ -376,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn fd_writes_write_fd_path() {
+    fn fd_attribute_changes_set_fd_path_attributes() {
         let _ = simple_logger::SimpleLogger::new().init();
 
         // Descriptor of a file opened read-only
@@ -447,7 +447,7 @@ mod tests {
             assert_eq!(
                 summarize_syscall(sc),
                 vec![
-                    ProgramAction::Write("/var/lib/test".into()),
+                    ProgramAction::SetAttributes("/var/lib/test".into()),
                     ProgramAction::Syscalls([name].into()),
                 ]
             );

@@ -5,6 +5,7 @@ use std::{os::unix::ffi::OsStrExt as _, path::PathBuf};
 use super::{
     ExtractArg as _, HandlerError, SyscallHandler, path_arg,
     walk::{resolve_path, traverse_path},
+    write_action,
 };
 use crate::{
     strace::{Expression, IntegerExpression, IntegerExpressionValue, NamedSymbol, Syscall},
@@ -96,11 +97,8 @@ impl PathHandler {
             traverse_path(&mut path, follow, actions);
         }
         if matches!(self.follow, FollowSymlink::Never) && !sc.is_successful() {
-            // A removal of an absent entry still writes to its directory
+            // A call failing on an absent entry does not act on it
             if sc.errno() == Some("ENOENT") {
-                if let Some(dir) = path.parent() {
-                    actions.push(ProgramAction::Write(dir.to_owned()));
-                }
                 return Ok(Some(path));
             }
             // A call failing on an existing entry, like a creation with EEXIST, depends on it, and acts on it in a
@@ -142,11 +140,8 @@ impl SyscallHandler for AccessHandler {
         );
         if let Some(path) = self.path.handle_path(sc, actions, state)? {
             let file_type = path.symlink_metadata().ok().map(|m| m.file_type());
-            // A device, FIFO or socket stays writable on a read-only mount
-            if mode.is_flag_set("W_OK")
-                && file_type.is_none_or(|t| t.is_file() || t.is_dir() || t.is_symlink())
-            {
-                actions.push(ProgramAction::Write(path.clone()));
+            if mode.is_flag_set("W_OK") {
+                actions.push(write_action(path.clone(), file_type));
             }
             // Only a regular file can be executed
             if mode.is_flag_set("X_OK") && file_type.is_none_or(|t| t.is_file()) {
@@ -425,7 +420,7 @@ mod tests {
             assert_eq!(
                 summarize(syscalls, program_state()).unwrap(),
                 vec![
-                    ProgramAction::Write("/var/lib/test".into()),
+                    ProgramAction::SetAttributes("/var/lib/test".into()),
                     ProgramAction::Syscalls([name.into()].into()),
                 ]
             );
@@ -493,17 +488,17 @@ mod tests {
         assert_eq!(
             summarize(syscalls, state).unwrap(),
             vec![
-                ProgramAction::Write(link.clone()),
+                ProgramAction::SetAttributes(link.clone()),
                 ProgramAction::Read(link.clone()),
-                ProgramAction::Write(target.clone()),
+                ProgramAction::SetAttributes(target.clone()),
                 ProgramAction::Read(link.clone()),
-                ProgramAction::Write(target.clone()),
+                ProgramAction::SetAttributes(target.clone()),
                 ProgramAction::Read(link.clone()),
                 ProgramAction::Write(target),
                 ProgramAction::Remove(link.clone()),
                 ProgramAction::RequireSameMount(link, temp_dir.path().to_owned()),
                 ProgramAction::Read(link_dir.clone()),
-                ProgramAction::Write(target_dir.clone()),
+                ProgramAction::SetAttributes(target_dir.clone()),
                 ProgramAction::Read(link_dir),
                 ProgramAction::Remove(target_dir.join("file")),
                 ProgramAction::RequireSameMount(target_dir.join("file"), target_dir.clone()),
@@ -547,7 +542,7 @@ mod tests {
         assert_eq!(
             summarize(syscalls, state).unwrap(),
             vec![
-                ProgramAction::Write(link),
+                ProgramAction::SetAttributes(link),
                 ProgramAction::Syscalls(["fchownat".into()].into()),
             ]
         );
@@ -566,13 +561,13 @@ mod tests {
         for (flags, path_actions) in [
             (
                 named_symbol("AT_SYMLINK_NOFOLLOW"),
-                vec![ProgramAction::Write(link.clone())],
+                vec![ProgramAction::SetAttributes(link.clone())],
             ),
             (
                 int_literal(0),
                 vec![
                     ProgramAction::Read(link.clone()),
-                    ProgramAction::Write(target.clone()),
+                    ProgramAction::SetAttributes(target.clone()),
                 ],
             ),
         ] {
@@ -864,7 +859,7 @@ mod tests {
         assert_eq!(
             summarize_syscall(lsetxattr),
             vec![
-                ProgramAction::Write(link),
+                ProgramAction::SetAttributes(link),
                 ProgramAction::Syscalls(["lsetxattr".into()].into()),
             ]
         );
@@ -886,7 +881,7 @@ mod tests {
             assert_eq!(
                 summarize([Ok(lchown(link_bytes))], program_state()).unwrap(),
                 vec![
-                    ProgramAction::Write(link.clone()),
+                    ProgramAction::SetAttributes(link.clone()),
                     ProgramAction::Syscalls([name.into()].into()),
                 ]
             );
@@ -899,7 +894,7 @@ mod tests {
                     .unwrap(),
                     vec![
                         ProgramAction::Read(link.clone()),
-                        ProgramAction::Write(target.clone()),
+                        ProgramAction::SetAttributes(target.clone()),
                         ProgramAction::Syscalls([name.into()].into()),
                     ]
                 );
@@ -1248,11 +1243,14 @@ mod tests {
                     ProgramAction::Write(dir.clone()),
                 ],
             ),
-            // A device stays writable on a read-only mount, and can not be executed
+            // A device can not be executed
             (
                 &dev_null,
                 binary_or_flags(&["R_OK", "W_OK", "X_OK"]),
-                vec![ProgramAction::Read(dev_null.clone())],
+                vec![
+                    ProgramAction::Read(dev_null.clone()),
+                    ProgramAction::WriteSpecial(dev_null.clone()),
+                ],
             ),
         ] {
             let path = buf_expr(path.as_os_str().as_bytes());

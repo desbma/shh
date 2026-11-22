@@ -87,7 +87,7 @@ where
     // Almost free optimization
     actions.dedup();
 
-    // Create single action with all syscalls for efficient handling of seccomp filters
+    // Create single action with the names of all syscalls
     actions.push(ProgramAction::Syscalls(stats.keys().cloned().collect()));
 
     // Report stats
