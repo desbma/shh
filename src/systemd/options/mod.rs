@@ -314,6 +314,7 @@ pub(crate) enum DeniableAction {
     HugePageMemoryMapping,
     KillOther,
     LockMemoryMapping,
+    MakeMemoryExecutable,
     MknodSpecial,
     NetworkActivity(Box<NetworkActivity>),
     /// Any action on a matching path, or a failing removal from a matching directory
@@ -351,6 +352,7 @@ impl DeniableAction {
             }
             Self::KillOther => matches!(action, ProgramAction::KillOther),
             Self::LockMemoryMapping => matches!(action, ProgramAction::LockMemoryMapping),
+            Self::MakeMemoryExecutable => matches!(action, ProgramAction::MakeMemoryExecutable),
             Self::MknodSpecial => matches!(action, ProgramAction::MknodSpecial),
             Self::PathAnyAccess(paths) => accessed_path(action).is_some_and(|p| paths.matches(p)),
             Self::Read(path) => matches!(action, ProgramAction::Read(p) if p == path),

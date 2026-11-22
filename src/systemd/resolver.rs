@@ -615,6 +615,24 @@ mod tests {
     }
 
     #[test]
+    fn resolve_memory_deny_write_execute() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let (opts, hardening_opts) = test_options_standard(&["MemoryDenyWriteExecute"]);
+        let expected = [OptionWithValue {
+            name: "MemoryDenyWriteExecute",
+            value: OptionValue::Boolean(true),
+        }];
+        assert_eq!(resolve(&opts, &[], &hardening_opts), expected);
+        for action in [
+            ProgramAction::MakeMemoryExecutable,
+            ProgramAction::WriteExecuteMemoryMapping,
+        ] {
+            assert!(resolve(&opts, &[action], &hardening_opts).is_empty());
+        }
+    }
+
+    #[test]
     fn resolve_private_devices() {
         let _ = simple_logger::SimpleLogger::new().init();
 

@@ -35,6 +35,8 @@ pub(crate) enum ProgramAction {
     KillOther,
     /// Lock memory mapping
     LockMemoryMapping,
+    /// Set execute permission on an existing memory mapping, or attach a shared memory segment with it
+    MakeMemoryExecutable,
     /// Create special files
     MknodSpecial,
     /// Network (socket) activity
@@ -63,7 +65,7 @@ pub(crate) enum ProgramAction {
     Write(PathBuf),
     /// Open a device, FIFO or socket for writing, or check write access to it
     WriteSpecial(PathBuf),
-    /// Executable mapping of writable memory, or execute permission set on an existing mapping
+    /// Create a memory mapping both writable and executable
     WriteExecuteMemoryMapping,
 }
 

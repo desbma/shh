@@ -568,9 +568,10 @@ impl OptionSpec for MemoryDenyWriteExecute {
             name: "MemoryDenyWriteExecute",
             possible_values: vec![OptionValueDescription {
                 value: OptionValue::Boolean(true),
-                desc: OptionEffect::Simple(OptionValueEffect::DenyAction(
-                    DeniableAction::WriteExecuteMemoryMapping,
-                )),
+                desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
+                    OptionValueEffect::DenyAction(DeniableAction::MakeMemoryExecutable),
+                    OptionValueEffect::DenyAction(DeniableAction::WriteExecuteMemoryMapping),
+                ])),
             }],
             updater: None,
         }

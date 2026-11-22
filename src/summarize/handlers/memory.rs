@@ -72,7 +72,9 @@ impl SyscallHandler for MmapHandler {
             if let Some(path) = fd.and_then(|fd| fd_path(fd, actions, &state.cur_dir)) {
                 actions.push(ProgramAction::Exec(path));
             }
-            if sc.name.ends_with("mprotect") || prot_val.is_flag_set("PROT_WRITE") {
+            if sc.name.ends_with("mprotect") {
+                actions.push(ProgramAction::MakeMemoryExecutable);
+            } else if prot_val.is_flag_set("PROT_WRITE") {
                 actions.push(ProgramAction::WriteExecuteMemoryMapping);
             }
         }
@@ -99,7 +101,7 @@ impl SyscallHandler for ShmAtHandler {
             Expression::Integer(IntegerExpression { value: flags, .. }) => flags
         );
         if flags.is_flag_set("SHM_EXEC") {
-            actions.push(ProgramAction::WriteExecuteMemoryMapping);
+            actions.push(ProgramAction::MakeMemoryExecutable);
         }
         Ok(())
     }
@@ -379,51 +381,28 @@ mod tests {
     }
 
     #[test]
-    fn mprotect_handler_write() {
-        let handler = MmapHandler {
-            prot: 0,
-            flags: None,
-            fd: None,
-        };
-        let sc = make_syscall(
-            "mprotect",
-            vec![
-                binary_or_flags(&["PROT_WRITE"]),
-                int_literal(0x1000),
-                int_literal(4096),
-            ],
-            0,
-        );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert!(actions.is_empty());
-    }
-
-    #[test]
-    fn mprotect_handler_exec_write() {
-        let handler = MmapHandler {
-            prot: 0,
-            flags: None,
-            fd: None,
-        };
-        let sc = make_syscall(
-            "mprotect",
-            vec![
-                binary_or_flags(&["PROT_EXEC", "PROT_WRITE"]),
-                int_literal(0x1000),
-                int_literal(4096),
-            ],
-            0,
-        );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::WriteExecuteMemoryMapping]);
+    fn mprotect_exec() {
+        for name in ["mprotect", "pkey_mprotect"] {
+            for (prot, mut expected) in [
+                (&["PROT_WRITE"][..], vec![]),
+                (&["PROT_EXEC"], vec![ProgramAction::MakeMemoryExecutable]),
+                (
+                    &["PROT_EXEC", "PROT_WRITE"],
+                    vec![ProgramAction::MakeMemoryExecutable],
+                ),
+            ] {
+                let mut args = vec![
+                    int_literal(0x1000),
+                    int_literal(4096),
+                    binary_or_flags(prot),
+                ];
+                if name == "pkey_mprotect" {
+                    args.push(int_literal(-1));
+                }
+                expected.push(ProgramAction::Syscalls([name.into()].into()));
+                assert_eq!(summarize_syscall(make_syscall(name, args, 0)), expected);
+            }
+        }
     }
 
     #[test]
@@ -490,11 +469,11 @@ mod tests {
             (named_symbol("SHM_RDONLY"), vec![]),
             (
                 named_symbol("SHM_EXEC"),
-                vec![ProgramAction::WriteExecuteMemoryMapping],
+                vec![ProgramAction::MakeMemoryExecutable],
             ),
             (
                 binary_or_flags(&["SHM_RDONLY", "SHM_EXEC"]),
-                vec![ProgramAction::WriteExecuteMemoryMapping],
+                vec![ProgramAction::MakeMemoryExecutable],
             ),
         ] {
             expected.push(ProgramAction::Syscalls(["shmat".into()].into()));
