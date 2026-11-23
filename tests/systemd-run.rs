@@ -719,6 +719,17 @@ else:
     }
 
     #[test]
+    fn systemd_run_bind_port_0() {
+        // Bind a port the kernel picks, which a SocketBindDeny= rule without port denies
+        let cmd = [
+            "python3",
+            "-c",
+            "import socket; s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind((\"127.0.0.1\", 0))",
+        ];
+        profile_and_run(&cmd, false);
+    }
+
+    #[test]
     fn systemd_run_bind_unix() {
         // Bind a Unix socket, a write to its directory, that clients outside the service reach
         for dir in ["/var/lib", "/tmp"] {

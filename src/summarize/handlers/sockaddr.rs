@@ -22,7 +22,7 @@ use crate::{
     summarize::{
         ProgramState,
         action::{
-            ActivityAddress, NetworkActivity, NetworkActivityKind, NetworkPort, ProgramAction,
+            ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramAction,
             SocketFamily, SocketType,
         },
     },
@@ -291,17 +291,10 @@ fn handle_sockaddr(
                     value: IntegerExpressionValue::Literal(port_val),
                     ..
                 })) => {
-                    if *port_val == 0 {
-                        // 0 lets the kernel pick a port, we don't know which one
-                        None
-                    } else {
-                        Some(NetworkPort::from(
-                            TryInto::<u16>::try_into(*port_val)
-                                .ok()
-                                .and_then(NonZeroU16::new)
-                                .ok_or_else(|| err_value!(*port_val, i64 => NetworkPort))?,
-                        ))
-                    }
+                    let port =
+                        u16::try_from(*port_val).map_err(|_| err_value!(*port_val, i64 => u16))?;
+                    // 0 lets the kernel pick a port
+                    Some(NonZeroU16::new(port).map_or(LocalPort::KernelPicked, LocalPort::Fixed))
                 }
                 _ => unreachable!(),
             },
@@ -319,7 +312,7 @@ fn handle_sockaddr(
 fn push_socket_activity(
     sc: &Syscall,
     fd: &Expression,
-    local_port: Option<NetworkPort>,
+    local_port: Option<LocalPort>,
     address: ActivityAddress,
     actions: &mut Vec<ProgramAction>,
     state: &ProgramState,
@@ -887,6 +880,35 @@ mod tests {
         assert_eq!(
             summarize(syscalls, program_state()).unwrap(),
             [activities, vec![ProgramAction::Syscalls(names)]].concat()
+        );
+    }
+
+    #[test]
+    fn bind_port_0() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        assert_network_activities(
+            vec![
+                inet_socket("SOCK_STREAM", "TCP:[7]"),
+                make_bind_inet(1000, 3, 0),
+            ],
+            vec![
+                inet_activity(
+                    SocketType::Stream,
+                    NetworkActivityKind::SocketCreation,
+                    ActivityAddress::None,
+                ),
+                ProgramAction::NetworkActivity(
+                    NetworkActivity {
+                        af: SocketFamily::Ipv4,
+                        socket_type: SocketType::Stream,
+                        kind: NetworkActivityKind::Bind,
+                        local_port: Some(LocalPort::KernelPicked),
+                        address: ActivityAddress::Ip(Ipv4Addr::UNSPECIFIED.into()),
+                    }
+                    .into(),
+                ),
+            ],
         );
     }
 

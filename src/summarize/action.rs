@@ -1,12 +1,7 @@
 //! Program runtime actions
 
 use std::{
-    collections::HashSet,
-    convert::Infallible,
-    fmt::{self, Display},
-    net::IpAddr,
-    num::NonZeroU16,
-    path::PathBuf,
+    collections::HashSet, convert::Infallible, net::IpAddr, num::NonZeroU16, path::PathBuf,
     str::FromStr,
 };
 
@@ -87,10 +82,18 @@ pub(crate) struct NetworkActivity {
     pub af: SocketFamily,
     pub socket_type: SocketType,
     pub kind: NetworkActivityKind,
-    /// Nonzero local port a bind names
-    pub local_port: Option<NetworkPort>,
+    /// Local port a bind names
+    pub local_port: Option<LocalPort>,
     // Note: this account for source and destination addresses
     pub address: ActivityAddress,
+}
+
+/// Local port a bind asks for
+#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum LocalPort {
+    /// Any free port, picked by the kernel
+    KernelPicked,
+    Fixed(NonZeroU16),
 }
 
 /// Address of a network activity
@@ -134,21 +137,6 @@ impl NetworkActivityKind {
             | "sendfile64" => NetworkActivityKind::SendRecv,
             _ => unreachable!("{:?}", sc),
         }
-    }
-}
-
-#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct NetworkPort(NonZeroU16);
-
-impl From<NonZeroU16> for NetworkPort {
-    fn from(value: NonZeroU16) -> Self {
-        Self(value)
-    }
-}
-
-impl Display for NetworkPort {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
     }
 }
 

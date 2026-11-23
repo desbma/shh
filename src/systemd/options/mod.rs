@@ -16,8 +16,8 @@ use std::{
 use crate::{
     cl::HardeningOptions,
     summarize::{
-        ActivityAddress, NetworkActivity, NetworkActivityKind, NetworkPort, PathWalk,
-        ProgramAction, SocketFamily, SocketType, split_last_command, traverse_path_within,
+        ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, PathWalk, ProgramAction,
+        SocketFamily, SocketType, split_last_command, traverse_path_within,
     },
     sysctl,
     systemd::{self, KernelVersion, SystemdVersion, options::specs::OPTION_SPECS},
@@ -312,7 +312,7 @@ pub(crate) struct NetworkDenial {
     pub af: SetSpecifier<SocketFamily>,
     pub socket_type: SetSpecifier<SocketType>,
     pub kind: SetSpecifier<NetworkActivityKind>,
-    pub local_port: SetSpecifier<NetworkPort>,
+    pub local_port: SetSpecifier<LocalPort>,
     pub address: SetSpecifier<IpAddr>,
 }
 
@@ -355,13 +355,6 @@ impl<T: Eq + Clone> SetSpecifier<T> {
             Self::Some(es) => es.contains(needle),
             Self::AllExcept(es) => !es.contains(needle),
             Self::All => true,
-        }
-    }
-
-    pub(crate) fn excluded_elements(&self) -> Vec<T> {
-        match self {
-            Self::AllExcept(vec) => vec.to_owned(),
-            _ => unimplemented!(),
         }
     }
 

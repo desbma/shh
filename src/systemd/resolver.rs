@@ -197,7 +197,8 @@ mod tests {
     use crate::{
         cl::HardeningOptions,
         summarize::{
-            ActivityAddress, NetworkActivity, NetworkActivityKind, SocketFamily, SocketType,
+            ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, SocketFamily,
+            SocketType,
         },
         sysctl,
         systemd::{self, KernelVersion, SystemdVersion, build_options},
@@ -1702,24 +1703,86 @@ mod tests {
     }
 
     #[test]
-    fn resolve_ip_address_deny_bind_unspecified() {
+    fn resolve_ip_address_deny_bind() {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let (opts, hardening_opts) = test_options_strict(&["IPAddressDeny"]);
 
-        for (af, address) in [(SocketFamily::Ipv4, "0.0.0.0"), (SocketFamily::Ipv6, "::")] {
+        let port_80 = LocalPort::Fixed(NonZeroU16::new(80).unwrap());
+        for (af, address, port, expected) in [
+            (SocketFamily::Ipv4, "0.0.0.0", port_80.clone(), None),
+            (SocketFamily::Ipv6, "::", port_80, None),
+            (
+                SocketFamily::Ipv4,
+                "0.0.0.0",
+                LocalPort::KernelPicked,
+                Some("IPAddressDeny=any"),
+            ),
+            (
+                SocketFamily::Ipv4,
+                "127.0.0.1",
+                LocalPort::KernelPicked,
+                Some("IPAddressDeny=any"),
+            ),
+        ] {
             let actions = vec![ProgramAction::NetworkActivity(
                 NetworkActivity {
                     af,
                     socket_type: SocketType::Stream,
                     kind: NetworkActivityKind::Bind,
-                    local_port: Some(NonZeroU16::new(80).unwrap().into()),
+                    local_port: Some(port),
                     address: ActivityAddress::Ip(address.parse::<IpAddr>().unwrap()),
                 }
                 .into(),
             )];
-            let candidates = resolve(&opts, &actions, &hardening_opts);
-            assert!(candidates.is_empty());
+            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(candidates, expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn resolve_socket_bind_deny_port_exceptions() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let other_rules =
+            "SocketBindDeny=ipv4:udp\nSocketBindDeny=ipv6:tcp\nSocketBindDeny=ipv6:udp";
+        // Rules the port exception of network firewalling adds
+        for (port, firewalling_rules) in [
+            (LocalPort::KernelPicked, vec![]),
+            (
+                LocalPort::Fixed(NonZeroU16::new(1234).unwrap()),
+                vec!["SocketBindDeny=ipv4:tcp", "SocketBindAllow=ipv4:tcp:1234"],
+            ),
+        ] {
+            let actions = vec![ProgramAction::NetworkActivity(
+                NetworkActivity {
+                    af: SocketFamily::Ipv4,
+                    socket_type: SocketType::Stream,
+                    kind: NetworkActivityKind::Bind,
+                    local_port: Some(port),
+                    address: ActivityAddress::Ip("127.0.0.1".parse::<IpAddr>().unwrap()),
+                }
+                .into(),
+            )];
+            for ((opts, hardening_opts), expected) in [
+                (
+                    test_options_standard(&["SocketBindDeny"]),
+                    vec![other_rules],
+                ),
+                (
+                    test_options_strict(&["SocketBindDeny"]),
+                    [vec![other_rules], firewalling_rules].concat(),
+                ),
+            ] {
+                let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                assert_eq!(candidates, expected);
+            }
         }
     }
 

@@ -229,8 +229,8 @@ pub(crate) mod tests {
     use crate::{
         strace::{IntegerExpression, IntegerExpressionValue, NamedSymbol, SyscallItem},
         summarize::{
-            ActivityAddress, NetworkActivity, NetworkActivityKind, SocketFamily, SocketType,
-            program_state, summarize,
+            ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, SocketFamily,
+            SocketType, program_state, summarize,
         },
     };
 
@@ -346,7 +346,7 @@ pub(crate) mod tests {
                 af: SocketFamily::Ipv4,
                 socket_type,
                 kind: NetworkActivityKind::Bind,
-                local_port: Some(NonZeroU16::new(port).unwrap().into()),
+                local_port: Some(LocalPort::Fixed(NonZeroU16::new(port).unwrap())),
                 address: ActivityAddress::Ip(Ipv4Addr::UNSPECIFIED.into()),
             }
             .into(),

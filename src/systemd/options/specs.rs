@@ -14,7 +14,7 @@ use itertools::Itertools as _;
 use crate::{
     cl::HardeningMode,
     summarize::{
-        ActivityAddress, NetworkActivityKind, ProgramAction, SocketFamily, SocketType,
+        ActivityAddress, LocalPort, NetworkActivityKind, ProgramAction, SocketFamily, SocketType,
         split_last_command,
     },
     systemd::{
@@ -1173,68 +1173,53 @@ impl OptionUpdater for SocketBindDeny {
         else {
             return None;
         };
-        let local_port = if let ProgramAction::NetworkActivity(na) = action {
-            if let Some(local_port) = &na.local_port {
-                local_port
-            } else {
-                return None;
-            }
-        } else {
+        let ProgramAction::NetworkActivity(na) = action else {
             return None;
         };
-        let mut new_eff_local_port = effect_na.local_port.clone();
-        new_eff_local_port.remove(local_port);
+        // SocketBindAllow= cannot except a port the kernel picks, which a rule without port matches
+        let Some(local_port @ LocalPort::Fixed(_)) = &na.local_port else {
+            return None;
+        };
+        let mut new_effect_na = effect_na.clone();
+        new_effect_na.local_port.remove(local_port);
         Some(OptionValueEffect::DenyAction(
-            DeniableAction::NetworkActivity(
-                NetworkDenial {
-                    af: effect_na.af.clone(),
-                    socket_type: effect_na.socket_type.clone(),
-                    kind: effect_na.kind.clone(),
-                    local_port: new_eff_local_port,
-                    address: effect_na.address.clone(),
-                }
-                .into(),
-            ),
+            DeniableAction::NetworkActivity(new_effect_na),
         ))
     }
 
     fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
-        let (af, socket_type, local_port) =
-            if let OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(na)) = effect {
-                if let NetworkDenial {
-                    af: SetSpecifier::One(af),
-                    socket_type: SetSpecifier::One(socket_type),
-                    local_port,
-                    ..
-                } = na.as_ref()
-                {
-                    (af, socket_type, local_port)
-                } else {
-                    unreachable!()
-                }
-            } else {
-                unreachable!();
-            };
+        let OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(na)) = effect else {
+            unreachable!()
+        };
+        let NetworkDenial {
+            af: SetSpecifier::One(af),
+            socket_type: SetSpecifier::One(socket_type),
+            local_port: SetSpecifier::AllExcept(port_exceptions),
+            ..
+        } = na.as_ref()
+        else {
+            unreachable!()
+        };
         let Some((_, af)) = BIND_RULE_FAMILIES.iter().find(|(f, _)| f == af) else {
             unreachable!()
         };
         let Some((_, proto)) = BIND_RULE_PROTOCOLS.iter().find(|(t, _)| t == socket_type) else {
             unreachable!()
         };
-        let port_exceptions = local_port.excluded_elements();
         let mut opts = Vec::with_capacity(1 + port_exceptions.len());
         opts.push(OptionWithValue {
             name: "SocketBindDeny",
             value: OptionValue::String(format!("{af}:{proto}")),
         });
-        opts.extend(
-            port_exceptions
-                .iter()
-                .map(|port_exception| OptionWithValue {
-                    name: "SocketBindAllow",
-                    value: OptionValue::String(format!("{af}:{proto}:{port_exception}")),
-                }),
-        );
+        opts.extend(port_exceptions.iter().map(|port_exception| {
+            let LocalPort::Fixed(port) = port_exception else {
+                unreachable!()
+            };
+            OptionWithValue {
+                name: "SocketBindAllow",
+                value: OptionValue::String(format!("{af}:{proto}:{port}")),
+            }
+        }));
         opts
     }
 
@@ -1263,7 +1248,9 @@ impl OptionSpec for IpAddressDeny {
                             af: SetSpecifier::Some(vec![SocketFamily::Ipv4, SocketFamily::Ipv6]),
                             socket_type: SetSpecifier::All,
                             kind: SetSpecifier::Some(NetworkActivityKind::ADDRESSED.to_vec()),
-                            local_port: SetSpecifier::All,
+                            // Every port but one the kernel picks, which a client binds to choose its source
+                            // address
+                            local_port: SetSpecifier::AllExcept(vec![LocalPort::KernelPicked]),
                             address: SetSpecifier::All,
                         }
                         .into(),
@@ -1286,13 +1273,10 @@ impl OptionUpdater for IpAddressDeny {
         else {
             return None;
         };
-        let action_addr = if let ProgramAction::NetworkActivity(na) = action {
-            if let ActivityAddress::Ip(action_addr) = &na.address {
-                action_addr
-            } else {
-                return None;
-            }
-        } else {
+        let ProgramAction::NetworkActivity(na) = action else {
+            return None;
+        };
+        let ActivityAddress::Ip(action_addr) = &na.address else {
             return None;
         };
         // Unspecified addresses (:: or 0.0.0.0) mean "all interfaces" in bind(),
@@ -1300,49 +1284,39 @@ impl OptionUpdater for IpAddressDeny {
         if action_addr.is_unspecified() {
             return None;
         }
-        let mut new_effect_address = effect_na.address.clone();
-        new_effect_address.remove(action_addr);
+        let mut new_effect_na = effect_na.clone();
+        new_effect_na.address.remove(action_addr);
         Some(OptionValueEffect::DenyAction(
-            DeniableAction::NetworkActivity(
-                NetworkDenial {
-                    address: new_effect_address,
-                    ..*effect_na.to_owned()
-                }
-                .into(),
-            ),
+            DeniableAction::NetworkActivity(new_effect_na),
         ))
     }
 
     fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
-        match effect {
-            OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(na)) => {
-                let NetworkDenial { address, .. } = na.as_ref();
-                vec![
-                    OptionWithValue {
-                        name: "IPAddressDeny",
-                        value: OptionValue::String("any".into()),
-                    },
-                    OptionWithValue {
-                        name: "IPAddressAllow",
-                        value: OptionValue::List(Box::new(ListOptionValue {
-                            values: address
-                                .excluded_elements()
-                                .into_iter()
-                                .map(|e| e.to_string())
-                                .collect(),
-                            value_if_empty: None,
-                            option_prefix: "",
-                            elem_prefix: "",
-                            elem_suffix: "",
-                            repeat_option: false,
-                            mode: ListMode::WhiteList,
-                            paths: None,
-                        })),
-                    },
-                ]
-            }
-            _ => unreachable!(),
-        }
+        let OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(na)) = effect else {
+            unreachable!()
+        };
+        let SetSpecifier::AllExcept(addresses) = &na.address else {
+            unreachable!()
+        };
+        vec![
+            OptionWithValue {
+                name: "IPAddressDeny",
+                value: OptionValue::String("any".into()),
+            },
+            OptionWithValue {
+                name: "IPAddressAllow",
+                value: OptionValue::List(Box::new(ListOptionValue {
+                    values: addresses.iter().map(ToString::to_string).collect(),
+                    value_if_empty: None,
+                    option_prefix: "",
+                    elem_prefix: "",
+                    elem_suffix: "",
+                    repeat_option: false,
+                    mode: ListMode::WhiteList,
+                    paths: None,
+                })),
+            },
+        ]
     }
 
     fn dynamic_option_names(&self) -> &[&str] {

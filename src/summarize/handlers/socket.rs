@@ -228,6 +228,7 @@ mod tests {
     use crate::{
         strace::SyscallItem,
         summarize::{
+            LocalPort,
             fd::ProcessFdTracker,
             handlers::tests::{
                 binary_or_flags, bind_inet_action, buf_expr, fd_expr, int_literal, make_bind_inet,
@@ -628,7 +629,7 @@ mod tests {
                         af: SocketFamily::Ipv4,
                         socket_type: SocketType::Stream,
                         kind: NetworkActivityKind::Bind,
-                        local_port: Some(NonZeroU16::new(80).unwrap().into()),
+                        local_port: Some(LocalPort::Fixed(NonZeroU16::new(80).unwrap())),
                         address: ActivityAddress::Ip("0.0.0.0".parse::<IpAddr>().unwrap()),
                     }
                     .into()
@@ -638,7 +639,7 @@ mod tests {
                         af: SocketFamily::Ipv6,
                         socket_type: SocketType::Stream,
                         kind: NetworkActivityKind::Bind,
-                        local_port: Some(NonZeroU16::new(80).unwrap().into()),
+                        local_port: Some(LocalPort::Fixed(NonZeroU16::new(80).unwrap())),
                         address: ActivityAddress::Ip("::".parse::<IpAddr>().unwrap()),
                     }
                     .into()
@@ -706,7 +707,7 @@ mod tests {
                     af: SocketFamily::Ipv6,
                     socket_type: SocketType::Stream,
                     kind: NetworkActivityKind::Bind,
-                    local_port: Some(NonZeroU16::new(80).unwrap().into()),
+                    local_port: Some(LocalPort::Fixed(NonZeroU16::new(80).unwrap())),
                     address: ActivityAddress::Ip("::".parse::<IpAddr>().unwrap()),
                 }
                 .into()
@@ -758,7 +759,7 @@ mod tests {
                     af: SocketFamily::Ipv6,
                     socket_type: SocketType::Stream,
                     kind: NetworkActivityKind::Bind,
-                    local_port: Some(NonZeroU16::new(80).unwrap().into()),
+                    local_port: Some(LocalPort::Fixed(NonZeroU16::new(80).unwrap())),
                     address: ActivityAddress::Ip("::1".parse::<IpAddr>().unwrap()),
                 }
                 .into()
@@ -785,7 +786,7 @@ mod tests {
                     af: SocketFamily::Ipv6,
                     socket_type: SocketType::Stream,
                     kind: NetworkActivityKind::Bind,
-                    local_port: Some(NonZeroU16::new(80).unwrap().into()),
+                    local_port: Some(LocalPort::Fixed(NonZeroU16::new(80).unwrap())),
                     address: ActivityAddress::Ip("::".parse::<IpAddr>().unwrap()),
                 }
                 .into()
