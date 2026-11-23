@@ -18,6 +18,15 @@
 - `tests/`: Integration tests using `assert_cmd` and `insta` snapshots
 - Profile data files (written by `shh run -p`, read by `merge-profile-data`) only live within one profiled service run: keeping their format compatible across shh versions is **not** a goal
 
+## Layers
+
+`src/strace`, `src/summarize`, `src/systemd/options` and `src/systemd/resolver.rs` are layers, each importing only the ones before it:
+
+- `src/strace`: the strace parser names no syscall and drops no call
+- `src/summarize`: a `ProgramAction` states a fact about the program's run, usually one call, that holds without any hardening (what it did or asked the kernel for, and on which object); it names kernel concepts only, never systemd, an option, or the way an option is enforced
+- `src/systemd/options`: an option effect reads the program through `ProgramAction` only; a denial without a mount is a `DeniableAction`, a `*Mount` effect is for paths the option mounts, and the kernel's reaction to an enforcement mechanism is stated in the effect
+- `src/systemd/resolver.rs`: names no option, path or `ProgramAction` variant
+
 ## Code Style
 
 - Rust 2024 edition, MSRV 1.91 (can be increased as needed)
