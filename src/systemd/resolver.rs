@@ -187,7 +187,7 @@ mod tests {
     use std::{
         fs,
         net::IpAddr,
-        num::NonZeroUsize,
+        num::{NonZeroU16, NonZeroUsize},
         os::unix,
         path::{Path, PathBuf},
         slice,
@@ -197,7 +197,7 @@ mod tests {
     use crate::{
         cl::HardeningOptions,
         summarize::{
-            NetworkActivity, NetworkActivityKind, SetSpecifier, SocketFamily, SocketProtocol,
+            ActivityAddress, NetworkActivity, NetworkActivityKind, SocketFamily, SocketType,
         },
         sysctl,
         systemd::{self, KernelVersion, SystemdVersion, build_options},
@@ -1702,43 +1702,61 @@ mod tests {
     }
 
     #[test]
-    fn resolve_ip_address_deny_bind_ipv6_unspecified() {
+    fn resolve_ip_address_deny_bind_unspecified() {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let (opts, hardening_opts) = test_options_strict(&["IPAddressDeny"]);
 
-        let actions = vec![ProgramAction::NetworkActivity(
-            NetworkActivity {
-                af: SetSpecifier::One(SocketFamily::Ipv6),
-                proto: SetSpecifier::One(SocketProtocol::Tcp),
-                kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                local_port: SetSpecifier::All,
-                address: SetSpecifier::One("::".parse::<IpAddr>().unwrap().into()),
-            }
-            .into(),
-        )];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert!(candidates.is_empty());
+        for (af, address) in [(SocketFamily::Ipv4, "0.0.0.0"), (SocketFamily::Ipv6, "::")] {
+            let actions = vec![ProgramAction::NetworkActivity(
+                NetworkActivity {
+                    af,
+                    socket_type: SocketType::Stream,
+                    kind: NetworkActivityKind::Bind,
+                    local_port: Some(NonZeroU16::new(80).unwrap().into()),
+                    address: ActivityAddress::Ip(address.parse::<IpAddr>().unwrap()),
+                }
+                .into(),
+            )];
+            let candidates = resolve(&opts, &actions, &hardening_opts);
+            assert!(candidates.is_empty());
+        }
     }
 
     #[test]
-    fn resolve_ip_address_deny_bind_ipv4_unspecified() {
+    fn resolve_ip_address_deny_no_ip_address() {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let (opts, hardening_opts) = test_options_strict(&["IPAddressDeny"]);
 
-        let actions = vec![ProgramAction::NetworkActivity(
-            NetworkActivity {
-                af: SetSpecifier::One(SocketFamily::Ipv4),
-                proto: SetSpecifier::One(SocketProtocol::Tcp),
-                kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                local_port: SetSpecifier::All,
-                address: SetSpecifier::One("0.0.0.0".parse::<IpAddr>().unwrap().into()),
-            }
-            .into(),
-        )];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert!(candidates.is_empty());
+        for (kind, address, expected) in [
+            (
+                NetworkActivityKind::Connect,
+                ActivityAddress::None,
+                vec!["IPAddressDeny=any"],
+            ),
+            (
+                NetworkActivityKind::SendRecv,
+                ActivityAddress::Unknown,
+                vec![],
+            ),
+        ] {
+            let actions = vec![ProgramAction::NetworkActivity(
+                NetworkActivity {
+                    af: SocketFamily::Ipv4,
+                    socket_type: SocketType::Datagram,
+                    kind,
+                    local_port: None,
+                    address,
+                }
+                .into(),
+            )];
+            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(candidates, expected);
+        }
     }
 
     #[test]
@@ -1860,14 +1878,14 @@ mod tests {
 
         let (opts, hardening_opts) = test_options_standard(&["RestrictAddressFamilies"]);
 
-        for (af, proto) in [("AF_MCTP", "SOCK_DGRAM"), ("AF_NFC", "SOCK_SEQPACKET")] {
+        for (af, socket_type) in [("AF_MCTP", "SOCK_DGRAM"), ("AF_NFC", "SOCK_SEQPACKET")] {
             let actions = vec![ProgramAction::NetworkActivity(
                 NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Other(af.into())),
-                    proto: SetSpecifier::One(proto.parse().unwrap()),
-                    kind: SetSpecifier::One(NetworkActivityKind::SocketCreation),
-                    local_port: SetSpecifier::All,
-                    address: SetSpecifier::All,
+                    af: SocketFamily::Other(af.into()),
+                    socket_type: socket_type.parse().unwrap(),
+                    kind: NetworkActivityKind::SocketCreation,
+                    local_port: None,
+                    address: ActivityAddress::None,
                 }
                 .into(),
             )];
@@ -1888,11 +1906,11 @@ mod tests {
 
         let actions = vec![ProgramAction::NetworkActivity(
             NetworkActivity {
-                af: SetSpecifier::One(SocketFamily::Other("AF_UNLISTED".into())),
-                proto: SetSpecifier::One(SocketProtocol::Other("SOCK_RAW".into())),
-                kind: SetSpecifier::One(NetworkActivityKind::SocketCreation),
-                local_port: SetSpecifier::All,
-                address: SetSpecifier::All,
+                af: SocketFamily::Other("AF_UNLISTED".into()),
+                socket_type: SocketType::Other("SOCK_RAW".into()),
+                kind: NetworkActivityKind::SocketCreation,
+                local_port: None,
+                address: ActivityAddress::None,
             }
             .into(),
         )];

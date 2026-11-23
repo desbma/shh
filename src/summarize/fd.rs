@@ -4,7 +4,7 @@ use std::{collections::HashMap, os::fd::RawFd};
 
 use nix::libc::pid_t;
 
-use crate::summarize::{SocketFamily, SocketProtocol};
+use crate::summarize::{SocketFamily, SocketType};
 
 /// Address family info for a socket
 #[derive(Debug, Clone)]
@@ -43,7 +43,7 @@ impl From<SocketFamily> for SocketAfInfo {
 #[derive(Debug)]
 #[cfg_attr(test, derive(Eq, PartialEq))]
 pub(crate) struct SocketInfo {
-    pub proto: SocketProtocol,
+    pub socket_type: SocketType,
     pub af: SocketAfInfo,
     pub connected: bool,
     /// Label of the socket's descriptor metadata
@@ -201,18 +201,17 @@ impl ProcessFdTracker {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU16;
-
     use super::*;
     use crate::{
         strace::{Expression, Syscall, SyscallItem},
         summarize::{
-            NetworkActivity, NetworkActivityKind, ProgramAction, SetSpecifier,
+            ActivityAddress, NetworkActivity, NetworkActivityKind, ProgramAction,
             handlers::{
                 Clone3Handler, ForkHandler, NetworkHandler, SockaddrArg, SocketHandler,
                 SyscallHandler as _, UnshareHandler,
                 tests::{
-                    binary_or_flags, make_bind_inet, make_socket_inet, make_syscall, named_symbol,
+                    binary_or_flags, bind_inet_action, make_bind_inet, make_socket_inet,
+                    make_syscall, named_symbol,
                 },
             },
             program_state, summarize,
@@ -262,7 +261,7 @@ mod tests {
                 make_fork(1000, 2000)
             };
             child.name = name.into();
-            // Parent opens a TCP socket on fd 3, then child binds fd 3 => should resolve to TCP
+            // Parent opens a stream socket on fd 3, then child binds fd 3 => should resolve to stream
             let syscalls = [
                 make_socket_inet(1000, "SOCK_STREAM", 3),
                 child,
@@ -274,24 +273,15 @@ mod tests {
                 vec![
                     ProgramAction::NetworkActivity(
                         NetworkActivity {
-                            af: SetSpecifier::One(SocketFamily::Ipv4),
-                            proto: SetSpecifier::One(SocketProtocol::Tcp),
-                            kind: SetSpecifier::One(NetworkActivityKind::SocketCreation),
-                            local_port: SetSpecifier::All,
-                            address: SetSpecifier::All
+                            af: SocketFamily::Ipv4,
+                            socket_type: SocketType::Stream,
+                            kind: NetworkActivityKind::SocketCreation,
+                            local_port: None,
+                            address: ActivityAddress::None
                         }
                         .into()
                     ),
-                    ProgramAction::NetworkActivity(
-                        NetworkActivity {
-                            af: SetSpecifier::One(SocketFamily::Ipv4),
-                            proto: SetSpecifier::One(SocketProtocol::Tcp),
-                            kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                            local_port: SetSpecifier::One(NonZeroU16::new(80).unwrap().into()),
-                            address: SetSpecifier::None
-                        }
-                        .into()
-                    ),
+                    bind_inet_action(SocketType::Stream, 80),
                     ProgramAction::Syscalls(
                         ["socket", name, "bind"]
                             .into_iter()
@@ -304,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn bind_handler_socket_protocol_isolated_between_processes() {
+    fn bind_handler_socket_type_isolated_between_processes() {
         let socket_handler = SocketHandler { af: 0, flags: 1 };
         let network_handler = NetworkHandler {
             fd: 0,
@@ -330,16 +320,7 @@ mod tests {
 
         assert_eq!(
             actions.last(),
-            Some(&ProgramAction::NetworkActivity(
-                NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Tcp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(80).unwrap().into()),
-                    address: SetSpecifier::None
-                }
-                .into()
-            ))
+            Some(&bind_inet_action(SocketType::Stream, 80))
         );
     }
 
@@ -356,7 +337,7 @@ mod tests {
         let mut actions = vec![];
         let mut state = program_state();
 
-        // Parent opens a TCP socket on fd 3
+        // Parent opens a stream socket on fd 3
         socket_handler
             .handle(
                 &make_socket_inet(1000, "SOCK_STREAM", 3),
@@ -370,7 +351,7 @@ mod tests {
             .handle(&make_fork(1000, 2000), &mut actions, &mut state)
             .unwrap();
 
-        // Child opens a UDP socket reusing fd 3 (after closing it)
+        // Child opens a datagram socket reusing fd 3 (after closing it)
         socket_handler
             .handle(
                 &make_socket_inet(2000, "SOCK_DGRAM", 3),
@@ -379,45 +360,21 @@ mod tests {
             )
             .unwrap();
 
-        // Parent binds fd 3 => should still be TCP (child's change didn't affect parent)
+        // Parent binds fd 3 => should still be stream (child's change didn't affect parent)
         network_handler
             .handle(&make_bind_inet(1000, 3, 80), &mut actions, &mut state)
             .unwrap();
 
         let bind_action = actions.last().unwrap();
-        assert_eq!(
-            bind_action,
-            &ProgramAction::NetworkActivity(
-                NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Tcp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(80).unwrap().into()),
-                    address: SetSpecifier::None
-                }
-                .into()
-            )
-        );
+        assert_eq!(bind_action, &bind_inet_action(SocketType::Stream, 80));
 
-        // Child binds fd 3 => should be UDP
+        // Child binds fd 3 => should be datagram
         network_handler
             .handle(&make_bind_inet(2000, 3, 8080), &mut actions, &mut state)
             .unwrap();
 
         let child_bind = actions.last().unwrap();
-        assert_eq!(
-            child_bind,
-            &ProgramAction::NetworkActivity(
-                NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Udp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(8080).unwrap().into()),
-                    address: SetSpecifier::None
-                }
-                .into()
-            )
-        );
+        assert_eq!(child_bind, &bind_inet_action(SocketType::Datagram, 8080));
     }
 
     // clone3 with CLONE_FILES shares the fd table: new socket visible to both
@@ -433,7 +390,7 @@ mod tests {
         let mut actions = vec![];
         let mut state = program_state();
 
-        // Parent opens TCP on fd 3
+        // Parent opens a stream socket on fd 3
         socket_handler
             .handle(
                 &make_socket_inet(1000, "SOCK_STREAM", 3),
@@ -447,7 +404,7 @@ mod tests {
             .handle(&make_clone(1000, 2000, true), &mut actions, &mut state)
             .unwrap();
 
-        // Child opens UDP on fd 5 => parent should also see it
+        // Child opens a datagram socket on fd 5 => parent should also see it
         socket_handler
             .handle(
                 &make_socket_inet(2000, "SOCK_DGRAM", 5),
@@ -456,25 +413,13 @@ mod tests {
             )
             .unwrap();
 
-        // Parent binds fd 5 => should resolve to UDP (shared table)
+        // Parent binds fd 5 => should resolve to datagram (shared table)
         network_handler
             .handle(&make_bind_inet(1000, 5, 443), &mut actions, &mut state)
             .unwrap();
 
         let bind_action = actions.last().unwrap();
-        assert_eq!(
-            bind_action,
-            &ProgramAction::NetworkActivity(
-                NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Udp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(443).unwrap().into()),
-                    address: SetSpecifier::None
-                }
-                .into()
-            )
-        );
+        assert_eq!(bind_action, &bind_inet_action(SocketType::Datagram, 443));
     }
 
     // clone3 without CLONE_FILES copies the fd table (like fork)
@@ -490,7 +435,7 @@ mod tests {
         let mut actions = vec![];
         let mut state = program_state();
 
-        // Parent opens TCP on fd 3
+        // Parent opens a stream socket on fd 3
         socket_handler
             .handle(
                 &make_socket_inet(1000, "SOCK_STREAM", 3),
@@ -504,7 +449,7 @@ mod tests {
             .handle(&make_clone(1000, 2000, false), &mut actions, &mut state)
             .unwrap();
 
-        // Child opens UDP on fd 3 (overwriting the copied TCP entry)
+        // Child opens a datagram socket on fd 3 (overwriting the copied stream entry)
         socket_handler
             .handle(
                 &make_socket_inet(2000, "SOCK_DGRAM", 3),
@@ -513,25 +458,13 @@ mod tests {
             )
             .unwrap();
 
-        // Parent binds fd 3 => still TCP (independent table)
+        // Parent binds fd 3 => still stream (independent table)
         network_handler
             .handle(&make_bind_inet(1000, 3, 80), &mut actions, &mut state)
             .unwrap();
 
         let bind_action = actions.last().unwrap();
-        assert_eq!(
-            bind_action,
-            &ProgramAction::NetworkActivity(
-                NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Tcp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(80).unwrap().into()),
-                    address: SetSpecifier::None
-                }
-                .into()
-            )
-        );
+        assert_eq!(bind_action, &bind_inet_action(SocketType::Stream, 80));
     }
 
     // unshare(CLONE_FILES) splits a previously shared fd table
@@ -548,7 +481,7 @@ mod tests {
         let mut actions = vec![];
         let mut state = program_state();
 
-        // Parent opens TCP on fd 3
+        // Parent opens a stream socket on fd 3
         socket_handler
             .handle(
                 &make_socket_inet(1000, "SOCK_STREAM", 3),
@@ -567,7 +500,7 @@ mod tests {
             .handle(&make_unshare_files(2000), &mut actions, &mut state)
             .unwrap();
 
-        // Child opens UDP on fd 3 (in its now-private table)
+        // Child opens a datagram socket on fd 3 (in its now-private table)
         socket_handler
             .handle(
                 &make_socket_inet(2000, "SOCK_DGRAM", 3),
@@ -576,50 +509,26 @@ mod tests {
             )
             .unwrap();
 
-        // Parent binds fd 3 => still TCP (unshare isolated the child)
+        // Parent binds fd 3 => still stream (unshare isolated the child)
         network_handler
             .handle(&make_bind_inet(1000, 3, 80), &mut actions, &mut state)
             .unwrap();
 
         let parent_bind = actions.last().unwrap();
-        assert_eq!(
-            parent_bind,
-            &ProgramAction::NetworkActivity(
-                NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Tcp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(80).unwrap().into()),
-                    address: SetSpecifier::None
-                }
-                .into()
-            )
-        );
+        assert_eq!(parent_bind, &bind_inet_action(SocketType::Stream, 80));
 
-        // Child binds fd 3 => UDP (its own table)
+        // Child binds fd 3 => datagram (its own table)
         network_handler
             .handle(&make_bind_inet(2000, 3, 8080), &mut actions, &mut state)
             .unwrap();
 
         let child_bind = actions.last().unwrap();
-        assert_eq!(
-            child_bind,
-            &ProgramAction::NetworkActivity(
-                NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Udp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(8080).unwrap().into()),
-                    address: SetSpecifier::None
-                }
-                .into()
-            )
-        );
+        assert_eq!(child_bind, &bind_inet_action(SocketType::Datagram, 8080));
     }
 
-    // unshare preserves existing socket protos from the shared table
+    // unshare preserves existing socket types from the shared table
     #[test]
-    fn unshare_preserves_existing_protos() {
+    fn unshare_preserves_existing_socket_types() {
         let socket_handler = SocketHandler { af: 0, flags: 1 };
         let clone_handler = Clone3Handler { args: 0 };
         let unshare_handler = UnshareHandler { flags: 0 };
@@ -627,7 +536,7 @@ mod tests {
         let mut actions = vec![];
         let mut state = program_state();
 
-        // Parent opens TCP on fd 3
+        // Parent opens a stream socket on fd 3
         socket_handler
             .handle(
                 &make_socket_inet(1000, "SOCK_STREAM", 3),
@@ -646,11 +555,11 @@ mod tests {
             .handle(&make_unshare_files(2000), &mut actions, &mut state)
             .unwrap();
 
-        // Child should still see fd 3 as TCP (copied during unshare)
+        // Child should still see fd 3 as a stream socket (copied during unshare)
         assert_eq!(
             state.proc_fd.get_sock_info(2000, 3),
             Some(&SocketInfo {
-                proto: SocketProtocol::Tcp,
+                socket_type: SocketType::Stream,
                 af: SocketAfInfo::Ipv4,
                 connected: false,
                 label: None,
@@ -671,7 +580,7 @@ mod tests {
         let mut actions = vec![];
         let mut state = program_state();
 
-        // Parent opens TCP on fd 3
+        // Parent opens a stream socket on fd 3
         socket_handler
             .handle(
                 &make_socket_inet(1000, "SOCK_STREAM", 3),
@@ -690,7 +599,7 @@ mod tests {
             .handle(&make_clone(1000, 3000, true), &mut actions, &mut state)
             .unwrap();
 
-        // Child 2000 opens UDP on fd 5
+        // Child 2000 opens a datagram socket on fd 5
         socket_handler
             .handle(
                 &make_socket_inet(2000, "SOCK_DGRAM", 5),
@@ -699,25 +608,13 @@ mod tests {
             )
             .unwrap();
 
-        // Child 3000 binds fd 5 => should resolve to UDP (shared table)
+        // Child 3000 binds fd 5 => should resolve to datagram (shared table)
         network_handler
             .handle(&make_bind_inet(3000, 5, 53), &mut actions, &mut state)
             .unwrap();
 
         let bind_action = actions.last().unwrap();
-        assert_eq!(
-            bind_action,
-            &ProgramAction::NetworkActivity(
-                NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Udp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(53).unwrap().into()),
-                    address: SetSpecifier::None
-                }
-                .into()
-            )
-        );
+        assert_eq!(bind_action, &bind_inet_action(SocketType::Datagram, 53));
     }
 
     // Bind with unknown fd (no prior socket call) produces no network action
@@ -731,7 +628,7 @@ mod tests {
         let mut actions = vec![];
         let mut state = program_state();
 
-        // Bind fd 3 without any prior socket() => no protocol known
+        // Bind fd 3 without any prior socket() => no socket type known
         network_handler
             .handle(&make_bind_inet(1000, 3, 80), &mut actions, &mut state)
             .unwrap();
@@ -752,7 +649,7 @@ mod tests {
         let mut actions = vec![];
         let mut state = program_state();
 
-        // Parent opens TCP on fd 3
+        // Parent opens a stream socket on fd 3
         socket_handler
             .handle(
                 &make_socket_inet(1000, "SOCK_STREAM", 3),
@@ -771,25 +668,13 @@ mod tests {
             .handle(&make_clone(2000, 3000, true), &mut actions, &mut state)
             .unwrap();
 
-        // Grandchild binds fd 3 => should see TCP
+        // Grandchild binds fd 3 => should see stream
         network_handler
             .handle(&make_bind_inet(3000, 3, 80), &mut actions, &mut state)
             .unwrap();
 
         let bind_action = actions.last().unwrap();
-        assert_eq!(
-            bind_action,
-            &ProgramAction::NetworkActivity(
-                NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Tcp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(80).unwrap().into()),
-                    address: SetSpecifier::None
-                }
-                .into()
-            )
-        );
+        assert_eq!(bind_action, &bind_inet_action(SocketType::Stream, 80));
     }
 
     // fork then clone(CLONE_FILES): forked child has independent table,
@@ -807,7 +692,7 @@ mod tests {
         let mut actions = vec![];
         let mut state = program_state();
 
-        // Parent opens TCP on fd 3
+        // Parent opens a stream socket on fd 3
         socket_handler
             .handle(
                 &make_socket_inet(1000, "SOCK_STREAM", 3),
@@ -821,7 +706,7 @@ mod tests {
             .handle(&make_fork(1000, 2000), &mut actions, &mut state)
             .unwrap();
 
-        // child 2000 opens UDP on fd 4
+        // child 2000 opens a datagram socket on fd 4
         socket_handler
             .handle(
                 &make_socket_inet(2000, "SOCK_DGRAM", 4),
@@ -835,48 +720,24 @@ mod tests {
             .handle(&make_clone(2000, 3000, true), &mut actions, &mut state)
             .unwrap();
 
-        // Grandchild binds fd 4 => should see UDP (shared with child 2000)
+        // Grandchild binds fd 4 => should see datagram (shared with child 2000)
         network_handler
             .handle(&make_bind_inet(3000, 4, 53), &mut actions, &mut state)
             .unwrap();
 
         let gc_bind = actions.last().unwrap();
-        assert_eq!(
-            gc_bind,
-            &ProgramAction::NetworkActivity(
-                NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Udp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(53).unwrap().into()),
-                    address: SetSpecifier::None
-                }
-                .into()
-            )
-        );
+        assert_eq!(gc_bind, &bind_inet_action(SocketType::Datagram, 53));
 
         // Parent should NOT see fd 4 (fork created independent table)
         assert!(state.proc_fd.get_sock_info(1000, 4).is_none());
 
-        // Grandchild binds fd 3 => should see TCP (copied from parent at fork time)
+        // Grandchild binds fd 3 => should see stream (copied from parent at fork time)
         network_handler
             .handle(&make_bind_inet(3000, 3, 443), &mut actions, &mut state)
             .unwrap();
 
         let gc_bind2 = actions.last().unwrap();
-        assert_eq!(
-            gc_bind2,
-            &ProgramAction::NetworkActivity(
-                NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Tcp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(443).unwrap().into()),
-                    address: SetSpecifier::None
-                }
-                .into()
-            )
-        );
+        assert_eq!(gc_bind2, &bind_inet_action(SocketType::Stream, 443));
     }
 
     // Same fd number reused by different unrelated processes resolves independently
@@ -891,7 +752,7 @@ mod tests {
         let mut actions = vec![];
         let mut state = program_state();
 
-        // Process 1000 opens TCP on fd 3
+        // Process 1000 opens a stream socket on fd 3
         socket_handler
             .handle(
                 &make_socket_inet(1000, "SOCK_STREAM", 3),
@@ -900,7 +761,7 @@ mod tests {
             )
             .unwrap();
 
-        // Process 5000 (unrelated, never cloned from 1000) opens UDP on fd 3
+        // Process 5000 (unrelated, never cloned from 1000) opens a datagram socket on fd 3
         socket_handler
             .handle(
                 &make_socket_inet(5000, "SOCK_DGRAM", 3),
@@ -909,51 +770,27 @@ mod tests {
             )
             .unwrap();
 
-        // Process 1000 binds fd 3 => TCP
+        // Process 1000 binds fd 3 => stream
         network_handler
             .handle(&make_bind_inet(1000, 3, 80), &mut actions, &mut state)
             .unwrap();
 
         let bind1 = actions.last().unwrap();
-        assert_eq!(
-            bind1,
-            &ProgramAction::NetworkActivity(
-                NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Tcp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(80).unwrap().into()),
-                    address: SetSpecifier::None
-                }
-                .into()
-            )
-        );
+        assert_eq!(bind1, &bind_inet_action(SocketType::Stream, 80));
 
-        // Process 5000 binds fd 3 => UDP
+        // Process 5000 binds fd 3 => datagram
         network_handler
             .handle(&make_bind_inet(5000, 3, 8080), &mut actions, &mut state)
             .unwrap();
 
         let bind2 = actions.last().unwrap();
-        assert_eq!(
-            bind2,
-            &ProgramAction::NetworkActivity(
-                NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Udp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(8080).unwrap().into()),
-                    address: SetSpecifier::None
-                }
-                .into()
-            )
-        );
+        assert_eq!(bind2, &bind_inet_action(SocketType::Datagram, 8080));
     }
 
     #[test]
     fn dup_fd_replaces_tracked_socket() {
         let info = |connected| SocketInfo {
-            proto: SocketProtocol::Udp,
+            socket_type: SocketType::Datagram,
             af: SocketAfInfo::Ipv4,
             connected,
             label: None,

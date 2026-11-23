@@ -3,7 +3,7 @@
 use std::{
     any::type_name,
     ffi::OsStr,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroU16,
     os::unix::ffi::OsStrExt as _,
     path::Path,
@@ -22,32 +22,24 @@ use crate::{
     summarize::{
         ProgramState,
         action::{
-            NetworkActivity, NetworkActivityKind, NetworkAddress, NetworkPort, ProgramAction,
-            SetSpecifier, SocketFamily, SocketProtocol,
+            ActivityAddress, NetworkActivity, NetworkActivityKind, NetworkPort, ProgramAction,
+            SocketFamily, SocketType,
         },
     },
 };
 
-/// Map an address specifier to its IPv4 dual-stack equivalent.
-/// Returns `None` when the specifier contains an address with no IPv4 mapping
-/// (e.g. `::1`, `2001:db8::1`).
-fn ipv4_equivalent_specifier(
-    spec: &SetSpecifier<NetworkAddress>,
-) -> Option<SetSpecifier<NetworkAddress>> {
-    match spec {
-        SetSpecifier::All => Some(SetSpecifier::All),
-        SetSpecifier::None => Some(SetSpecifier::None),
-        SetSpecifier::One(addr) => addr.ipv4_equivalent().map(SetSpecifier::One),
-        SetSpecifier::Some(addrs) => addrs
-            .iter()
-            .map(NetworkAddress::ipv4_equivalent)
-            .collect::<Option<Vec<_>>>()
-            .map(SetSpecifier::Some),
-        SetSpecifier::AllExcept(addrs) => addrs
-            .iter()
-            .map(NetworkAddress::ipv4_equivalent)
-            .collect::<Option<Vec<_>>>()
-            .map(SetSpecifier::AllExcept),
+/// Map an activity address to its IPv4 dual-stack equivalent, `None` for an IP address other than `::` or an
+/// IPv4-mapped one
+fn ipv4_equivalent_address(address: &ActivityAddress) -> Option<ActivityAddress> {
+    match address {
+        ActivityAddress::Ip(IpAddr::V6(v6)) if v6.is_unspecified() => {
+            Some(ActivityAddress::Ip(Ipv4Addr::UNSPECIFIED.into()))
+        }
+        ActivityAddress::Ip(IpAddr::V6(v6)) => {
+            v6.to_ipv4_mapped().map(|v4| ActivityAddress::Ip(v4.into()))
+        }
+        ActivityAddress::Ip(IpAddr::V4(_)) => None,
+        ActivityAddress::None | ActivityAddress::Unknown => Some(address.clone()),
     }
 }
 
@@ -186,11 +178,11 @@ impl SyscallHandler for NetworkHandler {
                     .as_ref()
                     .and_then(|ret_val| ret_val.metadata.as_deref())
                     .and_then(metadata_peer)
-                    .map_or(SetSpecifier::All, |peer| SetSpecifier::One(peer.into()));
-                push_socket_activity(sc, fd, SetSpecifier::All, address, actions, state)?;
-            } else if info.proto != SocketProtocol::Tcp && !info.connected {
+                    .map_or(ActivityAddress::Unknown, ActivityAddress::Ip);
+                push_socket_activity(sc, fd, None, address, actions, state)?;
+            } else if info.socket_type != SocketType::Stream && !info.connected {
                 // Stream and connected sockets receive only from their peer
-                push_socket_activity(sc, fd, SetSpecifier::All, SetSpecifier::All, actions, state)?;
+                push_socket_activity(sc, fd, None, ActivityAddress::Unknown, actions, state)?;
             }
         }
         Ok(())
@@ -248,7 +240,7 @@ fn handle_sockaddr(
             actions.push(ProgramAction::Create(path));
         }
     }
-    let ip_addr: SetSpecifier<NetworkAddress> = match addr_struct
+    let ip_addr = match addr_struct
         .iter()
         .find_map(|(k, v)| ["sin_addr", "sin6_addr"].contains(&k.as_str()).then_some(v))
     {
@@ -272,14 +264,14 @@ fn handle_sockaddr(
                     let ip = ip_str
                         .parse::<IpAddr>()
                         .map_err(|_| err_value!(ip_str, &str => IpAddr))?;
-                    SetSpecifier::One(ip.into())
+                    ActivityAddress::Ip(ip)
                 }
                 _ => unreachable!(),
             }
         }
         // An address buffer too short for the IP address
         None if matches!(af_str, "AF_INET" | "AF_INET6") => return Ok(false),
-        _ => SetSpecifier::None,
+        _ => ActivityAddress::None,
     };
 
     let local_port = if sc.name == "bind" {
@@ -300,11 +292,10 @@ fn handle_sockaddr(
                     ..
                 })) => {
                     if *port_val == 0 {
-                        // 0 means bind random port, we don't know which one, but this is not
-                        // denied by SocketBindDeny
-                        SetSpecifier::None
+                        // 0 lets the kernel pick a port, we don't know which one
+                        None
                     } else {
-                        SetSpecifier::One(NetworkPort::from(
+                        Some(NetworkPort::from(
                             TryInto::<u16>::try_into(*port_val)
                                 .ok()
                                 .and_then(NonZeroU16::new)
@@ -314,10 +305,10 @@ fn handle_sockaddr(
                 }
                 _ => unreachable!(),
             },
-            _ => SetSpecifier::None,
+            _ => None,
         }
     } else {
-        SetSpecifier::All
+        None
     };
 
     push_socket_activity(sc, fd, local_port, ip_addr, actions, state)?;
@@ -328,27 +319,27 @@ fn handle_sockaddr(
 fn push_socket_activity(
     sc: &Syscall,
     fd: &Expression,
-    local_port: SetSpecifier<NetworkPort>,
-    address: SetSpecifier<NetworkAddress>,
+    local_port: Option<NetworkPort>,
+    address: ActivityAddress,
     actions: &mut Vec<ProgramAction>,
     state: &ProgramState,
 ) -> Result<(), HandlerError> {
     if let Some(info) = state.proc_fd.get_sock_info(sc.pid, fd_number(fd)?) {
         let activity = NetworkActivity {
-            af: SetSpecifier::One(info.af.family()),
-            proto: SetSpecifier::One(info.proto.clone()),
-            kind: SetSpecifier::One(NetworkActivityKind::from_sc_name(&sc.name)),
+            af: info.af.family(),
+            socket_type: info.socket_type.clone(),
+            kind: NetworkActivityKind::from_sc_name(&sc.name),
             local_port,
             address,
         };
 
         // Dual-stack: emit an IPv4 action if this AF_INET6 socket can serve IPv4
         if info.af.is_dual_stack(state.bindv6only_default)
-            && let Some(ipv4_addr) = ipv4_equivalent_specifier(&activity.address)
+            && let Some(ipv4_addr) = ipv4_equivalent_address(&activity.address)
         {
             actions.push(ProgramAction::NetworkActivity(
                 NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
+                    af: SocketFamily::Ipv4,
                     address: ipv4_addr,
                     ..activity.clone()
                 }
@@ -382,8 +373,8 @@ mod tests {
         strace::SyscallItem,
         summarize::{
             handlers::tests::{
-                buf_expr, fd_expr, int_literal, make_bind_inet, make_failed_syscall, make_syscall,
-                named_symbol, summarize_syscall, syscall,
+                bind_inet_action, buf_expr, fd_expr, int_literal, make_bind_inet,
+                make_failed_syscall, make_syscall, named_symbol, summarize_syscall, syscall,
             },
             program_state, summarize,
         },
@@ -624,8 +615,8 @@ mod tests {
     fn msg_peer_addresses() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        let activity = |kind, address| inet_activity(SocketProtocol::Udp, kind, address);
-        let peer = |addr: &str| SetSpecifier::One(addr.parse::<IpAddr>().unwrap().into());
+        let activity = |kind, address| inet_activity(SocketType::Datagram, kind, address);
+        let peer = |addr: &str| ActivityAddress::Ip(addr.parse::<IpAddr>().unwrap());
         let timespec = Expression::Struct(HashMap::from([
             ("tv_sec".to_owned(), int_literal(0)),
             ("tv_nsec".to_owned(), int_literal(0)),
@@ -657,7 +648,7 @@ mod tests {
                 "recvmsg",
                 msghdr(int_literal(0x7ffc_19ef_9970)),
                 1,
-                vec![SetSpecifier::All],
+                vec![ActivityAddress::Unknown],
             ),
             // With control data other than descriptors
             (
@@ -716,7 +707,7 @@ mod tests {
                 "recvmmsg",
                 mmsghdrs(vec![inet_sockaddr("127.0.0.1")], true),
                 1025,
-                vec![peer("127.0.0.1"), SetSpecifier::All],
+                vec![peer("127.0.0.1"), ActivityAddress::Unknown],
             ),
             // Empty batches
             ("sendmmsg", named_symbol("NULL"), 0, vec![]),
@@ -724,7 +715,7 @@ mod tests {
         ] {
             let mut expected = vec![activity(
                 NetworkActivityKind::SocketCreation,
-                SetSpecifier::All,
+                ActivityAddress::None,
             )];
             expected.extend(
                 peers
@@ -859,32 +850,32 @@ mod tests {
         sc
     }
 
-    /// Build the activity of a socket on any local port
+    /// Build the activity of a socket naming no local port
     fn network_activity(
         af: SocketFamily,
-        proto: SocketProtocol,
+        socket_type: SocketType,
         kind: NetworkActivityKind,
-        address: SetSpecifier<NetworkAddress>,
+        address: ActivityAddress,
     ) -> ProgramAction {
         ProgramAction::NetworkActivity(
             NetworkActivity {
-                af: SetSpecifier::One(af),
-                proto: SetSpecifier::One(proto),
-                kind: SetSpecifier::One(kind),
-                local_port: SetSpecifier::All,
+                af,
+                socket_type,
+                kind,
+                local_port: None,
                 address,
             }
             .into(),
         )
     }
 
-    /// Build the activity of an `AF_INET` socket on any local port
+    /// Build the activity of an `AF_INET` socket naming no local port
     fn inet_activity(
-        proto: SocketProtocol,
+        socket_type: SocketType,
         kind: NetworkActivityKind,
-        address: SetSpecifier<NetworkAddress>,
+        address: ActivityAddress,
     ) -> ProgramAction {
-        network_activity(SocketFamily::Ipv4, proto, kind, address)
+        network_activity(SocketFamily::Ipv4, socket_type, kind, address)
     }
 
     /// Summarize calls, and check their actions are network activities followed by the names of the calls
@@ -1009,15 +1000,15 @@ mod tests {
             (sendfile("sendfile", sock(), other_fd()), false),
         ] {
             let mut activities = vec![inet_activity(
-                SocketProtocol::Udp,
+                SocketType::Datagram,
                 NetworkActivityKind::SocketCreation,
-                SetSpecifier::All,
+                ActivityAddress::None,
             )];
             if received {
                 activities.push(inet_activity(
-                    SocketProtocol::Udp,
+                    SocketType::Datagram,
                     NetworkActivityKind::SendRecv,
-                    SetSpecifier::All,
+                    ActivityAddress::Unknown,
                 ));
             }
             assert_network_activities(
@@ -1049,18 +1040,18 @@ mod tests {
             sc.pid = 2000;
             sc
         };
-        let peer = || SetSpecifier::One("127.0.0.3".parse::<IpAddr>().unwrap().into());
+        let peer = || ActivityAddress::Ip("127.0.0.3".parse::<IpAddr>().unwrap());
         let created = || {
             inet_activity(
-                SocketProtocol::Udp,
+                SocketType::Datagram,
                 NetworkActivityKind::SocketCreation,
-                SetSpecifier::All,
+                ActivityAddress::None,
             )
         };
         let received =
-            |address| inet_activity(SocketProtocol::Udp, NetworkActivityKind::SendRecv, address);
+            |address| inet_activity(SocketType::Datagram, NetworkActivityKind::SendRecv, address);
         let connected =
-            |address| inet_activity(SocketProtocol::Udp, NetworkActivityKind::Connect, address);
+            |address| inet_activity(SocketType::Datagram, NetworkActivityKind::Connect, address);
         for (calls, activities) in [
             // A socket with its details in metadata
             (
@@ -1068,7 +1059,7 @@ mod tests {
                     inet_socket("SOCK_DGRAM", "UDP:[7]"),
                     read(fd_expr(3, "UDP:[127.0.0.1:41021]")),
                 ],
-                vec![created(), received(SetSpecifier::All)],
+                vec![created(), received(ActivityAddress::Unknown)],
             ),
             // Other files reusing the descriptor number of the socket
             (
@@ -1096,9 +1087,9 @@ mod tests {
             (
                 vec![inet_socket("SOCK_STREAM", "socket:[7]"), read(sock())],
                 vec![inet_activity(
-                    SocketProtocol::Tcp,
+                    SocketType::Stream,
                     NetworkActivityKind::SocketCreation,
-                    SetSpecifier::All,
+                    ActivityAddress::None,
                 )],
             ),
             // A connected socket receives only from its peer
@@ -1128,8 +1119,8 @@ mod tests {
                 vec![
                     created(),
                     connected(peer()),
-                    connected(SetSpecifier::None),
-                    received(SetSpecifier::All),
+                    connected(ActivityAddress::None),
+                    received(ActivityAddress::Unknown),
                 ],
             ),
             // A failed connect leaves the socket unconnected
@@ -1143,7 +1134,11 @@ mod tests {
                     ),
                     recvfrom(named_symbol("NULL")),
                 ],
-                vec![created(), connected(peer()), received(SetSpecifier::All)],
+                vec![
+                    created(),
+                    connected(peer()),
+                    received(ActivityAddress::Unknown),
+                ],
             ),
             // A disconnect applies to every descriptor of the socket
             (
@@ -1157,8 +1152,8 @@ mod tests {
                 vec![
                     created(),
                     connected(peer()),
-                    connected(SetSpecifier::None),
-                    received(SetSpecifier::All),
+                    connected(ActivityAddress::None),
+                    received(ActivityAddress::Unknown),
                 ],
             ),
             (
@@ -1172,8 +1167,8 @@ mod tests {
                 vec![
                     created(),
                     connected(peer()),
-                    connected(SetSpecifier::None),
-                    received(SetSpecifier::All),
+                    connected(ActivityAddress::None),
+                    received(ActivityAddress::Unknown),
                 ],
             ),
             // A disconnect through a descriptor designating another socket leaves the socket connected
@@ -1196,7 +1191,11 @@ mod tests {
                     in_child(disconnect_through(fd_expr(3, "UNIX:[9]"))),
                     recvfrom(named_symbol("NULL")),
                 ],
-                vec![created(), connected(peer()), connected(SetSpecifier::None)],
+                vec![
+                    created(),
+                    connected(peer()),
+                    connected(ActivityAddress::None),
+                ],
             ),
         ] {
             assert_network_activities(calls, activities);
@@ -1237,15 +1236,15 @@ mod tests {
             ),
         ] {
             let mut activities = vec![inet_activity(
-                SocketProtocol::Udp,
+                SocketType::Datagram,
                 NetworkActivityKind::SocketCreation,
-                SetSpecifier::All,
+                ActivityAddress::None,
             )];
             if sent {
                 activities.push(inet_activity(
-                    SocketProtocol::Udp,
+                    SocketType::Datagram,
                     NetworkActivityKind::SendRecv,
-                    SetSpecifier::One("127.0.0.5".parse::<IpAddr>().unwrap().into()),
+                    ActivityAddress::Ip("127.0.0.5".parse::<IpAddr>().unwrap()),
                 ));
             }
             assert_network_activities(
@@ -1442,27 +1441,18 @@ mod tests {
             ),
         ] {
             let mut activities = vec![inet_activity(
-                SocketProtocol::Udp,
+                SocketType::Datagram,
                 NetworkActivityKind::SocketCreation,
-                SetSpecifier::All,
+                ActivityAddress::None,
             )];
             if recorded {
                 activities.extend([
                     inet_activity(
-                        SocketProtocol::Udp,
+                        SocketType::Datagram,
                         NetworkActivityKind::SendRecv,
-                        SetSpecifier::One("127.0.0.5".parse::<IpAddr>().unwrap().into()),
+                        ActivityAddress::Ip("127.0.0.5".parse::<IpAddr>().unwrap()),
                     ),
-                    ProgramAction::NetworkActivity(
-                        NetworkActivity {
-                            af: SetSpecifier::One(SocketFamily::Ipv4),
-                            proto: SetSpecifier::One(SocketProtocol::Udp),
-                            kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                            local_port: SetSpecifier::One(NonZeroU16::new(5000).unwrap().into()),
-                            address: SetSpecifier::None,
-                        }
-                        .into(),
-                    ),
+                    bind_inet_action(SocketType::Datagram, 5000),
                 ]);
             }
             let bind = make_bind_inet(2000, fd_number(&used).unwrap().into(), 5000);
@@ -1483,9 +1473,13 @@ mod tests {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let activity =
-            |af, kind| network_activity(af, SocketProtocol::Udp, kind, SetSpecifier::All);
-        let created = activity(SocketFamily::Ipv6, NetworkActivityKind::SocketCreation);
-        let received = |af| activity(af, NetworkActivityKind::SendRecv);
+            |af, kind, address| network_activity(af, SocketType::Datagram, kind, address);
+        let created = activity(
+            SocketFamily::Ipv6,
+            NetworkActivityKind::SocketCreation,
+            ActivityAddress::None,
+        );
+        let received = |af| activity(af, NetworkActivityKind::SendRecv, ActivityAddress::Unknown);
         for (bindv6only, activities) in [
             // A dual-stack socket also receives from IPv4 peers
             (
@@ -1543,10 +1537,16 @@ mod tests {
             sc.ret_val.as_mut().unwrap().metadata = metadata.map(|m| m.as_bytes().to_vec());
             sc
         };
-        let activity = |af, kind, address| network_activity(af, SocketProtocol::Tcp, kind, address);
-        let created = |af| activity(af, NetworkActivityKind::SocketCreation, SetSpecifier::All);
+        let activity = |af, kind, address| network_activity(af, SocketType::Stream, kind, address);
+        let created = |af| {
+            activity(
+                af,
+                NetworkActivityKind::SocketCreation,
+                ActivityAddress::None,
+            )
+        };
         let accepted = |af, address| activity(af, NetworkActivityKind::Accept, address);
-        let ip = |addr: &str| SetSpecifier::One(addr.parse::<IpAddr>().unwrap().into());
+        let ip = |addr: &str| ActivityAddress::Ip(addr.parse::<IpAddr>().unwrap());
         for (af, created_metadata, listening, peer, activities) in [
             (
                 "AF_INET",
@@ -1580,8 +1580,8 @@ mod tests {
                 Some("TCPv6:[[::]:35791]"),
                 Some("TCPv6:[4913846]"),
                 vec![
-                    accepted(SocketFamily::Ipv4, SetSpecifier::All),
-                    accepted(SocketFamily::Ipv6, SetSpecifier::All),
+                    accepted(SocketFamily::Ipv4, ActivityAddress::Unknown),
+                    accepted(SocketFamily::Ipv6, ActivityAddress::Unknown),
                 ],
             ),
             (
@@ -1589,7 +1589,7 @@ mod tests {
                 Some("socket:[7]"),
                 Some("socket:[7]"),
                 Some("socket:[6]"),
-                vec![accepted(SocketFamily::Ipv4, SetSpecifier::All)],
+                vec![accepted(SocketFamily::Ipv4, ActivityAddress::Unknown)],
             ),
             (
                 "AF_UNIX",
@@ -1598,7 +1598,7 @@ mod tests {
                 Some("UNIX-STREAM:[55->54]"),
                 vec![accepted(
                     SocketFamily::Other("AF_UNIX".to_owned()),
-                    SetSpecifier::All,
+                    ActivityAddress::Unknown,
                 )],
             ),
             (
@@ -1606,7 +1606,7 @@ mod tests {
                 None,
                 None,
                 None,
-                vec![accepted(SocketFamily::Ipv4, SetSpecifier::All)],
+                vec![accepted(SocketFamily::Ipv4, ActivityAddress::Unknown)],
             ),
             // Another socket reusing the descriptor number of the listening one
             (

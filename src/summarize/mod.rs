@@ -17,8 +17,8 @@ mod handlers;
 mod syscall_map;
 
 pub(crate) use action::{
-    NetworkActivity, NetworkActivityKind, ProgramAction, SetSpecifier, SocketFamily,
-    SocketProtocol, split_last_command,
+    ActivityAddress, NetworkActivity, NetworkActivityKind, NetworkPort, ProgramAction,
+    SocketFamily, SocketType, split_last_command,
 };
 use fd::ProcessFdTracker;
 pub(crate) use handlers::{PathWalk, traverse_path_within};

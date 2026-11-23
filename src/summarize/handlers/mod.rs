@@ -221,12 +221,17 @@ fn fd_label(metadata: &[u8]) -> &[u8] {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::{net::Ipv4Addr, num::NonZeroU16};
+
     use nix::libc::pid_t;
 
     use super::*;
     use crate::{
         strace::{IntegerExpression, IntegerExpressionValue, NamedSymbol, SyscallItem},
-        summarize::{program_state, summarize},
+        summarize::{
+            ActivityAddress, NetworkActivity, NetworkActivityKind, SocketFamily, SocketType,
+            program_state, summarize,
+        },
     };
 
     // Helper to create a basic Syscall
@@ -316,13 +321,36 @@ pub(crate) mod tests {
                             metadata: None,
                         }),
                     ),
-                    ("sin_addr".to_owned(), named_symbol("INADDR_ANY")),
+                    (
+                        "sin_addr".to_owned(),
+                        Expression::Integer(IntegerExpression {
+                            value: IntegerExpressionValue::Macro {
+                                name: "inet_addr".to_owned(),
+                                args: vec![buf_expr(b"0.0.0.0")],
+                            },
+                            metadata: None,
+                        }),
+                    ),
                 ])),
             ],
             0,
         );
         sc.pid = pid;
         sc
+    }
+
+    // Helper to create the action of a make_bind_inet call on a socket of a given type
+    pub(crate) fn bind_inet_action(socket_type: SocketType, port: u16) -> ProgramAction {
+        ProgramAction::NetworkActivity(
+            NetworkActivity {
+                af: SocketFamily::Ipv4,
+                socket_type,
+                kind: NetworkActivityKind::Bind,
+                local_port: Some(NonZeroU16::new(port).unwrap().into()),
+                address: ActivityAddress::Ip(Ipv4Addr::UNSPECIFIED.into()),
+            }
+            .into(),
+        )
     }
 
     // Helper to create a socket syscall for a given pid, returning ret_fd

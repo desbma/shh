@@ -6,6 +6,7 @@ use std::{
     fmt,
     io::{self, Write},
     iter,
+    net::IpAddr,
     os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     slice,
@@ -15,7 +16,8 @@ use std::{
 use crate::{
     cl::HardeningOptions,
     summarize::{
-        NetworkActivity, PathWalk, ProgramAction, split_last_command, traverse_path_within,
+        ActivityAddress, NetworkActivity, NetworkActivityKind, NetworkPort, PathWalk,
+        ProgramAction, SocketFamily, SocketType, split_last_command, traverse_path_within,
     },
     sysctl,
     systemd::{self, KernelVersion, SystemdVersion, options::specs::OPTION_SPECS},
@@ -304,6 +306,90 @@ impl EmptyPathDescription {
     }
 }
 
+/// Network activity a denial applies to
+#[derive(Debug, Clone)]
+pub(crate) struct NetworkDenial {
+    pub af: SetSpecifier<SocketFamily>,
+    pub socket_type: SetSpecifier<SocketType>,
+    pub kind: SetSpecifier<NetworkActivityKind>,
+    pub local_port: SetSpecifier<NetworkPort>,
+    pub address: SetSpecifier<IpAddr>,
+}
+
+impl NetworkDenial {
+    /// Check whether the denial applies to an activity, never to a bind naming no port nor to an
+    /// `ActivityAddress::None` activity other than socket creation
+    fn denies(&self, activity: &NetworkActivity) -> bool {
+        self.af.contains(&activity.af)
+            && self.socket_type.contains(&activity.socket_type)
+            && self.kind.contains(&activity.kind)
+            && (activity.kind != NetworkActivityKind::Bind
+                || activity
+                    .local_port
+                    .as_ref()
+                    .is_some_and(|port| self.local_port.contains(port)))
+            && (activity.kind == NetworkActivityKind::SocketCreation
+                || match &activity.address {
+                    ActivityAddress::None => false,
+                    ActivityAddress::Unknown => !matches!(self.address, SetSpecifier::None),
+                    ActivityAddress::Ip(address) => self.address.contains(address),
+                })
+    }
+}
+
+/// Values a network denial applies to
+#[derive(Debug, Clone)]
+pub(crate) enum SetSpecifier<T> {
+    None,
+    One(T),
+    Some(Vec<T>),
+    AllExcept(Vec<T>),
+    All,
+}
+
+impl<T: Eq + Clone> SetSpecifier<T> {
+    fn contains(&self, needle: &T) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(e) => e == needle,
+            Self::Some(es) => es.contains(needle),
+            Self::AllExcept(es) => !es.contains(needle),
+            Self::All => true,
+        }
+    }
+
+    pub(crate) fn excluded_elements(&self) -> Vec<T> {
+        match self {
+            Self::AllExcept(vec) => vec.to_owned(),
+            _ => unimplemented!(),
+        }
+    }
+
+    /// Remove a single element from the set
+    /// The element to remove **must** be in the set, otherwise may panic
+    #[expect(clippy::unwrap_used, clippy::panic)]
+    pub(crate) fn remove(&mut self, to_rm: &T) {
+        debug_assert!(self.contains(to_rm));
+        match self {
+            Self::None => panic!(),
+            Self::One(_) => {
+                *self = Self::None;
+            }
+            Self::Some(es) => {
+                let idx = es.iter().position(|e| e == to_rm).unwrap();
+                es.remove(idx);
+            }
+            Self::AllExcept(excs) => {
+                debug_assert!(!excs.contains(to_rm));
+                excs.push(to_rm.to_owned());
+            }
+            Self::All => {
+                *self = Self::AllExcept(vec![to_rm.to_owned()]);
+            }
+        }
+    }
+}
+
 /// A program action that can be directly denied by a systemd option.
 #[derive(Debug, Clone)]
 pub(crate) enum DeniableAction {
@@ -316,7 +402,7 @@ pub(crate) enum DeniableAction {
     LockMemoryMapping,
     MakeMemoryExecutable,
     MknodSpecial,
-    NetworkActivity(Box<NetworkActivity>),
+    NetworkActivity(Box<NetworkDenial>),
     /// Any action on a matching path, or a failing removal from a matching directory
     PathAnyAccess(PathDescription),
     Read(PathBuf),
@@ -333,15 +419,7 @@ impl DeniableAction {
     pub(crate) fn denies(&self, action: &ProgramAction) -> bool {
         match self {
             Self::NetworkActivity(denied) => {
-                if let ProgramAction::NetworkActivity(action_na) = action {
-                    denied.af.intersects(&action_na.af)
-                        && denied.proto.intersects(&action_na.proto)
-                        && denied.kind.intersects(&action_na.kind)
-                        && denied.local_port.intersects(&action_na.local_port)
-                        && denied.address.intersects(&action_na.address)
-                } else {
-                    false
-                }
+                matches!(action, ProgramAction::NetworkActivity(observed) if denied.denies(observed))
             }
             Self::AcceptKeyboardSignal => matches!(action, ProgramAction::AcceptKeyboardSignal),
             Self::ControlClock => matches!(action, ProgramAction::ControlClock),

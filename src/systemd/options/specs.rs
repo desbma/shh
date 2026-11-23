@@ -14,16 +14,17 @@ use itertools::Itertools as _;
 use crate::{
     cl::HardeningMode,
     summarize::{
-        NetworkActivity, NetworkActivityKind, ProgramAction, SetSpecifier, SocketFamily,
-        SocketProtocol, split_last_command,
+        ActivityAddress, NetworkActivityKind, ProgramAction, SocketFamily, SocketType,
+        split_last_command,
     },
     systemd::{
         ListOptionValue, OptionDescription,
         options::{
             DeniableAction, DenySyscalls, EmptyPathDescription, ListMode, MountedSubtree,
-            OptionContext, OptionEffect, OptionUpdater, OptionValue, OptionValueDescription,
-            OptionValueEffect, OptionWithValue, PathDescription, PathMount, SYSCALL_CLASSES,
-            action_path_exception, common_ancestor, path_merge::drop_descendant_paths,
+            NetworkDenial, OptionContext, OptionEffect, OptionUpdater, OptionValue,
+            OptionValueDescription, OptionValueEffect, OptionWithValue, PathDescription, PathMount,
+            SYSCALL_CLASSES, SetSpecifier, action_path_exception, common_ancestor,
+            path_merge::drop_descendant_paths,
         },
     },
 };
@@ -1050,9 +1051,9 @@ impl OptionSpec for RestrictAddressFamilies {
                         .map(|af| {
                             let Ok(af) = af.parse();
                             OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
-                                NetworkActivity {
+                                NetworkDenial {
                                     af: SetSpecifier::One(af),
-                                    proto: SetSpecifier::All,
+                                    socket_type: SetSpecifier::All,
                                     kind: SetSpecifier::All,
                                     local_port: SetSpecifier::All,
                                     address: SetSpecifier::All,
@@ -1085,9 +1086,9 @@ impl OptionSpec for PrivateNetwork {
                 value: OptionValue::Boolean(true),
                 desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
                     OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
-                        NetworkActivity {
+                        NetworkDenial {
                             af: SetSpecifier::All,
-                            proto: SetSpecifier::All,
+                            socket_type: SetSpecifier::All,
                             kind: SetSpecifier::All,
                             local_port: SetSpecifier::All,
                             address: SetSpecifier::All,
@@ -1112,9 +1113,9 @@ struct SocketBindDeny;
 const BIND_RULE_FAMILIES: [(SocketFamily, &str); 2] =
     [(SocketFamily::Ipv4, "ipv4"), (SocketFamily::Ipv6, "ipv6")];
 
-/// Transport protocols of bind rules, with their names
-const BIND_RULE_PROTOCOLS: [(SocketProtocol, &str); 2] =
-    [(SocketProtocol::Tcp, "tcp"), (SocketProtocol::Udp, "udp")];
+/// Socket types of bind rules, with the names of their transport protocols
+const BIND_RULE_PROTOCOLS: [(SocketType, &str); 2] =
+    [(SocketType::Stream, "tcp"), (SocketType::Datagram, "udp")];
 
 impl OptionSpec for SocketBindDeny {
     fn build(&'static self, ctx: &OptionContext<'_>) -> OptionDescription {
@@ -1141,11 +1142,11 @@ impl OptionSpec for SocketBindDeny {
                 desc: OptionEffect::Cumulative(
                     deny_binds
                         .into_iter()
-                        .map(|((af, _), (proto, _))| {
+                        .map(|((af, _), (socket_type, _))| {
                             OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
-                                NetworkActivity {
+                                NetworkDenial {
                                     af: SetSpecifier::One(af),
-                                    proto: SetSpecifier::One(proto),
+                                    socket_type: SetSpecifier::One(socket_type),
                                     kind: SetSpecifier::One(NetworkActivityKind::Bind),
                                     local_port: SetSpecifier::All,
                                     address: SetSpecifier::All,
@@ -1173,7 +1174,7 @@ impl OptionUpdater for SocketBindDeny {
             return None;
         };
         let local_port = if let ProgramAction::NetworkActivity(na) = action {
-            if let SetSpecifier::One(local_port) = &na.as_ref().local_port {
+            if let Some(local_port) = &na.local_port {
                 local_port
             } else {
                 return None;
@@ -1185,9 +1186,9 @@ impl OptionUpdater for SocketBindDeny {
         new_eff_local_port.remove(local_port);
         Some(OptionValueEffect::DenyAction(
             DeniableAction::NetworkActivity(
-                NetworkActivity {
+                NetworkDenial {
                     af: effect_na.af.clone(),
-                    proto: effect_na.proto.clone(),
+                    socket_type: effect_na.socket_type.clone(),
                     kind: effect_na.kind.clone(),
                     local_port: new_eff_local_port,
                     address: effect_na.address.clone(),
@@ -1198,16 +1199,16 @@ impl OptionUpdater for SocketBindDeny {
     }
 
     fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
-        let (af, proto, local_port) =
+        let (af, socket_type, local_port) =
             if let OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(na)) = effect {
-                if let NetworkActivity {
+                if let NetworkDenial {
                     af: SetSpecifier::One(af),
-                    proto: SetSpecifier::One(proto),
+                    socket_type: SetSpecifier::One(socket_type),
                     local_port,
                     ..
                 } = na.as_ref()
                 {
-                    (af, proto, local_port)
+                    (af, socket_type, local_port)
                 } else {
                     unreachable!()
                 }
@@ -1217,7 +1218,7 @@ impl OptionUpdater for SocketBindDeny {
         let Some((_, af)) = BIND_RULE_FAMILIES.iter().find(|(f, _)| f == af) else {
             unreachable!()
         };
-        let Some((_, proto)) = BIND_RULE_PROTOCOLS.iter().find(|(p, _)| p == proto) else {
+        let Some((_, proto)) = BIND_RULE_PROTOCOLS.iter().find(|(t, _)| t == socket_type) else {
             unreachable!()
         };
         let port_exceptions = local_port.excluded_elements();
@@ -1258,9 +1259,9 @@ impl OptionSpec for IpAddressDeny {
                 value: OptionValue::String("any".into()),
                 desc: OptionEffect::Simple(OptionValueEffect::DenyAction(
                     DeniableAction::NetworkActivity(
-                        NetworkActivity {
+                        NetworkDenial {
                             af: SetSpecifier::Some(vec![SocketFamily::Ipv4, SocketFamily::Ipv6]),
-                            proto: SetSpecifier::All,
+                            socket_type: SetSpecifier::All,
                             kind: SetSpecifier::Some(NetworkActivityKind::ADDRESSED.to_vec()),
                             local_port: SetSpecifier::All,
                             address: SetSpecifier::All,
@@ -1286,11 +1287,7 @@ impl OptionUpdater for IpAddressDeny {
             return None;
         };
         let action_addr = if let ProgramAction::NetworkActivity(na) = action {
-            if let NetworkActivity {
-                address: SetSpecifier::One(action_addr),
-                ..
-            } = na.as_ref()
-            {
+            if let ActivityAddress::Ip(action_addr) = &na.address {
                 action_addr
             } else {
                 return None;
@@ -1307,7 +1304,7 @@ impl OptionUpdater for IpAddressDeny {
         new_effect_address.remove(action_addr);
         Some(OptionValueEffect::DenyAction(
             DeniableAction::NetworkActivity(
-                NetworkActivity {
+                NetworkDenial {
                     address: new_effect_address,
                     ..*effect_na.to_owned()
                 }
@@ -1319,7 +1316,7 @@ impl OptionUpdater for IpAddressDeny {
     fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
         match effect {
             OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(na)) => {
-                let NetworkActivity { address, .. } = na.as_ref();
+                let NetworkDenial { address, .. } = na.as_ref();
                 vec![
                     OptionWithValue {
                         name: "IPAddressDeny",
@@ -1431,9 +1428,9 @@ impl OptionSpec for CapabilityBoundingSet {
                 "CAP_NET_RAW",
                 OptionValueEffect::Multiple(vec![
                     OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
-                        NetworkActivity {
+                        NetworkDenial {
                             af: SetSpecifier::One(SocketFamily::Other("AF_PACKET".into())),
-                            proto: SetSpecifier::All,
+                            socket_type: SetSpecifier::All,
                             kind: SetSpecifier::All,
                             local_port: SetSpecifier::All,
                             address: SetSpecifier::All,
@@ -1441,12 +1438,12 @@ impl OptionSpec for CapabilityBoundingSet {
                         .into(),
                     )),
                     OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
-                        NetworkActivity {
+                        NetworkDenial {
                             // AF_NETLINK sockets use SOCK_RAW, but does not require CAP_NET_RAW
                             af: SetSpecifier::AllExcept(vec![SocketFamily::Other(
                                 "AF_NETLINK".into(),
                             )]),
-                            proto: SetSpecifier::One(SocketProtocol::Other("SOCK_RAW".into())),
+                            socket_type: SetSpecifier::One(SocketType::Other("SOCK_RAW".into())),
                             kind: SetSpecifier::All,
                             local_port: SetSpecifier::All,
                             address: SetSpecifier::All,

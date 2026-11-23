@@ -11,8 +11,8 @@ use crate::{
     summarize::{
         ProgramState,
         action::{
-            NetworkActivity, NetworkActivityKind, ProgramAction, SetSpecifier, SocketFamily,
-            SocketProtocol,
+            ActivityAddress, NetworkActivity, NetworkActivityKind, ProgramAction, SocketFamily,
+            SocketType,
         },
         fd::{SocketAfInfo, SocketInfo},
     },
@@ -46,11 +46,11 @@ impl SyscallHandler for SocketHandler {
         let flags =
             unpack_expr!(flags, Expression::Integer(IntegerExpression { value, .. }) => value)
                 .flags();
-        let proto_flag = flags
+        let type_flag = flags
             .iter()
             .find(|f| f.starts_with("SOCK_"))
-            .ok_or_else(|| err_value!(flags, SocketProtocol))?;
-        let Ok(proto) = proto_flag.parse::<SocketProtocol>();
+            .ok_or_else(|| err_value!(flags, SocketType))?;
+        let Ok(socket_type) = type_flag.parse::<SocketType>();
         let Some(ret_val) = &sc.ret_val else {
             return Ok(());
         };
@@ -64,7 +64,7 @@ impl SyscallHandler for SocketHandler {
                 sc.pid,
                 fd,
                 SocketInfo {
-                    proto: proto.clone(),
+                    socket_type: socket_type.clone(),
                     af: af.clone().into(),
                     connected: false,
                     label: metadata.map(|m| fd_label(m).to_vec()),
@@ -77,11 +77,11 @@ impl SyscallHandler for SocketHandler {
 
         actions.push(ProgramAction::NetworkActivity(
             NetworkActivity {
-                af: SetSpecifier::One(af),
-                proto: SetSpecifier::One(proto),
-                kind: SetSpecifier::One(NetworkActivityKind::SocketCreation),
-                local_port: SetSpecifier::All,
-                address: SetSpecifier::All,
+                af,
+                socket_type,
+                kind: NetworkActivityKind::SocketCreation,
+                local_port: None,
+                address: ActivityAddress::None,
             }
             .into(),
         ));
@@ -225,20 +225,20 @@ mod tests {
     use nix::libc::pid_t;
 
     use super::*;
-    use crate::summarize::{
-        fd::ProcessFdTracker,
-        handlers::{
-            NetworkHandler, SockaddrArg,
-            tests::{
-                binary_or_flags, buf_expr, fd_expr, int_literal, make_bind_inet, make_socket_inet,
-                make_syscall, named_symbol,
+    use crate::{
+        strace::SyscallItem,
+        summarize::{
+            fd::ProcessFdTracker,
+            handlers::tests::{
+                binary_or_flags, bind_inet_action, buf_expr, fd_expr, int_literal, make_bind_inet,
+                make_socket_inet, make_syscall, named_symbol,
             },
+            program_state, summarize,
         },
-        program_state,
     };
 
     #[test]
-    fn socket_handler_tcp() {
+    fn socket_handler_stream() {
         let handler = SocketHandler { af: 0, flags: 1 };
         let sc = make_syscall(
             "socket",
@@ -256,7 +256,7 @@ mod tests {
         assert_eq!(
             state.proc_fd.get_sock_info(1000, 3),
             Some(SocketInfo {
-                proto: SocketProtocol::Tcp,
+                socket_type: SocketType::Stream,
                 af: SocketAfInfo::Ipv4,
                 connected: false,
                 label: None,
@@ -267,11 +267,11 @@ mod tests {
             actions,
             vec![ProgramAction::NetworkActivity(
                 NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Tcp),
-                    kind: SetSpecifier::One(NetworkActivityKind::SocketCreation),
-                    local_port: SetSpecifier::All,
-                    address: SetSpecifier::All
+                    af: SocketFamily::Ipv4,
+                    socket_type: SocketType::Stream,
+                    kind: NetworkActivityKind::SocketCreation,
+                    local_port: None,
+                    address: ActivityAddress::None
                 }
                 .into()
             )]
@@ -279,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn socket_handler_udp() {
+    fn socket_handler_datagram() {
         let handler = SocketHandler { af: 0, flags: 1 };
         let sc = make_syscall(
             "socket",
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(
             state.proc_fd.get_sock_info(1000, 5),
             Some(SocketInfo {
-                proto: SocketProtocol::Udp,
+                socket_type: SocketType::Datagram,
                 af: SocketAfInfo::Ipv6 { v6only: None },
                 connected: false,
                 label: None,
@@ -308,11 +308,11 @@ mod tests {
             actions,
             vec![ProgramAction::NetworkActivity(
                 NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv6),
-                    proto: SetSpecifier::One(SocketProtocol::Udp),
-                    kind: SetSpecifier::One(NetworkActivityKind::SocketCreation),
-                    local_port: SetSpecifier::All,
-                    address: SetSpecifier::All
+                    af: SocketFamily::Ipv6,
+                    socket_type: SocketType::Datagram,
+                    kind: NetworkActivityKind::SocketCreation,
+                    local_port: None,
+                    address: ActivityAddress::None
                 }
                 .into()
             )]
@@ -376,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn socket_handler_bad_proto() {
+    fn socket_handler_bad_socket_type() {
         let handler = SocketHandler { af: 0, flags: 1 };
         let sc = make_syscall("socket", vec![named_symbol("AF_INET"), int_literal(123)], 3);
         let mut actions = vec![];
@@ -391,13 +391,13 @@ mod tests {
         assert!(actions.is_empty());
     }
 
-    // Helper to create an IPv6 TCP socket in state for a given fd
+    // Helper to create an IPv6 stream socket in state for a given fd
     fn setup_ipv6_socket(state: &mut ProgramState, fd: RawFd) {
         state.proc_fd.add_sock_info(
             1000,
             fd,
             SocketInfo {
-                proto: SocketProtocol::Tcp,
+                socket_type: SocketType::Stream,
                 af: SocketAfInfo::Ipv6 { v6only: None },
                 connected: false,
                 label: None,
@@ -442,7 +442,7 @@ mod tests {
         assert_eq!(
             state.proc_fd.get_sock_info(1000, 3),
             Some(SocketInfo {
-                proto: SocketProtocol::Tcp,
+                socket_type: SocketType::Stream,
                 af: SocketAfInfo::Ipv6 { v6only: Some(true) },
                 connected: false,
                 label: None,
@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(
             state.proc_fd.get_sock_info(1000, 3),
             Some(SocketInfo {
-                proto: SocketProtocol::Tcp,
+                socket_type: SocketType::Stream,
                 af: SocketAfInfo::Ipv6 {
                     v6only: Some(false)
                 },
@@ -501,7 +501,7 @@ mod tests {
         assert_eq!(
             state.proc_fd.get_sock_info(1000, 3),
             Some(SocketInfo {
-                proto: SocketProtocol::Tcp,
+                socket_type: SocketType::Stream,
                 af: SocketAfInfo::Ipv6 { v6only: None },
                 connected: false,
                 label: None,
@@ -522,7 +522,7 @@ mod tests {
         };
         let mut state = program_state();
         let info = || SocketInfo {
-            proto: SocketProtocol::Tcp,
+            socket_type: SocketType::Stream,
             af: SocketAfInfo::Ipv6 { v6only: None },
             connected: false,
             label: Some(b"TCPv6".to_vec()),
@@ -597,54 +597,49 @@ mod tests {
         sc
     }
 
+    // Helper to summarize calls opening a socket first, returning the actions following its creation
+    fn summarize_after_socket_creation(
+        calls: impl IntoIterator<Item = Syscall>,
+        bindv6only_default: bool,
+    ) -> Vec<ProgramAction> {
+        let syscalls = calls
+            .into_iter()
+            .map(|sc| Ok(SyscallItem::Complete(Box::new(sc))));
+        let actions = summarize(syscalls, ProgramState::new("/", bindv6only_default)).unwrap();
+        actions[1..actions.len() - 1].to_vec()
+    }
+
     #[test]
     fn dual_stack_bind_unspecified() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        socket_handler
-            .handle(
-                &make_socket_inet6(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
-
-        network_handler
-            .handle(
-                &make_bind_inet6(1000, 3, 80, "::"),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        let actions = summarize_after_socket_creation(
+            [
+                make_socket_inet6(1000, "SOCK_STREAM", 3),
+                make_bind_inet6(1000, 3, 80, "::"),
+            ],
+            false,
+        );
 
         // Should emit IPv4 action with 0.0.0.0, then IPv6 action with ::
         assert_eq!(
-            actions[1..],
+            actions,
             vec![
                 ProgramAction::NetworkActivity(
                     NetworkActivity {
-                        af: SetSpecifier::One(SocketFamily::Ipv4),
-                        proto: SetSpecifier::One(SocketProtocol::Tcp),
-                        kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                        local_port: SetSpecifier::One(NonZeroU16::new(80).unwrap().into()),
-                        address: SetSpecifier::One("0.0.0.0".parse::<IpAddr>().unwrap().into()),
+                        af: SocketFamily::Ipv4,
+                        socket_type: SocketType::Stream,
+                        kind: NetworkActivityKind::Bind,
+                        local_port: Some(NonZeroU16::new(80).unwrap().into()),
+                        address: ActivityAddress::Ip("0.0.0.0".parse::<IpAddr>().unwrap()),
                     }
                     .into()
                 ),
                 ProgramAction::NetworkActivity(
                     NetworkActivity {
-                        af: SetSpecifier::One(SocketFamily::Ipv6),
-                        proto: SetSpecifier::One(SocketProtocol::Tcp),
-                        kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                        local_port: SetSpecifier::One(NonZeroU16::new(80).unwrap().into()),
-                        address: SetSpecifier::One("::".parse::<IpAddr>().unwrap().into()),
+                        af: SocketFamily::Ipv6,
+                        socket_type: SocketType::Stream,
+                        kind: NetworkActivityKind::Bind,
+                        local_port: Some(NonZeroU16::new(80).unwrap().into()),
+                        address: ActivityAddress::Ip("::".parse::<IpAddr>().unwrap()),
                     }
                     .into()
                 ),
@@ -654,53 +649,36 @@ mod tests {
 
     #[test]
     fn dual_stack_connect_v4mapped() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        socket_handler
-            .handle(
-                &make_socket_inet6(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
-
-        network_handler
-            .handle(
-                &make_connect_inet6(1000, 3, "::ffff:192.168.1.1"),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        let actions = summarize_after_socket_creation(
+            [
+                make_socket_inet6(1000, "SOCK_STREAM", 3),
+                make_connect_inet6(1000, 3, "::ffff:192.168.1.1"),
+            ],
+            false,
+        );
 
         // Should emit IPv4 action with 192.168.1.1, then IPv6 action
         assert_eq!(
-            actions[1..],
+            actions,
             vec![
                 ProgramAction::NetworkActivity(
                     NetworkActivity {
-                        af: SetSpecifier::One(SocketFamily::Ipv4),
-                        proto: SetSpecifier::One(SocketProtocol::Tcp),
-                        kind: SetSpecifier::One(NetworkActivityKind::Connect),
-                        local_port: SetSpecifier::All,
-                        address: SetSpecifier::One("192.168.1.1".parse::<IpAddr>().unwrap().into()),
+                        af: SocketFamily::Ipv4,
+                        socket_type: SocketType::Stream,
+                        kind: NetworkActivityKind::Connect,
+                        local_port: None,
+                        address: ActivityAddress::Ip("192.168.1.1".parse::<IpAddr>().unwrap()),
                     }
                     .into()
                 ),
                 ProgramAction::NetworkActivity(
                     NetworkActivity {
-                        af: SetSpecifier::One(SocketFamily::Ipv6),
-                        proto: SetSpecifier::One(SocketProtocol::Tcp),
-                        kind: SetSpecifier::One(NetworkActivityKind::Connect),
-                        local_port: SetSpecifier::All,
-                        address: SetSpecifier::One(
-                            "::ffff:192.168.1.1".parse::<IpAddr>().unwrap().into()
+                        af: SocketFamily::Ipv6,
+                        socket_type: SocketType::Stream,
+                        kind: NetworkActivityKind::Connect,
+                        local_port: None,
+                        address: ActivityAddress::Ip(
+                            "::ffff:192.168.1.1".parse::<IpAddr>().unwrap()
                         ),
                     }
                     .into()
@@ -711,55 +689,25 @@ mod tests {
 
     #[test]
     fn v6only_bind_no_ipv4() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let setsockopt_handler = SetsockoptHandler {
-            fd: 0,
-            level: 1,
-            optname: 2,
-            optval: 3,
-        };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        socket_handler
-            .handle(
-                &make_socket_inet6(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
-
-        setsockopt_handler
-            .handle(
-                &make_setsockopt(3, "SOL_IPV6", "IPV6_V6ONLY", 1),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
-
-        network_handler
-            .handle(
-                &make_bind_inet6(1000, 3, 80, "::"),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        let actions = summarize_after_socket_creation(
+            [
+                make_socket_inet6(1000, "SOCK_STREAM", 3),
+                make_setsockopt(3, "SOL_IPV6", "IPV6_V6ONLY", 1),
+                make_bind_inet6(1000, 3, 80, "::"),
+            ],
+            false,
+        );
 
         // Should only emit IPv6 action, no IPv4
         assert_eq!(
-            actions[1..],
+            actions,
             vec![ProgramAction::NetworkActivity(
                 NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv6),
-                    proto: SetSpecifier::One(SocketProtocol::Tcp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(80).unwrap().into()),
-                    address: SetSpecifier::One("::".parse::<IpAddr>().unwrap().into()),
+                    af: SocketFamily::Ipv6,
+                    socket_type: SocketType::Stream,
+                    kind: NetworkActivityKind::Bind,
+                    local_port: Some(NonZeroU16::new(80).unwrap().into()),
+                    address: ActivityAddress::Ip("::".parse::<IpAddr>().unwrap()),
                 }
                 .into()
             )]
@@ -768,41 +716,24 @@ mod tests {
 
     #[test]
     fn dual_stack_pure_ipv6_no_ipv4() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        socket_handler
-            .handle(
-                &make_socket_inet6(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
-
-        network_handler
-            .handle(
-                &make_connect_inet6(1000, 3, "2001:db8::1"),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        let actions = summarize_after_socket_creation(
+            [
+                make_socket_inet6(1000, "SOCK_STREAM", 3),
+                make_connect_inet6(1000, 3, "2001:db8::1"),
+            ],
+            false,
+        );
 
         // Pure IPv6 address has no IPv4 equivalent — only IPv6 action emitted
         assert_eq!(
-            actions[1..],
+            actions,
             vec![ProgramAction::NetworkActivity(
                 NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv6),
-                    proto: SetSpecifier::One(SocketProtocol::Tcp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Connect),
-                    local_port: SetSpecifier::All,
-                    address: SetSpecifier::One("2001:db8::1".parse::<IpAddr>().unwrap().into()),
+                    af: SocketFamily::Ipv6,
+                    socket_type: SocketType::Stream,
+                    kind: NetworkActivityKind::Connect,
+                    local_port: None,
+                    address: ActivityAddress::Ip("2001:db8::1".parse::<IpAddr>().unwrap()),
                 }
                 .into()
             )]
@@ -811,41 +742,24 @@ mod tests {
 
     #[test]
     fn dual_stack_loopback_no_ipv4() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        socket_handler
-            .handle(
-                &make_socket_inet6(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
-
-        network_handler
-            .handle(
-                &make_bind_inet6(1000, 3, 80, "::1"),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        let actions = summarize_after_socket_creation(
+            [
+                make_socket_inet6(1000, "SOCK_STREAM", 3),
+                make_bind_inet6(1000, 3, 80, "::1"),
+            ],
+            false,
+        );
 
         // ::1 is IPv6-only loopback — no IPv4 action
         assert_eq!(
-            actions[1..],
+            actions,
             vec![ProgramAction::NetworkActivity(
                 NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv6),
-                    proto: SetSpecifier::One(SocketProtocol::Tcp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(80).unwrap().into()),
-                    address: SetSpecifier::One("::1".parse::<IpAddr>().unwrap().into()),
+                    af: SocketFamily::Ipv6,
+                    socket_type: SocketType::Stream,
+                    kind: NetworkActivityKind::Bind,
+                    local_port: Some(NonZeroU16::new(80).unwrap().into()),
+                    address: ActivityAddress::Ip("::1".parse::<IpAddr>().unwrap()),
                 }
                 .into()
             )]
@@ -855,41 +769,24 @@ mod tests {
     // 2. When bindv6only_default is true, IPv6 socket with v6only=None should not emit IPv4
     #[test]
     fn bindv6only_default_true_no_ipv4() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
-        let mut actions = vec![];
-        let mut state = ProgramState::new("/", true);
-
-        socket_handler
-            .handle(
-                &make_socket_inet6(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
-
-        network_handler
-            .handle(
-                &make_bind_inet6(1000, 3, 80, "::"),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        let actions = summarize_after_socket_creation(
+            [
+                make_socket_inet6(1000, "SOCK_STREAM", 3),
+                make_bind_inet6(1000, 3, 80, "::"),
+            ],
+            true,
+        );
 
         // With bindv6only_default=true and v6only=None, should be treated as v6-only
         assert_eq!(
-            actions[1..],
+            actions,
             vec![ProgramAction::NetworkActivity(
                 NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv6),
-                    proto: SetSpecifier::One(SocketProtocol::Tcp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(80).unwrap().into()),
-                    address: SetSpecifier::One("::".parse::<IpAddr>().unwrap().into()),
+                    af: SocketFamily::Ipv6,
+                    socket_type: SocketType::Stream,
+                    kind: NetworkActivityKind::Bind,
+                    local_port: Some(NonZeroU16::new(80).unwrap().into()),
+                    address: ActivityAddress::Ip("::".parse::<IpAddr>().unwrap()),
                 }
                 .into()
             )]
@@ -916,54 +813,35 @@ mod tests {
     // 3. Dual-stack with sendto emits both IPv4 and IPv6 actions
     #[test]
     fn dual_stack_sendto() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(4),
-        };
-
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        socket_handler
-            .handle(
-                &make_socket_inet6(1000, "SOCK_DGRAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
-
-        network_handler
-            .handle(
-                &make_sendto_inet6(1000, 3, "::ffff:8.8.8.8"),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        let actions = summarize_after_socket_creation(
+            [
+                make_socket_inet6(1000, "SOCK_DGRAM", 3),
+                make_sendto_inet6(1000, 3, "::ffff:8.8.8.8"),
+            ],
+            false,
+        );
 
         // Should emit IPv4 action with 8.8.8.8, then IPv6 action
         assert_eq!(
-            actions[1..],
+            actions,
             vec![
                 ProgramAction::NetworkActivity(
                     NetworkActivity {
-                        af: SetSpecifier::One(SocketFamily::Ipv4),
-                        proto: SetSpecifier::One(SocketProtocol::Udp),
-                        kind: SetSpecifier::One(NetworkActivityKind::SendRecv),
-                        local_port: SetSpecifier::All,
-                        address: SetSpecifier::One("8.8.8.8".parse::<IpAddr>().unwrap().into()),
+                        af: SocketFamily::Ipv4,
+                        socket_type: SocketType::Datagram,
+                        kind: NetworkActivityKind::SendRecv,
+                        local_port: None,
+                        address: ActivityAddress::Ip("8.8.8.8".parse::<IpAddr>().unwrap()),
                     }
                     .into()
                 ),
                 ProgramAction::NetworkActivity(
                     NetworkActivity {
-                        af: SetSpecifier::One(SocketFamily::Ipv6),
-                        proto: SetSpecifier::One(SocketProtocol::Udp),
-                        kind: SetSpecifier::One(NetworkActivityKind::SendRecv),
-                        local_port: SetSpecifier::All,
-                        address: SetSpecifier::One(
-                            "::ffff:8.8.8.8".parse::<IpAddr>().unwrap().into()
-                        ),
+                        af: SocketFamily::Ipv6,
+                        socket_type: SocketType::Datagram,
+                        kind: NetworkActivityKind::SendRecv,
+                        local_port: None,
+                        address: ActivityAddress::Ip("::ffff:8.8.8.8".parse::<IpAddr>().unwrap()),
                     }
                     .into()
                 ),
@@ -974,40 +852,15 @@ mod tests {
     // 4. AF_INET socket never triggers dual-stack path
     #[test]
     fn ipv4_socket_no_dual_stack() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        socket_handler
-            .handle(
-                &make_socket_inet(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
-
-        network_handler
-            .handle(&make_bind_inet(1000, 3, 80), &mut actions, &mut state)
-            .unwrap();
+        let actions = summarize_after_socket_creation(
+            [
+                make_socket_inet(1000, "SOCK_STREAM", 3),
+                make_bind_inet(1000, 3, 80),
+            ],
+            false,
+        );
 
         // Only one bind action with IPv4, no dual-stack IPv6
-        assert_eq!(
-            actions[1..],
-            vec![ProgramAction::NetworkActivity(
-                NetworkActivity {
-                    af: SetSpecifier::One(SocketFamily::Ipv4),
-                    proto: SetSpecifier::One(SocketProtocol::Tcp),
-                    kind: SetSpecifier::One(NetworkActivityKind::Bind),
-                    local_port: SetSpecifier::One(NonZeroU16::new(80).unwrap().into()),
-                    address: SetSpecifier::None,
-                }
-                .into()
-            )]
-        );
+        assert_eq!(actions, vec![bind_inet_action(SocketType::Stream, 80)]);
     }
 }
