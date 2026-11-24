@@ -24,7 +24,7 @@ use crate::{
             NetworkDenial, OptionContext, OptionEffect, OptionUpdater, OptionValue,
             OptionValueDescription, OptionValueEffect, OptionWithValue, PathDescription, PathMount,
             SYSCALL_CLASSES, SetSpecifier, action_path_exception, common_ancestor,
-            path_merge::drop_descendant_paths,
+            creates_entry_holding_exception, path_merge::drop_descendant_paths,
         },
     },
 };
@@ -825,24 +825,23 @@ impl OptionUpdater for InaccessiblePaths {
         {
             return None;
         }
-        if matches!(cur_effect, OptionValueEffect::EmptyMount(_))
-            && matches!(action, ProgramAction::Create(_))
+        if let ProgramAction::Create(created) = action
+            && matches!(cur_effect, OptionValueEffect::EmptyMount(_))
             && new_exception_path == empty_paths.base
+            // A writable base cannot supply the host entry that an exception at or below the created entry mounts
+            && !creates_entry_holding_exception(empty_paths.exceptions(), created, prev_actions)
         {
             empty_paths.base_ro = false;
+        } else if empty_paths.base.starts_with(&new_exception_path) {
+            return None;
+        } else if action_ro {
+            empty_paths.exceptions_ro.push(new_exception_path);
         } else {
-            if empty_paths.base.starts_with(&new_exception_path) {
-                return None;
-            }
-            if action_ro {
-                empty_paths.exceptions_ro.push(new_exception_path);
-            } else {
-                // Exceptions below the new one are redundant
-                empty_paths
-                    .exceptions_rw
-                    .retain(|e| !e.starts_with(&new_exception_path));
-                empty_paths.exceptions_rw.push(new_exception_path);
-            }
+            // Exceptions below the new one are redundant
+            empty_paths
+                .exceptions_rw
+                .retain(|e| !e.starts_with(&new_exception_path));
+            empty_paths.exceptions_rw.push(new_exception_path);
         }
         // Remove the read-only exceptions at or below a writable one
         empty_paths.exceptions_ro.retain(|ero| {

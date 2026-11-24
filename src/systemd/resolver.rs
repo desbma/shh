@@ -1108,17 +1108,6 @@ mod tests {
             "ExecPaths=-/tmp/tree",
             "PrivateMounts=true",
         ];
-        // Removing a directory created on the empty base keeps the exception for a file read below it
-        let rename_created = [
-            vec![
-                ProgramAction::Exec("/usr/bin/prog".into()),
-                ProgramAction::Create("/work".into()),
-                ProgramAction::Create("/work/old".into()),
-                ProgramAction::Read("/work/old/f".into()),
-            ],
-            rename("/work/old", "/work/new"),
-        ]
-        .concat();
         for (standard, name, actions, expected) in [
             // The exception for a file executed below the renamed directory, before or after the rename, would move
             // with it
@@ -1133,17 +1122,6 @@ mod tests {
                 "NoExecPaths",
                 [&rename_tree[..], &[exec]].concat(),
                 &exec_paths,
-            ),
-            (
-                false,
-                "InaccessiblePaths",
-                rename_created,
-                &[
-                    "TemporaryFileSystem=/",
-                    "BindReadOnlyPaths=-/usr/bin/prog",
-                    "BindPaths=-/work",
-                    "PrivateMounts=true",
-                ],
             ),
             // Built-in mounts below the renamed directory would move with it
             (true, "PrivateTmp", rename("/var", "/var.old"), &[]),
@@ -1609,6 +1587,23 @@ mod tests {
                 "PrivateMounts=true"
             ]
         );
+
+        // A failing removal from a directory does not show it exists
+        let actions = [
+            ProgramAction::Read("/".into()),
+            ProgramAction::RemoveAbsentFrom("/tmp/dir".into()),
+            ProgramAction::Create("/tmp/dir".into()),
+        ];
+        assert!(resolve_merged_paths(&["InaccessiblePaths"], &actions).is_empty());
+
+        // An entry read below a directory created on the base was created outside the trace, away from the host
+        let actions = [
+            ProgramAction::Read("/".into()),
+            ProgramAction::Read("/tmp/existing".into()),
+            ProgramAction::Create("/tmp/dir".into()),
+            ProgramAction::Read("/tmp/dir/file".into()),
+        ];
+        assert!(resolve_merged_paths(&["InaccessiblePaths"], &actions).is_empty());
     }
 
     #[test]
@@ -1700,6 +1695,176 @@ mod tests {
                 "PrivateMounts=true"
             ]
         );
+
+        // An entry another command accesses exists at service start only if its creating command accessed it before
+        let app_dir = [
+            "TemporaryFileSystem=/var:ro",
+            "BindPaths=-/var/lib/app",
+            "PrivateMounts=true",
+        ];
+        for (actions, expected) in [
+            (
+                vec![
+                    ProgramAction::CommandStart,
+                    ProgramAction::Read("/".into()),
+                    ProgramAction::Read("/tmp/data".into()),
+                    ProgramAction::CommandStart,
+                    ProgramAction::Create("/tmp/data".into()),
+                    ProgramAction::Write("/tmp/data".into()),
+                ],
+                &[][..],
+            ),
+            (
+                vec![
+                    ProgramAction::CommandStart,
+                    ProgramAction::Read("/".into()),
+                    ProgramAction::Write("/tmp/data".into()),
+                    ProgramAction::CommandStart,
+                    ProgramAction::Create("/tmp/data".into()),
+                ],
+                &[],
+            ),
+            (
+                vec![
+                    ProgramAction::CommandStart,
+                    ProgramAction::Read("/".into()),
+                    ProgramAction::Read("/tmp/dir/file".into()),
+                    ProgramAction::CommandStart,
+                    ProgramAction::Create("/tmp/dir".into()),
+                    ProgramAction::Create("/tmp/dir/file".into()),
+                ],
+                &[],
+            ),
+            (
+                vec![
+                    ProgramAction::CommandStart,
+                    ProgramAction::Read("/".into()),
+                    ProgramAction::Create("/tmp/dir/file".into()),
+                    ProgramAction::CommandStart,
+                    ProgramAction::Create("/tmp/dir".into()),
+                ],
+                &[],
+            ),
+            (
+                vec![
+                    ProgramAction::CommandStart,
+                    ProgramAction::Read("/".into()),
+                    ProgramAction::Write("/var/lib/app/data".into()),
+                    ProgramAction::CommandStart,
+                    ProgramAction::Create("/var/lib/app/data".into()),
+                ],
+                &app_dir,
+            ),
+            (
+                vec![
+                    ProgramAction::CommandStart,
+                    ProgramAction::Read("/".into()),
+                    ProgramAction::Read("/var/lib/app/data".into()),
+                    ProgramAction::CommandStart,
+                    ProgramAction::Create("/var/lib/app/data".into()),
+                ],
+                &app_dir,
+            ),
+            (
+                vec![
+                    ProgramAction::CommandStart,
+                    ProgramAction::Read("/".into()),
+                    ProgramAction::Read("/tmp/data".into()),
+                    ProgramAction::CommandStart,
+                    ProgramAction::Read("/tmp/data".into()),
+                    ProgramAction::Create("/tmp/data".into()),
+                ],
+                &[
+                    "TemporaryFileSystem=/tmp",
+                    "BindReadOnlyPaths=-/tmp/data",
+                    "PrivateMounts=true",
+                ],
+            ),
+        ] {
+            assert_eq!(
+                resolve_merged_paths(&["InaccessiblePaths"], &actions),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_read_only_paths_entry_holding_exception_created() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        for (actions, writable) in [
+            // An entry another command writes exists at service start only if its creating command accessed it before
+            (
+                vec![
+                    ProgramAction::CommandStart,
+                    ProgramAction::Write("/tmp/data".into()),
+                    ProgramAction::CommandStart,
+                    ProgramAction::Create("/tmp/data".into()),
+                ],
+                "/tmp",
+            ),
+            (
+                vec![
+                    ProgramAction::CommandStart,
+                    ProgramAction::SetAttributes("/tmp/data".into()),
+                    ProgramAction::CommandStart,
+                    ProgramAction::Create("/tmp/data".into()),
+                ],
+                "/tmp",
+            ),
+            (
+                vec![
+                    ProgramAction::CommandStart,
+                    ProgramAction::Create("/tmp/dir/file".into()),
+                    ProgramAction::CommandStart,
+                    ProgramAction::Create("/tmp/dir".into()),
+                ],
+                "/tmp",
+            ),
+            (
+                vec![
+                    ProgramAction::CommandStart,
+                    ProgramAction::Write("/var/lib/app/data".into()),
+                    ProgramAction::CommandStart,
+                    ProgramAction::Create("/var/lib/app/data".into()),
+                ],
+                "/var/lib/app",
+            ),
+            // A failing removal from a directory does not show it exists
+            (
+                vec![
+                    ProgramAction::RemoveAbsentFrom("/tmp/dir".into()),
+                    ProgramAction::Create("/tmp/dir".into()),
+                ],
+                "/tmp",
+            ),
+            (
+                vec![
+                    ProgramAction::Write("/tmp/data".into()),
+                    ProgramAction::Create("/tmp/data".into()),
+                ],
+                "/tmp/data",
+            ),
+            (
+                vec![
+                    ProgramAction::CommandStart,
+                    ProgramAction::Write("/tmp/data".into()),
+                    ProgramAction::CommandStart,
+                    ProgramAction::Read("/tmp/data".into()),
+                    ProgramAction::Create("/tmp/data".into()),
+                ],
+                "/tmp/data",
+            ),
+        ] {
+            assert_eq!(
+                resolve_merged_paths(&["ReadOnlyPaths"], &actions),
+                [
+                    "ReadOnlyPaths=-/".to_owned(),
+                    format!("ReadWritePaths=-{writable}"),
+                    "PrivateMounts=true".to_owned()
+                ]
+            );
+        }
     }
 
     #[test]

@@ -512,12 +512,12 @@ else:
     {
         let all_sd_opts = generate_options(cmd, &ALL_SHH_RUN_OPTS);
         for path in paths {
-            fs::remove_file(path).unwrap();
+            remove_entry(path.as_ref());
         }
         for sd_opts in all_sd_opts {
             let _ = systemd_run(cmd, &sd_opts, false);
             for path in paths {
-                fs::remove_file(path).unwrap();
+                remove_entry(path.as_ref());
             }
         }
     }
@@ -1984,6 +1984,62 @@ else:
                 }
             }
         }
+    }
+
+    #[test]
+    fn systemd_run_file_created_by_post_command() {
+        // Create a file in an `ExecStartPost=` command, directly in /tmp or in a pre-existing directory of it, while
+        // the main command waits for it, then reads or writes it
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let mut read_opts = ALL_SHH_RUN_OPTS.clone();
+        // Without the `ReadWritePaths=` of ReadOnlyPaths, which hides the mounts of InaccessiblePaths directly in /tmp
+        read_opts.push(vec!["-w", "--systemd-options", "InaccessiblePaths"]);
+        for file in [
+            format!("/tmp/shh-test-{}", rand::random::<u16>()),
+            dir.path().join("new").to_str().unwrap().to_owned(),
+        ] {
+            for (use_script, shh_opts_sets) in [
+                (format!("cat {file}"), read_opts.as_slice()),
+                (
+                    format!("echo z | dd of={file} conv=nocreat,notrunc status=none"),
+                    ALL_SHH_RUN_OPTS.as_slice(),
+                ),
+            ] {
+                // Sleep once before the loop, which the profile skips since the file exists then
+                let script = format!(
+                    "set -e; sleep 0.1; until [ -e {file} ]; do sleep 0.1; done; {use_script}"
+                );
+                let cmd = ["timeout", "5", "/bin/sh", "-c", &script];
+                let post_script = format!("echo y > {file}");
+                let post_cmd = ["/bin/sh", "-c", &post_script];
+                // The main command is profiled alone, on the file the post command creates when they run together
+                fs::write(&file, "").unwrap();
+                let all_sd_opts = generate_service_options(&[&cmd, &post_cmd], shh_opts_sets);
+                fs::remove_file(&file).unwrap();
+                for mut sd_opts in all_sd_opts {
+                    sd_opts.push(format!(r#"ExecStartPost=/bin/sh -c "{post_script}""#));
+                    let _ = systemd_run(&cmd, &sd_opts, false);
+                    fs::remove_file(&file).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn systemd_run_remove_from_absent_dir_then_create() {
+        // Remove an entry of an absent directory directly in /tmp, failing on the directory, then create it
+        let dir = format!("/tmp/shh-test-{}", rand::random::<u16>());
+        let script = "
+import os, sys
+
+try:
+    os.unlink(os.path.join(sys.argv[1], 'entry'))
+except FileNotFoundError:
+    pass
+os.mkdir(sys.argv[1])
+";
+        let cmd = ["python3", "-c", script, &dir];
+        profile_and_run_creating_paths(&cmd, &[&dir]);
     }
 
     #[test]

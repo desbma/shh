@@ -304,6 +304,11 @@ impl EmptyPathDescription {
         assert!(path.is_absolute(), "{path:?}");
         path.starts_with(&self.base) && !self.exceptions_rw.iter().any(|e| path.starts_with(e))
     }
+
+    /// Iterate over the read-only and writable exceptions
+    pub(crate) fn exceptions(&self) -> impl Iterator<Item = &PathBuf> {
+        self.exceptions_ro.iter().chain(&self.exceptions_rw)
+    }
 }
 
 /// Network activity a denial applies to
@@ -468,10 +473,9 @@ impl OptionValueEffect {
             | OptionValueEffect::HiddenMount(paths) => {
                 iter::once(&paths.base).chain(&paths.exceptions).collect()
             }
-            OptionValueEffect::EmptyMount(paths) => iter::once(&paths.base)
-                .chain(&paths.exceptions_ro)
-                .chain(&paths.exceptions_rw)
-                .collect(),
+            OptionValueEffect::EmptyMount(paths) => {
+                iter::once(&paths.base).chain(paths.exceptions()).collect()
+            }
             OptionValueEffect::DenyAction(_) | OptionValueEffect::DenySyscalls(_) => vec![],
             OptionValueEffect::Multiple(_) => unreachable!(),
         }
@@ -499,9 +503,17 @@ impl OptionValueEffect {
             OptionValueEffect::DenyAction(denied) => !denied.denies(action),
             OptionValueEffect::ReadOnlyMount(ro_paths) => match action {
                 // A special file stays writable on a read-only mount
-                ProgramAction::Write(path_action)
-                | ProgramAction::SetAttributes(path_action)
-                | ProgramAction::Create(path_action) => !ro_paths.matches(path_action),
+                ProgramAction::Write(path_action) | ProgramAction::SetAttributes(path_action) => {
+                    !ro_paths.matches(path_action)
+                }
+                ProgramAction::Create(path_action) => {
+                    !ro_paths.matches(path_action)
+                        && !creates_entry_holding_exception(
+                            ro_paths.exceptions.iter(),
+                            path_action,
+                            prev_actions,
+                        )
+                }
                 // Removal also writes to the parent directory
                 ProgramAction::Remove(path_action) => {
                     !ro_paths.matches(path_action)
@@ -557,11 +569,16 @@ impl OptionValueEffect {
                             || created(path_action)
                     }
                     ProgramAction::Create(path_action) => {
-                        !empty_paths.covers_for_write(path_action)
+                        (!empty_paths.covers_for_write(path_action)
                             || (!empty_paths.base_ro
                                 && path_action
                                     .parent()
-                                    .is_some_and(|pap| pap == empty_paths.base || created(pap)))
+                                    .is_some_and(|pap| pap == empty_paths.base || created(pap))))
+                            && !creates_entry_holding_exception(
+                                empty_paths.exceptions(),
+                                path_action,
+                                prev_actions,
+                            )
                     }
                     _ => true,
                 }
@@ -759,6 +776,24 @@ fn accessed_path(action: &ProgramAction) -> Option<&Path> {
         | ProgramAction::RemoveAbsentFrom(p) => Some(p),
         _ => None,
     }
+}
+
+/// Check whether a created path holds an exception at or below it, with no access at or below it earlier in the
+/// creating command, a failing removal aside
+fn creates_entry_holding_exception<'a>(
+    mut exceptions: impl Iterator<Item = &'a PathBuf>,
+    created: &Path,
+    prev_actions: &[ProgramAction],
+) -> bool {
+    // An exception mounts nothing when its host entry is missing, and an earlier access shows the entry exists
+    exceptions.any(|e| e.starts_with(created))
+        && !prev_actions
+            .iter()
+            .rev()
+            .take_while(|a| !matches!(a, ProgramAction::CommandStart))
+            .filter(|a| !matches!(a, ProgramAction::RemoveAbsentFrom(_)))
+            .filter_map(accessed_path)
+            .any(|p| p.starts_with(created))
 }
 
 /// Find the deepest common ancestor of two paths
