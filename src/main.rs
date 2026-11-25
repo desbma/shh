@@ -25,6 +25,11 @@ mod systemd;
 #[cfg(feature = "generate-extras")]
 mod extras;
 
+/// Oldest supported systemd version
+const MIN_SYSTEMD_VERSION: systemd::SystemdVersion = systemd::SystemdVersion::new(252, 0);
+/// Oldest supported strace version
+const MIN_STRACE_VERSION: strace::StraceVersion = strace::StraceVersion::new(6, 6);
+
 fn sd_options(
     sd_version: &systemd::SystemdVersion,
     kernel_version: &systemd::KernelVersion,
@@ -86,6 +91,9 @@ fn main() -> anyhow::Result<()> {
         .init()
         .context("Failed to setup logger")?;
 
+    // Parse cl args
+    let args = cl::Args::parse();
+
     // Get versions
     let sd_version =
         systemd::SystemdVersion::local_system().context("Failed to get systemd version")?;
@@ -97,12 +105,13 @@ fn main() -> anyhow::Result<()> {
         "Detected versions: Systemd {sd_version}, Linux kernel {kernel_version}, strace {strace_version}"
     );
     anyhow::ensure!(
-        strace_version >= strace::StraceVersion::new(6, 6),
-        "Strace version >=6.6 is required"
+        sd_version >= MIN_SYSTEMD_VERSION,
+        "Systemd version >={MIN_SYSTEMD_VERSION} is required"
     );
-
-    // Parse cl args
-    let args = cl::Args::parse();
+    anyhow::ensure!(
+        strace_version >= MIN_STRACE_VERSION,
+        "Strace version >={MIN_STRACE_VERSION} is required"
+    );
 
     // Handle CL args
     match args.action {

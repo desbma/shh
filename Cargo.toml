@@ -150,7 +150,7 @@ verbose_file_reads = "warn"
 
 [package.metadata.deb]
 name = "shh"
-depends = "$auto, strace"
+depends = "$auto, strace (>= 6.6), systemd (>= 252)"
 assets = [
   ["target/release/shh", "usr/bin/", "755"],
   ["target/man/*.1.gz", "usr/share/man/man1/", "644"],

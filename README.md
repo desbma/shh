@@ -25,6 +25,8 @@ SHH can generate an optimal set of hardening options for each of your services, 
 
 Strace needs to be installed and its executable reachable in `PATH`. **Strace version >= 6.6 is currently required.**
 
+**Systemd version >= 252 is required.**
+
 ### From source
 
 You need a Rust build environment for example from [rustup](https://rustup.rs/).

@@ -580,6 +580,40 @@ else:
     }
 
     #[test]
+    fn shh_systemd_min_version() {
+        // Exercise the version check independently of the host's systemd version
+        let bin_dir = tempfile::tempdir().unwrap();
+        let systemctl = bin_dir.path().join("systemctl");
+        fs::write(&systemctl, "#!/bin/sh\necho 'systemd 251 (251.4-1)'\n").unwrap();
+        fs::set_permissions(&systemctl, Permissions::from_mode(0o755)).unwrap();
+        let path = env::join_paths(
+            iter::once(bin_dir.path().to_owned())
+                .chain(env::split_paths(&env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        Command::new(shh_bin())
+            .env("PATH", &path)
+            .args(["run", "--", "true"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "Systemd version >=252.0 is required",
+            ));
+        // Help does not depend on the host
+        Command::new(shh_bin())
+            .env("PATH", &path)
+            .arg("--help")
+            .assert()
+            .success();
+        fs::write(&systemctl, "#!/bin/sh\necho 'systemd 252 (252)'\n").unwrap();
+        Command::new(shh_bin())
+            .env("PATH", &path)
+            .args(["run", "--", "true"])
+            .assert()
+            .success();
+    }
+
+    #[test]
     fn systemd_run_true() {
         let cmd = ["true"];
         for user in [false, true] {

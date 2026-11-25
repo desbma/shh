@@ -444,9 +444,7 @@ struct ProtectProc;
 
 impl OptionSpec for ProtectProc {
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
-        ctx.is_system_instance()
-            && ctx.systemd_min_version(247, 0)
-            && ctx.kernel_min_version(5, 8, 0)
+        ctx.is_system_instance() && ctx.kernel_min_version(5, 8, 0)
     }
 
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
@@ -474,9 +472,7 @@ struct ProcSubset;
 
 impl OptionSpec for ProcSubset {
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
-        ctx.is_system_instance()
-            && ctx.systemd_min_version(247, 0)
-            && ctx.kernel_min_version(5, 8, 0)
+        ctx.is_system_instance() && ctx.kernel_min_version(5, 8, 0)
     }
 
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {

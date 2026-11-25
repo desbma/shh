@@ -209,7 +209,7 @@ pub(crate) struct StraceVersion {
 }
 
 impl StraceVersion {
-    pub(crate) fn new(major: u16, minor: u16) -> Self {
+    pub(crate) const fn new(major: u16, minor: u16) -> Self {
         Self { major, minor }
     }
 

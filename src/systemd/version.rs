@@ -9,7 +9,7 @@ pub(crate) struct SystemdVersion {
 }
 
 impl SystemdVersion {
-    pub(crate) fn new(major: u16, minor: u16) -> Self {
+    pub(crate) const fn new(major: u16, minor: u16) -> Self {
         Self { major, minor }
     }
 
@@ -36,18 +36,13 @@ impl SystemdVersion {
             .split_once(')')
             .ok_or_else(|| anyhow::anyhow!("Unable to parse systemd version"))?
             .0;
-        let major_str = version
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect::<String>();
-        let major = major_str.parse()?;
-        let minor = if let Some('.') = version.chars().nth(major_str.len()) {
+        let non_digit = |c: char| !c.is_ascii_digit();
+        let (major, suffix) = version.split_at(version.find(non_digit).unwrap_or(version.len()));
+        let major = major.parse()?;
+        let minor = if let Some(rest) = suffix.strip_prefix('.') {
             // Actual minor version
-            version
-                .chars()
-                .skip(major_str.len() + 1)
-                .take_while(char::is_ascii_digit)
-                .collect::<String>()
+            rest.split_once(non_digit)
+                .map_or(rest, |(digits, _)| digits)
                 .parse()?
         } else {
             // RC or distro suffix
