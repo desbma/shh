@@ -15,7 +15,7 @@ mod tests {
             unix::{
                 self,
                 fs::{FileTypeExt as _, PermissionsExt as _},
-                net::{UnixDatagram, UnixListener},
+                net::{UnixDatagram, UnixListener, UnixStream},
             },
         },
         path::Path,
@@ -382,6 +382,17 @@ else:
         str::from_utf8(&pgrep.stdout).unwrap().trim_end().to_owned()
     }
 
+    /// Run a function in a thread every `WRITE_INTERVAL`, until the returned sender is dropped
+    fn run_periodically(f: impl Fn() + Send + 'static) -> mpsc::Sender<()> {
+        let (stop, stopped) = mpsc::channel();
+        thread::spawn(move || {
+            while stopped.recv_timeout(WRITE_INTERVAL) == Err(mpsc::RecvTimeoutError::Timeout) {
+                f();
+            }
+        });
+        stop
+    }
+
     /// Send UDP datagrams from 127.0.0.2 to a free port of 127.0.0.1 every `WRITE_INTERVAL`, until the returned
     /// sender is dropped
     fn send_udp_to_free_port() -> (u16, mpsc::Sender<()>) {
@@ -391,11 +402,8 @@ else:
             .unwrap()
             .port();
         let socket = UdpSocket::bind("127.0.0.2:0").unwrap();
-        let (stop, stopped) = mpsc::channel();
-        thread::spawn(move || {
-            while stopped.recv_timeout(WRITE_INTERVAL) == Err(mpsc::RecvTimeoutError::Timeout) {
-                socket.send_to(b"x", ("127.0.0.1", port)).unwrap();
-            }
+        let stop = run_periodically(move || {
+            socket.send_to(b"x", ("127.0.0.1", port)).unwrap();
         });
         (port, stop)
     }
@@ -410,20 +418,17 @@ else:
             .port();
         let src = socket::SockaddrIn::new(127, 0, 0, 2, 0);
         let dst = socket::SockaddrIn::new(127, 0, 0, 1, port);
-        let (stop, stopped) = mpsc::channel();
-        thread::spawn(move || {
-            while stopped.recv_timeout(WRITE_INTERVAL) == Err(mpsc::RecvTimeoutError::Timeout) {
-                let sock = socket::socket(
-                    socket::AddressFamily::Inet,
-                    socket::SockType::Stream,
-                    socket::SockFlag::empty(),
-                    None,
-                )
-                .unwrap();
-                socket::bind(sock.as_raw_fd(), &src).unwrap();
-                // Refused while nothing listens
-                let _ = socket::connect(sock.as_raw_fd(), &dst);
-            }
+        let stop = run_periodically(move || {
+            let sock = socket::socket(
+                socket::AddressFamily::Inet,
+                socket::SockType::Stream,
+                socket::SockFlag::empty(),
+                None,
+            )
+            .unwrap();
+            socket::bind(sock.as_raw_fd(), &src).unwrap();
+            // Refused while nothing listens
+            let _ = socket::connect(sock.as_raw_fd(), &dst);
         });
         (port, stop)
     }
@@ -504,22 +509,32 @@ else:
         }
     }
 
+    /// Profile a command, and run it as a system service with the options generated for each `shh` option set,
+    /// cleaning up after each step
+    fn profile_and_run_with_cleanup(
+        cmd: &[&str],
+        shh_opts_sets: &[Vec<&'static str>],
+        cleanup: impl Fn(),
+    ) {
+        let all_sd_opts = generate_options(cmd, shh_opts_sets);
+        cleanup();
+        for sd_opts in all_sd_opts {
+            let _ = systemd_run(cmd, &sd_opts, false);
+            cleanup();
+        }
+    }
+
     /// Profile a command creating paths, and run it as a system service with the options generated for every
     /// `shh run` option set, removing the paths after each step
     fn profile_and_run_creating_paths<P>(cmd: &[&str], paths: &[P])
     where
         P: AsRef<Path>,
     {
-        let all_sd_opts = generate_options(cmd, &ALL_SHH_RUN_OPTS);
-        for path in paths {
-            remove_entry(path.as_ref());
-        }
-        for sd_opts in all_sd_opts {
-            let _ = systemd_run(cmd, &sd_opts, false);
+        profile_and_run_with_cleanup(cmd, &ALL_SHH_RUN_OPTS, || {
             for path in paths {
                 remove_entry(path.as_ref());
             }
-        }
+        });
     }
 
     /// Parse the major and minor numbers of a version, like `6.12.48+deb13-amd64`
@@ -731,13 +746,27 @@ else:
 
     #[test]
     fn systemd_run_bind_unix() {
-        // Bind a Unix socket, a write to its directory, that clients outside the service reach
+        // Bind a Unix socket, a write to its directory, and accept a connection from a client outside the service
+        let mut shh_opts_sets = ALL_SHH_RUN_OPTS.clone();
+        // Without the ReadWritePaths= that overrides an empty mount on the socket's directory
+        shh_opts_sets.push(vec!["-w", "--systemd-options", "InaccessiblePaths"]);
         for dir in ["/var/lib", "/tmp"] {
-            let path = format!("{dir}/shh-test-{id}.sock", id = rand::random::<u16>());
-            let code = format!("import socket; socket.socket(socket.AF_UNIX).bind({path:?})");
-            let cmd = ["python3", "-c", &code];
+            let path =
+                Path::new(dir).join(format!("shh-test-{id}.sock", id = rand::random::<u16>()));
             let _ = fs::remove_file(&path);
-            profile_and_run_creating_paths(&cmd, &[&path]);
+            let client_path = path.clone();
+            // Connect from outside the service until this directory's runs finish
+            let _connecting = run_periodically(move || {
+                // Absent or refused while nothing listens
+                let _ = UnixStream::connect(&client_path);
+            });
+            let cmd = [
+                "python3",
+                "-c",
+                "import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); s.settimeout(10); s.accept()",
+                path.to_str().unwrap(),
+            ];
+            profile_and_run_with_cleanup(&cmd, &shh_opts_sets, || remove_entry(&path));
         }
     }
 
@@ -1111,14 +1140,10 @@ else:
     fn systemd_netns_create() {
         let ns = format!("t{}", rand::random::<u16>());
         let cmd = ["ip", "netns", "add", &ns];
-        let all_sd_opts = generate_options(&cmd, &ALL_SHH_RUN_OPTS);
-        assert!(fs::exists(format!("/run/netns/{ns}")).unwrap());
-        del_netns(&ns);
-        for sd_opts in all_sd_opts {
-            let _ = systemd_run(&cmd, &sd_opts, false);
+        profile_and_run_with_cleanup(&cmd, &ALL_SHH_RUN_OPTS, || {
             assert!(fs::exists(format!("/run/netns/{ns}")).unwrap());
             del_netns(&ns);
-        }
+        });
     }
 
     /// Profile and run a command sending a signal to its child as a system and user service, checking the child's
@@ -1525,12 +1550,9 @@ ptrace(PTRACE_DETACH, target_pid)
                 &src,
                 "held",
             ];
-            let all_sd_opts = generate_options(&cmd, &ALL_SHH_RUN_OPTS);
-            let _ = fs::remove_file(&src);
-            for sd_opts in all_sd_opts {
-                let _ = systemd_run(&cmd, &sd_opts, false);
+            profile_and_run_with_cleanup(&cmd, &ALL_SHH_RUN_OPTS, || {
                 let _ = fs::remove_file(&src);
-            }
+            });
             remove_entry(Path::new(&path));
         }
     }
@@ -1578,15 +1600,11 @@ ptrace(PTRACE_DETACH, target_pid)
                 "free",
             ];
             create_entry(type_, &path);
-            let all_sd_opts = generate_options(&cmd, &ALL_SHH_RUN_OPTS);
-            remove_entry(&path);
-            let _ = fs::remove_file(&src);
-            for sd_opts in all_sd_opts {
-                let _ = systemd_run(&cmd, &sd_opts, false);
-                // Created by the service
+            profile_and_run_with_cleanup(&cmd, &ALL_SHH_RUN_OPTS, || {
+                // Held during profiling, created by the service
                 remove_entry(&path);
                 let _ = fs::remove_file(&src);
-            }
+            });
         }
     }
 

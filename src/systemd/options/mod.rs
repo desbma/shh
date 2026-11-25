@@ -568,6 +568,10 @@ impl OptionValueEffect {
                                 .is_none_or(|pap| !empty_paths.covers_for_write(pap)))
                             || created(path_action)
                     }
+                    // Processes outside the service look the socket up in the host's mounts
+                    ProgramAction::BindUnixSocket(path_action) => path_action
+                        .parent()
+                        .is_none_or(|pap| !empty_paths.covers_for_write(pap)),
                     ProgramAction::Create(path_action) => {
                         (!empty_paths.covers_for_write(path_action)
                             || (!empty_paths.base_ro

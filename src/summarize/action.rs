@@ -12,6 +12,8 @@ use crate::strace::SyscallName;
 pub(crate) enum ProgramAction {
     /// Register for a signal on console keyboard requests
     AcceptKeyboardSignal,
+    /// Bind a Unix socket to a path, the creation of its entry aside
+    BindUnixSocket(PathBuf),
     /// Start of a service command, before its actions
     CommandStart,
     /// Set the time or parameters of a clock or pulse-per-second source

@@ -234,10 +234,13 @@ fn handle_sockaddr(
         // A bind creates its last component, other calls look up the socket it names
         let bind = sc.name == "bind";
         traverse_path(&mut path, !bind, actions);
-        // Peers outside the service reach the socket through its path
-        actions.push(ProgramAction::Read(path.clone()));
+        // A bind failing on an existing entry depends on it
+        if !bind || sc.errno() == Some("EADDRINUSE") {
+            actions.push(ProgramAction::Read(path.clone()));
+        }
         if bind {
-            actions.push(ProgramAction::Create(path));
+            actions.push(ProgramAction::Create(path.clone()));
+            actions.push(ProgramAction::BindUnixSocket(path));
         }
     }
     let ip_addr = match addr_struct
@@ -379,26 +382,24 @@ mod tests {
 
         let read = ProgramAction::Read("/run/test/sock".into());
         let create = ProgramAction::Create("/run/test/sock".into());
-        for (name, path_actions) in [
-            ("connect", vec![read.clone()]),
-            ("bind", vec![read, create]),
+        let bind_socket = ProgramAction::BindUnixSocket("/run/test/sock".into());
+        let args = [
+            int_literal(3),
+            uds_addr(Path::new("/run/test/sock")),
+            int_literal(17),
+        ];
+        for (name, errno, mut actions) in [
+            ("connect", None, vec![read.clone()]),
+            ("bind", None, vec![create.clone(), bind_socket.clone()]),
+            // A bind failing on an existing entry depends on it
+            ("bind", Some("EADDRINUSE"), vec![read, create, bind_socket]),
         ] {
-            let syscalls = [Ok(syscall(
-                name,
-                vec![
-                    int_literal(3),
-                    Expression::Struct(HashMap::from([
-                        ("sa_family".to_owned(), named_symbol("AF_UNIX")),
-                        ("sun_path".to_owned(), buf_expr(b"/run/test/sock")),
-                    ])),
-                    int_literal(17),
-                ],
-            ))];
-            let other_actions = vec![ProgramAction::Syscalls([name.into()].into())];
-            assert_eq!(
-                summarize(syscalls, program_state()).unwrap(),
-                [path_actions, other_actions].concat()
-            );
+            let sc = match errno {
+                Some(errno) => make_failed_syscall(name, args.to_vec(), errno),
+                None => make_syscall(name, args.to_vec(), 0),
+            };
+            actions.push(ProgramAction::Syscalls([name.into()].into()));
+            assert_eq!(summarize_syscall(sc), actions);
         }
     }
 
@@ -451,6 +452,14 @@ mod tests {
         }
     }
 
+    /// Build an `AF_UNIX` socket address expression
+    fn uds_addr(path: &Path) -> Expression {
+        Expression::Struct(HashMap::from([
+            ("sa_family".to_owned(), named_symbol("AF_UNIX")),
+            ("sun_path".to_owned(), buf_expr(path.as_os_str().as_bytes())),
+        ]))
+    }
+
     /// Build an `AF_INET` socket address expression
     fn inet_sockaddr(addr: &str) -> Expression {
         Expression::Struct(HashMap::from([
@@ -484,12 +493,6 @@ mod tests {
         let alias = temp_dir.path().join("alias");
         fs::create_dir(&inner_dir).unwrap();
         unix::fs::symlink(&inner_dir, &alias).unwrap();
-        let sockaddr = |path: &Path| {
-            Expression::Struct(HashMap::from([
-                ("sa_family".to_owned(), named_symbol("AF_UNIX")),
-                ("sun_path".to_owned(), buf_expr(path.as_os_str().as_bytes())),
-            ]))
-        };
         let lookup_actions = vec![
             ProgramAction::Read(sock_link.clone()),
             ProgramAction::Read(sock.clone()),
@@ -497,7 +500,7 @@ mod tests {
         for (name, args, mut path_actions) in [
             (
                 "connect",
-                vec![int_literal(3), sockaddr(&sock_link), int_literal(110)],
+                vec![int_literal(3), uds_addr(&sock_link), int_literal(110)],
                 lookup_actions.clone(),
             ),
             (
@@ -507,21 +510,21 @@ mod tests {
                     buf_expr(b"x"),
                     int_literal(1),
                     int_literal(0),
-                    sockaddr(&sock_link),
+                    uds_addr(&sock_link),
                     int_literal(110),
                 ],
                 lookup_actions.clone(),
             ),
             (
                 "sendmsg",
-                vec![int_literal(3), msghdr(sockaddr(&sock_link)), int_literal(0)],
+                vec![int_literal(3), msghdr(uds_addr(&sock_link)), int_literal(0)],
                 lookup_actions.clone(),
             ),
             (
                 "sendmmsg",
                 vec![
                     int_literal(3),
-                    mmsghdrs(vec![sockaddr(&sock_link)], false),
+                    mmsghdrs(vec![uds_addr(&sock_link)], false),
                     int_literal(1),
                     int_literal(0),
                 ],
@@ -531,13 +534,13 @@ mod tests {
                 "bind",
                 vec![
                     int_literal(3),
-                    sockaddr(&link_dir.join("new")),
+                    uds_addr(&link_dir.join("new")),
                     int_literal(110),
                 ],
                 vec![
                     ProgramAction::Read(link_dir.clone()),
-                    ProgramAction::Read(target_dir.join("new")),
                     ProgramAction::Create(target_dir.join("new")),
+                    ProgramAction::BindUnixSocket(target_dir.join("new")),
                 ],
             ),
             // A `..` after a symlink leaves the symlink target
@@ -545,29 +548,20 @@ mod tests {
                 "bind",
                 vec![
                     int_literal(3),
-                    sockaddr(&alias.join("../new")),
+                    uds_addr(&alias.join("../new")),
                     int_literal(110),
                 ],
                 vec![
                     ProgramAction::Read(alias.clone()),
                     ProgramAction::Read(inner_dir.clone()),
-                    ProgramAction::Read(target_dir.join("new")),
                     ProgramAction::Create(target_dir.join("new")),
-                ],
-            ),
-            // A bind does not follow its last component
-            (
-                "bind",
-                vec![int_literal(3), sockaddr(&sock_link), int_literal(110)],
-                vec![
-                    ProgramAction::Read(sock_link.clone()),
-                    ProgramAction::Create(sock_link.clone()),
+                    ProgramAction::BindUnixSocket(target_dir.join("new")),
                 ],
             ),
             // A returned peer address is not looked up
             (
                 "accept",
-                vec![int_literal(3), sockaddr(&sock_link), int_literal(110)],
+                vec![int_literal(3), uds_addr(&sock_link), int_literal(110)],
                 vec![],
             ),
             (
@@ -577,21 +571,21 @@ mod tests {
                     buf_expr(b"x"),
                     int_literal(1),
                     int_literal(0),
-                    sockaddr(&sock_link),
+                    uds_addr(&sock_link),
                     int_literal(110),
                 ],
                 vec![],
             ),
             (
                 "recvmsg",
-                vec![int_literal(3), msghdr(sockaddr(&sock_link)), int_literal(0)],
+                vec![int_literal(3), msghdr(uds_addr(&sock_link)), int_literal(0)],
                 vec![],
             ),
             (
                 "recvmmsg",
                 vec![
                     int_literal(3),
-                    mmsghdrs(vec![sockaddr(&sock_link)], false),
+                    mmsghdrs(vec![uds_addr(&sock_link)], false),
                     int_literal(1),
                     int_literal(0),
                     named_symbol("NULL"),
@@ -602,6 +596,18 @@ mod tests {
             path_actions.push(ProgramAction::Syscalls([name.into()].into()));
             assert_eq!(summarize_syscall(make_syscall(name, args, 0)), path_actions);
         }
+
+        // A bind does not follow its last component
+        let args = vec![int_literal(3), uds_addr(&sock_link), int_literal(110)];
+        assert_eq!(
+            summarize_syscall(make_failed_syscall("bind", args, "EADDRINUSE")),
+            [
+                ProgramAction::Read(sock_link.clone()),
+                ProgramAction::Create(sock_link.clone()),
+                ProgramAction::BindUnixSocket(sock_link),
+                ProgramAction::Syscalls(["bind".into()].into()),
+            ]
+        );
     }
 
     #[test]
@@ -750,10 +756,7 @@ mod tests {
             // A send failing on a full peer queue has looked up its destination
             (
                 "sendmsg",
-                msghdr(Expression::Struct(HashMap::from([
-                    ("sa_family".to_owned(), named_symbol("AF_UNIX")),
-                    ("sun_path".to_owned(), buf_expr(sock.as_os_str().as_bytes())),
-                ]))),
+                msghdr(uds_addr(&sock)),
                 vec![ProgramAction::Read(sock.clone())],
             ),
         ] {

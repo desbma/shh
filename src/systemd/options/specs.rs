@@ -795,7 +795,8 @@ impl OptionUpdater for InaccessiblePaths {
             }
             ProgramAction::Create(action_path)
             | ProgramAction::Remove(action_path)
-            | ProgramAction::RequireNoMountWithin(action_path) => {
+            | ProgramAction::RequireNoMountWithin(action_path)
+            | ProgramAction::BindUnixSocket(action_path) => {
                 (action_path.parent().map(Path::to_path_buf)?, false)
             }
             ProgramAction::RemoveAbsentFrom(dir) => (dir.to_owned(), false),

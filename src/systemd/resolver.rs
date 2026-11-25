@@ -425,6 +425,12 @@ mod tests {
         assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
         let actions = [ProgramAction::RemoveAbsentFrom("/tmp/dir".into())];
         assert!(resolve(&opts, &actions, &hardening_opts).is_empty());
+        // A socket bound on the empty mount is out of reach of the host
+        let actions = [
+            ProgramAction::Create("/tmp/sock".into()),
+            ProgramAction::BindUnixSocket("/tmp/sock".into()),
+        ];
+        assert!(resolve(&opts, &actions, &hardening_opts).is_empty());
 
         for action in [
             ProgramAction::Read("/tmp/data".into()),
@@ -1604,6 +1610,40 @@ mod tests {
             ProgramAction::Read("/tmp/dir/file".into()),
         ];
         assert!(resolve_merged_paths(&["InaccessiblePaths"], &actions).is_empty());
+    }
+
+    #[test]
+    fn resolve_inaccessible_paths_unix_socket_bind() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let read_tmp = ProgramAction::Read("/tmp/existing".into());
+        let host_options = [
+            "TemporaryFileSystem=/var:ro",
+            "BindPaths=-/var/lib/app",
+            "PrivateMounts=true",
+        ];
+        for (sock, prev_actions, expected) in [
+            // A socket bound on the empty base, or in a directory created on it, is out of reach of the host
+            ("/tmp/sock", vec![read_tmp.clone()], &[][..]),
+            (
+                "/tmp/dir/sock",
+                vec![read_tmp, ProgramAction::Create("/tmp/dir".into())],
+                &[],
+            ),
+            // A socket bound in a host directory
+            ("/var/lib/app/sock", vec![], &host_options),
+        ] {
+            let mut actions = vec![ProgramAction::Read("/".into())];
+            actions.extend(prev_actions);
+            actions.extend([
+                ProgramAction::Create(sock.into()),
+                ProgramAction::BindUnixSocket(sock.into()),
+            ]);
+            assert_eq!(
+                resolve_merged_paths(&["InaccessiblePaths"], &actions),
+                expected
+            );
+        }
     }
 
     #[test]
