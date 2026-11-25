@@ -45,6 +45,7 @@ SYS_listxattr = 194
 SYS_listxattrat = 465
 SYS_llistxattr = 195
 SYS_name_to_handle_at = 303
+SYS_open_tree = 428
 SYS_openat2 = 437
 SYS_readlink = 89
 SYS_readlinkat = 267
@@ -72,6 +73,10 @@ def check(ret: int, allowed_errno: int | None = None) -> int:
 match kind:
     case "access":
         check(libc.syscall(SYS_access, p, os.W_OK))
+    case "chdir":
+        os.chdir(path)
+    case "chroot":
+        os.chroot(path)
     case "faccessat":
         check(libc.syscall(SYS_faccessat, AT_FDCWD, p, os.W_OK))
     case "faccessat2":
@@ -215,6 +220,9 @@ match kind:
             ),
             errno.EOVERFLOW,
         )
+    case "open_tree":
+        # Without OPEN_TREE_CLONE, which needs CAP_SYS_ADMIN
+        check(libc.syscall(SYS_open_tree, AT_FDCWD, p, os.O_CLOEXEC))
     case "openat2":
         # struct open_how: flags, mode, resolve
         how = struct.pack("QQQ", os.O_WRONLY | os.O_CREAT, 0o644, 0)

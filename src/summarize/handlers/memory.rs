@@ -1,8 +1,8 @@
 //! Memory mapping syscall handlers
 
-use super::{ExtractArg as _, HandlerError, SyscallHandler, fd_fs::fd_path};
+use super::{ExtractArg as _, HandlerError, SyscallHandler, fd_fs::fd_path, integer_arg};
 use crate::{
-    strace::{Expression, IntegerExpression, Syscall},
+    strace::Syscall,
     summarize::{ProgramState, action::ProgramAction},
 };
 
@@ -18,12 +18,7 @@ impl SyscallHandler for MemfdCreateHandler {
         actions: &mut Vec<ProgramAction>,
         _state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
-        let flags = self.flags.extract(sc)?;
-
-        let flags = unpack_expr!(
-            flags,
-            Expression::Integer(IntegerExpression { value: flags, .. }) => flags
-        );
+        let flags = integer_arg(self.flags.extract(sc)?)?;
         if flags.is_flag_set("MFD_HUGETLB") {
             actions.push(ProgramAction::HugePageMemoryMapping);
         }
@@ -49,18 +44,9 @@ impl SyscallHandler for MmapHandler {
         let flags = self.flags.extract(sc)?;
         let fd = self.fd.extract(sc)?;
 
-        let prot_val = unpack_expr!(
-            prot,
-            Expression::Integer(IntegerExpression {
-                value: prot_val,
-                ..
-            }) => prot_val
-        );
+        let prot_val = integer_arg(prot)?;
         if let Some(flags) = flags {
-            let flags = unpack_expr!(
-                flags,
-                Expression::Integer(IntegerExpression { value: flags, .. }) => flags
-            );
+            let flags = integer_arg(flags)?;
             if flags.is_flag_set("MAP_HUGETLB") {
                 actions.push(ProgramAction::HugePageMemoryMapping);
             }
@@ -94,12 +80,7 @@ impl SyscallHandler for ShmAtHandler {
         actions: &mut Vec<ProgramAction>,
         _state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
-        let flags = self.flags.extract(sc)?;
-
-        let flags = unpack_expr!(
-            flags,
-            Expression::Integer(IntegerExpression { value: flags, .. }) => flags
-        );
+        let flags = integer_arg(self.flags.extract(sc)?)?;
         if flags.is_flag_set("SHM_EXEC") {
             actions.push(ProgramAction::MakeMemoryExecutable);
         }
@@ -119,12 +100,7 @@ impl SyscallHandler for ShmCtlHandler {
         actions: &mut Vec<ProgramAction>,
         _state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
-        let op = self.op.extract(sc)?;
-
-        let op = unpack_expr!(
-            op,
-            Expression::Integer(IntegerExpression { value: op, .. }) => op
-        );
+        let op = integer_arg(self.op.extract(sc)?)?;
         if op.is_any_flag_set(&["SHM_LOCK", "SHM_UNLOCK"]) {
             actions.push(ProgramAction::LockMemoryMapping);
         }

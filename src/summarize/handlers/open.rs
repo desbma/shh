@@ -7,14 +7,14 @@ use std::{
 };
 
 use super::{
-    ExtractArg as _, HandlerError, SyscallHandler,
+    ExtractArg as _, HandlerError, SyscallHandler, integer_arg,
     path::PathHandler,
     path_arg,
     walk::{PathWalk, is_pseudo_path, lookup_dir, resolve_path, traverse_path_within},
     write_action,
 };
 use crate::{
-    strace::{Expression, IntegerExpression, Syscall},
+    strace::{Expression, Syscall},
     summarize::{ProgramState, action::ProgramAction},
 };
 
@@ -45,15 +45,12 @@ impl SyscallHandler for OpenHandler {
         let (create, exclusive, write, read) = if let Some(flags) = flags {
             let flags = if sc.name == "openat2" {
                 let members = unpack_expr!(flags, Expression::Struct(members) => members);
-                resolve = Some(unpack_expr!(
-                    unpack_struct_member!(members, "resolve"),
-                    Expression::Integer(IntegerExpression { value, .. }) => value
-                ));
+                resolve = Some(integer_arg(unpack_struct_member!(members, "resolve"))?);
                 unpack_struct_member!(members, "flags")
             } else {
                 flags
             };
-            let flags_val = unpack_expr!(flags, Expression::Integer(flags) => &flags.value);
+            let flags_val = integer_arg(flags)?;
             nofollow = flags_val.is_flag_set("O_NOFOLLOW");
             if flags_val.is_flag_set("O_PATH") {
                 // Lookup only
@@ -152,10 +149,9 @@ impl SyscallHandler for MknodHandler {
         state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
         const PRIVILEGED_ST_MODES: [&str; 2] = ["S_IFBLK", "S_IFCHR"];
-        let mode = self.mode.extract(sc)?;
-        let mode = unpack_expr!(mode, Expression::Integer(mode) => mode);
+        let mode = integer_arg(self.mode.extract(sc)?)?;
 
-        if mode.value.is_any_flag_set(&PRIVILEGED_ST_MODES) {
+        if mode.is_any_flag_set(&PRIVILEGED_ST_MODES) {
             actions.push(ProgramAction::MknodSpecial);
         }
         self.path.handle(sc, actions, state)
@@ -174,7 +170,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        strace::{IntegerExpressionValue, SyscallItem},
+        strace::{IntegerExpression, IntegerExpressionValue, SyscallItem},
         summarize::{
             handlers::{
                 FollowSymlink,

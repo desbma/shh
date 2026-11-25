@@ -17,7 +17,7 @@ use nix::{
 };
 
 use super::{
-    ExtractArg as _, FdOrPath, HandlerError, SyscallHandler, path_arg, pidfd_pid,
+    ExtractArg as _, FdOrPath, HandlerError, SyscallHandler, integer_arg, path_arg, pidfd_pid,
     walk::{resolve_path, traverse_path},
 };
 use crate::{
@@ -44,6 +44,7 @@ impl SyscallHandler for ChdirHandler {
         if let Some(mut dir) = dir {
             traverse_path(&mut dir, true, actions);
             debug_assert!(dir.is_absolute());
+            actions.push(ProgramAction::Read(dir.clone()));
             state.cur_dir = dir;
         }
         Ok(())
@@ -75,10 +76,7 @@ impl SyscallHandler for Clone3Handler {
         let clone_args = self.args.extract(sc)?;
         let members = unpack_expr!(clone_args, Expression::Struct(members) => members);
         let flags_expr = unpack_struct_member!(members, "flags");
-        let flags = unpack_expr!(
-            flags_expr,
-            Expression::Integer(IntegerExpression { value: flags, .. }) => flags
-        );
+        let flags = integer_arg(flags_expr)?;
         let share_fd_table = flags.is_flag_set("CLONE_FILES");
         state
             .proc_fd
@@ -127,11 +125,7 @@ impl SyscallHandler for UnshareHandler {
         if !sc.is_successful() {
             return Ok(());
         }
-        let flags = self.flags.extract(sc)?;
-        let flags = unpack_expr!(
-            flags,
-            Expression::Integer(IntegerExpression { value: flags, .. }) => flags
-        );
+        let flags = integer_arg(self.flags.extract(sc)?)?;
         if flags.is_flag_set("CLONE_FILES") {
             state.proc_fd.split_fd_table(sc.pid);
         }
@@ -213,10 +207,7 @@ impl SyscallHandler for PidfdSendSignalHandler {
     ) -> Result<(), HandlerError> {
         let pidfd = self.pidfd.extract(sc)?;
         let sig = self.sig.extract(sc)?;
-        let flags = unpack_expr!(
-            self.flags.extract(sc)?,
-            Expression::Integer(IntegerExpression { value, .. }) => value
-        );
+        let flags = integer_arg(self.flags.extract(sc)?)?;
 
         // The process group the process leads is signaled instead
         let pid = if flags.is_flag_set("PIDFD_SIGNAL_PROCESS_GROUP")
@@ -286,15 +277,8 @@ impl SyscallHandler for SetSchedulerHandler {
         _state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
         const RT_SCHEDULERS: [&str; 2] = ["SCHED_FIFO", "SCHED_RR"];
-        let policy = self.policy.extract(sc)?;
-        let policy_val = unpack_expr!(
-            policy,
-            Expression::Integer(IntegerExpression {
-                value: policy_val,
-                ..
-            }) => policy_val
-        );
-        if policy_val.is_any_flag_set(&RT_SCHEDULERS) {
+        let policy = integer_arg(self.policy.extract(sc)?)?;
+        if policy.is_any_flag_set(&RT_SCHEDULERS) {
             actions.push(ProgramAction::SetRealtimeScheduler);
         }
         Ok(())
@@ -498,7 +482,7 @@ x86_Thread_features_locked:
         let result = handler.handle(&sc, &mut actions, &mut state);
         assert!(result.is_ok());
         assert_eq!(state.cur_dir.to_str(), Some("/tmp"));
-        assert!(actions.is_empty());
+        assert_eq!(actions, vec![ProgramAction::Read("/tmp".into())]);
     }
 
     #[test]

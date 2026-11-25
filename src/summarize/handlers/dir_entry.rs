@@ -3,13 +3,13 @@
 use std::path::Path;
 
 use super::{
-    ExtractArg as _, HandlerError, SyscallHandler,
+    ExtractArg as _, HandlerError, SyscallHandler, integer_arg,
     path::PathHandler,
     path_arg,
     walk::{resolve_path, traverse_path},
 };
 use crate::{
-    strace::{Expression, IntegerExpression, Syscall},
+    strace::Syscall,
     summarize::{ProgramState, action::ProgramAction},
 };
 
@@ -47,10 +47,7 @@ impl SyscallHandler for RenameHandler {
 
         let exchange = match flags {
             Some(other) => {
-                let value = unpack_expr!(
-                    other,
-                    Expression::Integer(IntegerExpression { value, .. }) => value
-                );
+                let value = integer_arg(other)?;
                 value.is_flag_set("RENAME_EXCHANGE")
             }
             None => false,
@@ -167,7 +164,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        strace::{BufferExpression, BufferType, IntegerExpressionValue, NamedSymbol, SyscallItem},
+        strace::{
+            BufferExpression, BufferType, Expression, IntegerExpression, IntegerExpressionValue,
+            NamedSymbol, SyscallItem,
+        },
         summarize::{
             handlers::tests::{
                 buf_expr, fd_expr, int_literal, make_failed_syscall, make_syscall, named_symbol,

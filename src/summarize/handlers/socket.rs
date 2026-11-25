@@ -5,7 +5,9 @@ use std::{
     os::fd::RawFd,
 };
 
-use super::{ExtractArg as _, HandlerError, SyscallHandler, fd_label, fd_number, pidfd_pid};
+use super::{
+    ExtractArg as _, HandlerError, SyscallHandler, fd_label, fd_number, integer_arg, pidfd_pid,
+};
 use crate::{
     strace::{Expression, IntegerExpression, IntegerExpressionValue, NamedSymbol, Syscall},
     summarize::{
@@ -43,9 +45,7 @@ impl SyscallHandler for SocketHandler {
         );
         let Ok(af) = af_name.parse::<SocketFamily>();
 
-        let flags =
-            unpack_expr!(flags, Expression::Integer(IntegerExpression { value, .. }) => value)
-                .flags();
+        let flags = integer_arg(flags)?.flags();
         let type_flag = flags
             .iter()
             .find(|f| f.starts_with("SOCK_"))
@@ -116,10 +116,7 @@ impl SyscallHandler for DupHandler {
         };
         let old_pid = match &self.qualifier {
             Some(DupQualifier::FcntlCmd(cmd)) => {
-                let cmd = unpack_expr!(
-                    cmd.extract(sc)?,
-                    Expression::Integer(IntegerExpression { value, .. }) => value
-                );
+                let cmd = integer_arg(cmd.extract(sc)?)?;
                 if !cmd.is_any_flag_set(&["F_DUPFD", "F_DUPFD_CLOEXEC"]) {
                     return Ok(());
                 }
@@ -231,8 +228,8 @@ mod tests {
             LocalPort,
             fd::ProcessFdTracker,
             handlers::tests::{
-                binary_or_flags, bind_inet_action, buf_expr, fd_expr, int_literal, make_bind_inet,
-                make_socket_inet, make_syscall, named_symbol,
+                binary_or_flags, bind_inet_action, buf_expr, fd_expr, int_literal, macro_expr,
+                make_bind_inet, make_socket_inet, make_syscall, named_symbol,
             },
             program_state, summarize,
         },
@@ -559,23 +556,14 @@ mod tests {
             ("sin6_family".to_owned(), named_symbol("AF_INET6")),
             (
                 "sin6_port".to_owned(),
-                Expression::Integer(IntegerExpression {
-                    value: IntegerExpressionValue::Macro {
-                        name: "htons".to_owned(),
-                        args: vec![int_literal(port)],
-                    },
-                    metadata: None,
-                }),
+                macro_expr("htons", vec![int_literal(port)]),
             ),
             (
                 "sin6_addr".to_owned(),
-                Expression::Integer(IntegerExpression {
-                    value: IntegerExpressionValue::Macro {
-                        name: "inet_pton".to_owned(),
-                        args: vec![named_symbol("AF_INET6"), buf_expr(addr.as_bytes())],
-                    },
-                    metadata: None,
-                }),
+                macro_expr(
+                    "inet_pton",
+                    vec![named_symbol("AF_INET6"), buf_expr(addr.as_bytes())],
+                ),
             ),
         ]))
     }

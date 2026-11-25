@@ -12,7 +12,9 @@ use std::{
 use nix::libc::pid_t;
 
 use super::{ProgramState, action::ProgramAction};
-use crate::strace::{BufferExpression, BufferType, Expression, Syscall};
+use crate::strace::{
+    BufferExpression, BufferType, Expression, IntegerExpression, IntegerExpressionValue, Syscall,
+};
 
 #[derive(thiserror::Error, Debug)]
 pub(crate) enum HandlerError {
@@ -95,7 +97,8 @@ pub(crate) use fd_fs::{FdSetAttributesHandler, IoctlHandler, StatFdHandler};
 pub(crate) use memory::{MemfdCreateHandler, MmapHandler, ShmAtHandler, ShmCtlHandler};
 pub(crate) use open::{MknodHandler, OpenHandler};
 pub(crate) use path::{
-    AccessHandler, FanotifyMarkHandler, FollowSymlink, MountHandler, PathHandler,
+    AccessHandler, FanotifyMarkHandler, FollowSymlink, MountHandler, PathHandler, PathPairHandler,
+    QuotactlHandler,
 };
 pub(crate) use process::{
     ChdirHandler, Clone3Handler, ExecHandler, ForkHandler, KillHandler, PidfdSendSignalHandler,
@@ -202,6 +205,14 @@ fn path_arg(path: &Expression) -> Result<&Path, HandlerError> {
     ))
 }
 
+/// Get the value of an integer argument
+fn integer_arg(arg: &Expression) -> Result<&IntegerExpressionValue, HandlerError> {
+    Ok(unpack_expr!(
+        arg,
+        Expression::Integer(IntegerExpression { value, .. }) => value
+    ))
+}
+
 /// Classify write access by file type, defaulting to `Write` when the type is unknown
 fn write_action(path: PathBuf, file_type: Option<FileType>) -> ProgramAction {
     if file_type.is_some_and(|t| !(t.is_file() || t.is_dir() || t.is_symlink())) {
@@ -209,6 +220,12 @@ fn write_action(path: PathBuf, file_type: Option<FileType>) -> ProgramAction {
     } else {
         ProgramAction::Write(path)
     }
+}
+
+/// Classify write access to a path by the type of the file it names
+pub(super) fn write_path_action(path: PathBuf) -> ProgramAction {
+    let file_type = path.metadata().ok().map(|m| m.file_type());
+    write_action(path, file_type)
 }
 
 /// Get the label of descriptor metadata, its part before any bracketed details
@@ -271,6 +288,17 @@ pub(crate) mod tests {
         })
     }
 
+    // Helper to create a macro integer expression
+    pub(crate) fn macro_expr(name: &str, args: Vec<Expression>) -> Expression {
+        Expression::Integer(IntegerExpression {
+            value: IntegerExpressionValue::Macro {
+                name: name.to_owned(),
+                args,
+            },
+            metadata: None,
+        })
+    }
+
     // Helper to create a descriptor expression with metadata
     pub(crate) fn fd_expr(fd: i64, metadata: impl AsRef<OsStr>) -> Expression {
         Expression::Integer(IntegerExpression {
@@ -313,23 +341,11 @@ pub(crate) mod tests {
                     ("sin_family".to_owned(), named_symbol("AF_INET")),
                     (
                         "sin_port".to_owned(),
-                        Expression::Integer(IntegerExpression {
-                            value: IntegerExpressionValue::Macro {
-                                name: "htons".to_owned(),
-                                args: vec![int_literal(port)],
-                            },
-                            metadata: None,
-                        }),
+                        macro_expr("htons", vec![int_literal(port)]),
                     ),
                     (
                         "sin_addr".to_owned(),
-                        Expression::Integer(IntegerExpression {
-                            value: IntegerExpressionValue::Macro {
-                                name: "inet_addr".to_owned(),
-                                args: vec![buf_expr(b"0.0.0.0")],
-                            },
-                            metadata: None,
-                        }),
+                        macro_expr("inet_addr", vec![buf_expr(b"0.0.0.0")]),
                     ),
                 ])),
             ],

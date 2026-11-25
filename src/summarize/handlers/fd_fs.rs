@@ -7,11 +7,11 @@ use std::{
 };
 
 use super::{
-    ExtractArg as _, HandlerError, SyscallHandler,
+    ExtractArg as _, HandlerError, SyscallHandler, integer_arg,
     walk::{is_fd_pseudo_path, resolve_path, traverse_path},
 };
 use crate::{
-    strace::{Expression, IntegerExpression, Syscall},
+    strace::{Expression, Syscall},
     summarize::{ProgramState, action::ProgramAction},
 };
 
@@ -134,10 +134,7 @@ impl SyscallHandler for IoctlHandler {
             "VT_UNLOCKSWITCH",
             "VT_WAITACTIVE",
         ];
-        let request = unpack_expr!(
-            self.request.extract(sc)?,
-            Expression::Integer(IntegerExpression { value, .. }) => value
-        );
+        let request = integer_arg(self.request.extract(sc)?)?;
         if request.is_any_flag_set(&CLOCK_CONTROL_REQUESTS) {
             actions.push(ProgramAction::ControlClock);
         }
@@ -163,12 +160,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        strace::{IntegerExpressionValue, NamedSymbol, SyscallItem},
+        strace::{IntegerExpression, IntegerExpressionValue, NamedSymbol, SyscallItem},
         summarize::{
             action::ProgramAction::{AcceptKeyboardSignal, ControlClock, ControlVirtualConsole},
             handlers::tests::{
-                binary_or_flags, buf_expr, fd_expr, int_literal, make_failed_syscall, make_syscall,
-                named_symbol, summarize_syscall,
+                binary_or_flags, buf_expr, fd_expr, int_literal, macro_expr, make_failed_syscall,
+                make_syscall, named_symbol, summarize_syscall,
             },
             program_state, summarize,
         },
@@ -237,22 +234,7 @@ mod tests {
                     [
                         (
                             "st_dev".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::Macro {
-                                    name: "makedev".to_owned(),
-                                    args: vec![
-                                        Expression::Integer(IntegerExpression {
-                                            value: IntegerExpressionValue::Literal(0),
-                                            metadata: None,
-                                        }),
-                                        Expression::Integer(IntegerExpression {
-                                            value: IntegerExpressionValue::Literal(101),
-                                            metadata: None,
-                                        }),
-                                    ],
-                                },
-                                metadata: None,
-                            }),
+                            macro_expr("makedev", vec![int_literal(0), int_literal(101)]),
                         ),
                         (
                             "st_ctime_nsec".to_owned(),

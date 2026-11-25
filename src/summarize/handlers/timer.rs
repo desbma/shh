@@ -1,6 +1,6 @@
 //! Timer and suspend wakeup syscall handlers
 
-use super::{ExtractArg as _, HandlerError, SyscallHandler};
+use super::{ExtractArg as _, HandlerError, SyscallHandler, integer_arg};
 use crate::{
     strace::{Expression, IntegerExpression, IntegerExpressionValue, NamedSymbol, Syscall},
     summarize::{ProgramState, action::ProgramAction},
@@ -33,8 +33,8 @@ impl SyscallHandler for EpollCtlHandler {
         if op_name == "EPOLL_CTL_ADD" {
             let evt_struct = unpack_expr!(event, Expression::Struct(evt_struct) => evt_struct);
             let evt_member = unpack_struct_member!(evt_struct, "events");
-            let evt_flags = unpack_expr!(evt_member, Expression::Integer(ie) => ie);
-            if evt_flags.value.is_flag_set("EPOLLWAKEUP") {
+            let evt_flags = integer_arg(evt_member)?;
+            if evt_flags.is_flag_set("EPOLLWAKEUP") {
                 actions.push(ProgramAction::Wakeup);
             }
         }
@@ -56,10 +56,7 @@ impl SyscallHandler for TimerHandler {
     ) -> Result<(), HandlerError> {
         const PRIVILEGED_CLOCK_NAMES: [&str; 2] = ["CLOCK_REALTIME_ALARM", "CLOCK_BOOTTIME_ALARM"];
         // Dynamic clocks, like CPU clocks, are integer literals
-        let clockid = unpack_expr!(
-            self.clockid.extract(sc)?,
-            Expression::Integer(IntegerExpression { value, .. }) => value
-        );
+        let clockid = integer_arg(self.clockid.extract(sc)?)?;
         if clockid.is_any_flag_set(&PRIVILEGED_CLOCK_NAMES) {
             actions.push(ProgramAction::SetAlarm);
         }

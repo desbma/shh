@@ -369,7 +369,7 @@ mod tests {
         strace::SyscallItem,
         summarize::{
             handlers::tests::{
-                bind_inet_action, buf_expr, fd_expr, int_literal, make_bind_inet,
+                bind_inet_action, buf_expr, fd_expr, int_literal, macro_expr, make_bind_inet,
                 make_failed_syscall, make_syscall, named_symbol, summarize_syscall, syscall,
             },
             program_state, summarize,
@@ -466,13 +466,7 @@ mod tests {
             ("sa_family".to_owned(), named_symbol("AF_INET")),
             (
                 "sin_addr".to_owned(),
-                Expression::Integer(IntegerExpression {
-                    value: IntegerExpressionValue::Macro {
-                        name: "inet_addr".to_owned(),
-                        args: vec![buf_expr(addr.as_bytes())],
-                    },
-                    metadata: None,
-                }),
+                macro_expr("inet_addr", vec![buf_expr(addr.as_bytes())]),
             ),
         ]))
     }

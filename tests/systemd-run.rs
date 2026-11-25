@@ -346,7 +346,13 @@ else:
     /// Profile a command, and run it with the options generated for every `shh run` option set as a system or
     /// user service
     fn profile_and_run(cmd: &[&str], user: bool) {
-        for sd_opts in generate_options(cmd, &shh_run_opts(user)) {
+        profile_and_run_with_opts(cmd, &shh_run_opts(user), user);
+    }
+
+    /// Profile a command, and run it with the options generated for each given `shh run` option set as a system or
+    /// user service
+    fn profile_and_run_with_opts(cmd: &[&str], shh_opts_sets: &[Vec<&'static str>], user: bool) {
+        for sd_opts in generate_options(cmd, shh_opts_sets) {
             let _ = systemd_run(cmd, &sd_opts, user);
         }
     }
@@ -719,9 +725,7 @@ else:
                 // due to divergent code path that makes us deny `@io-event`
                 .filter(|shh_opts| !shh_opts.contains(&"aggressive"))
                 .collect();
-            for sd_opts in generate_options(&cmd, &shh_opts_sets) {
-                let _ = systemd_run(&cmd, &sd_opts, user);
-            }
+            profile_and_run_with_opts(&cmd, &shh_opts_sets, user);
         }
     }
 
@@ -876,9 +880,7 @@ else:
             (&bin_32bit, "recvmmsg", &recv_port, &opts_32bit),
         ] {
             let cmd = [program.to_str().unwrap(), kind, port, "1"];
-            for sd_opts in generate_options(&cmd, shh_opts_sets) {
-                let _ = systemd_run(&cmd, &sd_opts, false);
-            }
+            profile_and_run_with_opts(&cmd, shh_opts_sets, false);
         }
     }
 
@@ -970,9 +972,7 @@ else:
             (&bin, "disconnect", "fork", &udp_port, opts),
         ] {
             let cmd = [program.to_str().unwrap(), action, call, port];
-            for sd_opts in generate_options(&cmd, shh_opts_sets) {
-                let _ = systemd_run(&cmd, &sd_opts, false);
-            }
+            profile_and_run_with_opts(&cmd, shh_opts_sets, false);
         }
     }
 
@@ -1706,9 +1706,7 @@ else:
                 path.to_str().unwrap(),
                 src.to_str().unwrap(),
             ];
-            for sd_opts in generate_options(&cmd, &ALL_SHH_RUN_OPTS) {
-                let _ = systemd_run(&cmd, &sd_opts, false);
-            }
+            profile_and_run_with_opts(&cmd, &ALL_SHH_RUN_OPTS, false);
             remove_entry(path);
             if kind == "rename" {
                 remove_entry(&src);
@@ -1912,6 +1910,23 @@ else:
     }
 
     #[test]
+    fn systemd_run_lookup_dir() {
+        // Look a directory up with a single syscall that does not open it for I/O
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        for kind in ["chdir", "chroot"] {
+            profile_and_run(&path_syscall_cmd(kind, dir.path()), false);
+        }
+        // Without the SystemCallFilter= of an shh built on a newer systemd than the one running, which can deny
+        // open_tree
+        let cmd = path_syscall_cmd("open_tree", dir.path());
+        profile_and_run_with_opts(
+            &cmd,
+            &[vec!["-w", "--systemd-options", "InaccessiblePaths"]],
+            false,
+        );
+    }
+
+    #[test]
     fn systemd_run_32bit_abi() {
         // 32-bit x86 programs making one syscall named differently from its x86_64 call: writes on the tmpfs of
         // the test environment, reads on a pre-existing file hidden by PrivateTmp=, in the /tmp tmpfs for an
@@ -1937,9 +1952,7 @@ else:
             ("statfs64", read.path()),
         ] {
             let cmd = [bin.to_str().unwrap(), kind, path.to_str().unwrap()];
-            for sd_opts in generate_options(&cmd, &shh_opts_sets) {
-                let _ = systemd_run(&cmd, &sd_opts, false);
-            }
+            profile_and_run_with_opts(&cmd, &shh_opts_sets, false);
         }
     }
 
@@ -1976,9 +1989,7 @@ else:
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port().to_string();
         let cmd = ["python3", "-c", script, &port];
-        for sd_opts in generate_options(&cmd, &ALL_SHH_RUN_OPTS) {
-            let _ = systemd_run(&cmd, &sd_opts, false);
-        }
+        profile_and_run_with_opts(&cmd, &ALL_SHH_RUN_OPTS, false);
     }
 
     #[test]

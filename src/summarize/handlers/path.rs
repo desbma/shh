@@ -3,7 +3,7 @@
 use std::{os::unix::ffi::OsStrExt as _, path::PathBuf};
 
 use super::{
-    ExtractArg as _, HandlerError, SyscallHandler, path_arg,
+    ExtractArg as _, HandlerError, SyscallHandler, integer_arg, path_arg,
     walk::{resolve_path, traverse_path},
     write_action,
 };
@@ -18,13 +18,17 @@ pub(crate) enum FollowSymlink {
     /// Only when the path ends with a slash
     OnTrailingSlash,
     /// Unless the no-follow flag is set in the flags argument, and the path does not end with a slash
-    UnlessNoFollowFlag {
+    UnlessNoFollowFlag(
         /// Index of the flags argument
-        flags: usize,
-        no_follow_flag: &'static str,
-    },
-    /// When `AT_SYMLINK_FOLLOW` is set in the flags argument at this index, or the path ends with a slash
-    IfFollowFlag(usize),
+        usize,
+        &'static str,
+    ),
+    /// When the follow flag is set in the flags argument, or the path ends with a slash
+    IfFollowFlag(
+        /// Index of the flags argument
+        usize,
+        &'static str,
+    ),
     Never,
 }
 
@@ -37,6 +41,16 @@ pub(crate) struct PathHandler {
 }
 
 impl PathHandler {
+    /// Build a handler for a path argument without a directory descriptor, following symlinks
+    pub(crate) const fn following(path: usize, action: fn(PathBuf) -> ProgramAction) -> Self {
+        Self {
+            relfd: None,
+            path,
+            follow: FollowSymlink::Always,
+            action,
+        }
+    }
+
     /// Push the actions the syscall takes on its path, and return that path
     pub(super) fn handle_path(
         &self,
@@ -53,7 +67,7 @@ impl PathHandler {
                 value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(s)),
                 ..
             }) if s == "NULL" => {
-                // Without a descriptor path, the call fails or changes nothing
+                // Without a descriptor, or with one of unknown path, there is no path to record
                 if relfd.and_then(Expression::metadata).is_none() {
                     return Ok(None);
                 }
@@ -66,22 +80,11 @@ impl PathHandler {
         let follow = match self.follow {
             FollowSymlink::Always => true,
             FollowSymlink::OnTrailingSlash => trailing_slash,
-            FollowSymlink::UnlessNoFollowFlag {
-                flags,
-                no_follow_flag,
-            } => {
-                let flags = unpack_expr!(
-                    flags.extract(sc)?,
-                    Expression::Integer(IntegerExpression { value, .. }) => value
-                );
-                trailing_slash || !flags.is_flag_set(no_follow_flag)
+            FollowSymlink::UnlessNoFollowFlag(flags, no_follow_flag) => {
+                trailing_slash || !integer_arg(flags.extract(sc)?)?.is_flag_set(no_follow_flag)
             }
-            FollowSymlink::IfFollowFlag(flags) => {
-                let flags = unpack_expr!(
-                    flags.extract(sc)?,
-                    Expression::Integer(IntegerExpression { value, .. }) => value
-                );
-                trailing_slash || flags.is_flag_set("AT_SYMLINK_FOLLOW")
+            FollowSymlink::IfFollowFlag(flags, follow_flag) => {
+                trailing_slash || integer_arg(flags.extract(sc)?)?.is_flag_set(follow_flag)
             }
             FollowSymlink::Never => false,
         };
@@ -121,6 +124,24 @@ impl SyscallHandler for PathHandler {
     }
 }
 
+/// Handler for syscalls acting on two paths independently
+pub(crate) struct PathPairHandler {
+    pub paths: [PathHandler; 2],
+}
+
+impl SyscallHandler for PathPairHandler {
+    fn handle(
+        &self,
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        state: &mut ProgramState,
+    ) -> Result<(), HandlerError> {
+        self.paths
+            .iter()
+            .try_for_each(|path| path.handle(sc, actions, state))
+    }
+}
+
 /// Handler for file access check syscalls
 pub(crate) struct AccessHandler {
     pub path: PathHandler,
@@ -134,10 +155,7 @@ impl SyscallHandler for AccessHandler {
         actions: &mut Vec<ProgramAction>,
         state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
-        let mode = unpack_expr!(
-            self.mode.extract(sc)?,
-            Expression::Integer(IntegerExpression { value, .. }) => value
-        );
+        let mode = integer_arg(self.mode.extract(sc)?)?;
         if let Some(path) = self.path.handle_path(sc, actions, state)? {
             let file_type = path.symlink_metadata().ok().map(|m| m.file_type());
             if mode.is_flag_set("W_OK") {
@@ -165,10 +183,7 @@ impl SyscallHandler for FanotifyMarkHandler {
         actions: &mut Vec<ProgramAction>,
         state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
-        let flags = unpack_expr!(
-            self.flags.extract(sc)?,
-            Expression::Integer(IntegerExpression { value, .. }) => value
-        );
+        let flags = integer_arg(self.flags.extract(sc)?)?;
         // A flush removes marks without looking up the path
         if flags.is_flag_set("FAN_MARK_FLUSH") {
             return Ok(());
@@ -184,6 +199,8 @@ impl SyscallHandler for FanotifyMarkHandler {
 
 /// Handler for mount syscall
 pub(crate) struct MountHandler {
+    pub source: PathHandler,
+    pub target: PathHandler,
     pub flags: usize,
 }
 
@@ -192,21 +209,56 @@ impl SyscallHandler for MountHandler {
         &self,
         sc: &Syscall,
         actions: &mut Vec<ProgramAction>,
-        _state: &mut ProgramState,
+        state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
-        let flags = self.flags.extract(sc)?;
-
-        let mount_flags = unpack_expr!(
-            flags,
-            Expression::Integer(IntegerExpression {
-                value: mount_flags,
-                ..
-            }) => mount_flags
-        );
+        let mount_flags = integer_arg(self.flags.extract(sc)?)?;
         if mount_flags.is_flag_set("MS_SHARED") {
             actions.push(ProgramAction::HostMountNamespace);
         }
+        self.target.handle(sc, actions, state)?;
+        // Only bind and move look up the source; precedence is remount, bind, propagation change, then move
+        let remount = mount_flags.is_flag_set("MS_REMOUNT");
+        let propagation =
+            mount_flags.is_any_flag_set(&["MS_SHARED", "MS_PRIVATE", "MS_SLAVE", "MS_UNBINDABLE"]);
+        if !remount
+            && (mount_flags.is_flag_set("MS_BIND")
+                || (!propagation && mount_flags.is_flag_set("MS_MOVE")))
+        {
+            self.source.handle(sc, actions, state)?;
+        }
         Ok(())
+    }
+}
+
+/// Handler for `quotactl` syscall
+pub(crate) struct QuotactlHandler {
+    pub cmd: usize,
+    pub device: PathHandler,
+    /// Quota file of the `Q_QUOTAON` command
+    pub quota_file: PathHandler,
+}
+
+impl SyscallHandler for QuotactlHandler {
+    fn handle(
+        &self,
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        state: &mut ProgramState,
+    ) -> Result<(), HandlerError> {
+        let cmd = self.cmd.extract(sc)?;
+        // Like `QCMD(Q_QUOTAON, USRQUOTA)`
+        let subcmd = unpack_expr!(
+            cmd,
+            Expression::Integer(IntegerExpression {
+                value: IntegerExpressionValue::Macro { args, .. },
+                ..
+            }) => args.first().ok_or_else(|| err_expr_type!(cmd))?
+        );
+        let subcmd = integer_arg(subcmd)?;
+        if subcmd.is_flag_set("Q_QUOTAON") {
+            self.quota_file.handle(sc, actions, state)?;
+        }
+        self.device.handle(sc, actions, state)
     }
 }
 
@@ -221,10 +273,11 @@ mod tests {
     use super::*;
     use crate::summarize::{
         handlers::tests::{
-            binary_or_flags, buf_expr, fd_expr, int_literal, make_failed_syscall, make_syscall,
-            named_symbol, summarize_syscall, syscall,
+            binary_or_flags, buf_expr, fd_expr, int_literal, macro_expr, make_failed_syscall,
+            make_syscall, named_symbol, summarize_syscall, syscall,
         },
         program_state, summarize,
+        syscall_map::SYSCALL_MAP,
     };
 
     #[test]
@@ -283,49 +336,39 @@ mod tests {
 
     #[test]
     fn mount_handler_ms_shared() {
-        let handler = MountHandler { flags: 3 };
-        let sc = make_syscall(
-            "mount",
-            vec![
-                buf_expr(b"source"),
-                buf_expr(b"/mnt"),
-                buf_expr(b"tmpfs"),
+        let read_target = ProgramAction::Read("/mnt".into());
+        for (flags, expected) in [
+            (
                 named_symbol("MS_SHARED"),
-            ],
-            0,
-        );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::HostMountNamespace]);
-    }
-
-    #[test]
-    fn mount_handler_no_shared() {
-        let handler = MountHandler { flags: 3 };
-        let sc = make_syscall(
-            "mount",
-            vec![
-                buf_expr(b"source"),
-                buf_expr(b"/mnt"),
-                buf_expr(b"tmpfs"),
+                vec![ProgramAction::HostMountNamespace, read_target.clone()],
+            ),
+            (
                 binary_or_flags(&["MS_NODEV", "MS_NOEXEC"]),
-            ],
-            0,
-        );
-        let mut actions = vec![];
-        let mut state = program_state();
+                vec![read_target],
+            ),
+        ] {
+            let sc = make_syscall(
+                "mount",
+                vec![
+                    buf_expr(b"source"),
+                    buf_expr(b"/mnt"),
+                    buf_expr(b"tmpfs"),
+                    flags,
+                ],
+                0,
+            );
+            let mut actions = vec![];
 
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert!(actions.is_empty());
+            SYSCALL_MAP["mount"]
+                .handle(&sc, &mut actions, &mut program_state())
+                .unwrap();
+            assert_eq!(actions, expected);
+        }
     }
 
     #[test]
     fn mount_handler_wrong_flags_type() {
-        let handler = MountHandler { flags: 3 };
+        let handler = SYSCALL_MAP["mount"];
         let sc = make_syscall(
             "mount",
             vec![
@@ -349,12 +392,7 @@ mod tests {
 
     #[test]
     fn stat_path_handler() {
-        let handler = PathHandler {
-            relfd: None,
-            path: 0,
-            follow: FollowSymlink::Always,
-            action: ProgramAction::Read,
-        };
+        let handler = PathHandler::following(0, ProgramAction::Read);
         let sc = make_syscall("stat", vec![buf_expr(b"/etc/passwd")], 0);
         let mut actions = vec![];
         let mut state = program_state();
@@ -383,12 +421,7 @@ mod tests {
 
     #[test]
     fn stat_path_handler_wrong_type() {
-        let handler = PathHandler {
-            relfd: None,
-            path: 0,
-            follow: FollowSymlink::Always,
-            action: ProgramAction::Read,
-        };
+        let handler = PathHandler::following(0, ProgramAction::Read);
         let sc = make_syscall("stat", vec![int_literal(42)], 0);
         let mut actions = vec![];
         let mut state = program_state();
@@ -1105,6 +1138,14 @@ mod tests {
                     ],
                 ),
                 (
+                    "fspick",
+                    vec![
+                        dir_fd.clone(),
+                        buf_expr(b"link"),
+                        flags_with(&["FSPICK_CLOEXEC"], "FSPICK_SYMLINK_NOFOLLOW", !follow),
+                    ],
+                ),
+                (
                     "getxattrat",
                     vec![
                         dir_fd.clone(),
@@ -1138,6 +1179,19 @@ mod tests {
                     ],
                 ),
                 (
+                    "mount_setattr",
+                    vec![
+                        dir_fd.clone(),
+                        buf_expr(b"link"),
+                        flags_with(&["AT_RECURSIVE"], "AT_SYMLINK_NOFOLLOW", !follow),
+                        Expression::Struct(HashMap::from([(
+                            "attr_set".to_owned(),
+                            named_symbol("MOUNT_ATTR_RDONLY"),
+                        )])),
+                        int_literal(32),
+                    ],
+                ),
+                (
                     "name_to_handle_at",
                     vec![
                         dir_fd.clone(),
@@ -1155,6 +1209,24 @@ mod tests {
                     ],
                 ),
                 (
+                    "open_tree",
+                    vec![
+                        dir_fd.clone(),
+                        buf_expr(b"link"),
+                        flags_with(&["OPEN_TREE_CLOEXEC"], "AT_SYMLINK_NOFOLLOW", !follow),
+                    ],
+                ),
+                (
+                    "open_tree_attr",
+                    vec![
+                        dir_fd.clone(),
+                        buf_expr(b"link"),
+                        flags_with(&["OPEN_TREE_CLONE"], "AT_SYMLINK_NOFOLLOW", !follow),
+                        named_symbol("NULL"),
+                        int_literal(0),
+                    ],
+                ),
+                (
                     "statx",
                     vec![
                         dir_fd.clone(),
@@ -1165,6 +1237,13 @@ mod tests {
                             "stx_mask".to_owned(),
                             named_symbol("STATX_ALL"),
                         )])),
+                    ],
+                ),
+                (
+                    "umount2",
+                    vec![
+                        buf_expr(link.as_os_str().as_bytes()),
+                        flags_with(&["MNT_DETACH"], "UMOUNT_NOFOLLOW", !follow),
                     ],
                 ),
             ] {
@@ -1358,6 +1437,194 @@ mod tests {
                     0,
                 )),
                 expected
+            );
+        }
+    }
+
+    #[test]
+    fn mount_calls_read_paths() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let [src, dst, src_link, dst_link] =
+            ["src", "dst", "src_link", "dst_link"].map(|name| temp_dir.path().join(name));
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        unix::fs::symlink(&src, &src_link).unwrap();
+        unix::fs::symlink(&dst, &dst_link).unwrap();
+        let src_arg = buf_expr(src_link.as_os_str().as_bytes());
+        let dst_arg = buf_expr(dst_link.as_os_str().as_bytes());
+        let move_mount = |from: Expression, flags: Expression| {
+            vec![
+                named_symbol("AT_FDCWD"),
+                from,
+                named_symbol("AT_FDCWD"),
+                dst_arg.clone(),
+                flags,
+            ]
+        };
+        let mount = |source: Expression, flags: Expression| {
+            vec![
+                source,
+                dst_arg.clone(),
+                named_symbol("NULL"),
+                flags,
+                named_symbol("NULL"),
+            ]
+        };
+        let qcmd =
+            |cmd: &str| macro_expr("QCMD", vec![named_symbol(cmd), named_symbol("USRQUOTA")]);
+        for (name, args, reads) in [
+            ("chroot", vec![src_arg.clone()], vec![&src_link, &src]),
+            // 32-bit call without flags
+            ("umount", vec![dst_arg.clone()], vec![&dst_link, &dst]),
+            (
+                "pivot_root",
+                vec![dst_arg.clone(), src_arg.clone()],
+                vec![&dst_link, &dst, &src_link, &src],
+            ),
+            // Each path followed with its own flag
+            (
+                "move_mount",
+                move_mount(src_arg.clone(), int_literal(0)),
+                vec![&src_link, &dst_link],
+            ),
+            (
+                "move_mount",
+                move_mount(src_arg.clone(), named_symbol("MOVE_MOUNT_F_SYMLINKS")),
+                vec![&src_link, &src, &dst_link],
+            ),
+            (
+                "move_mount",
+                move_mount(src_arg.clone(), named_symbol("MOVE_MOUNT_T_SYMLINKS")),
+                vec![&src_link, &dst_link, &dst],
+            ),
+            // An empty path names its descriptor, and a relative one resolves against its own
+            (
+                "move_mount",
+                vec![
+                    fd_expr(3, &src),
+                    buf_expr(b""),
+                    fd_expr(4, &dst),
+                    buf_expr(b"."),
+                    named_symbol("MOVE_MOUNT_F_EMPTY_PATH"),
+                ],
+                vec![&src, &dst],
+            ),
+            // The source of a bind or a move, but not of a remount, a propagation change or a new mount
+            (
+                "mount",
+                mount(src_arg.clone(), binary_or_flags(&["MS_BIND", "MS_REC"])),
+                vec![&dst_link, &dst, &src_link, &src],
+            ),
+            // A bind takes precedence over a propagation change
+            (
+                "mount",
+                mount(src_arg.clone(), binary_or_flags(&["MS_BIND", "MS_PRIVATE"])),
+                vec![&dst_link, &dst, &src_link, &src],
+            ),
+            (
+                "mount",
+                mount(src_arg.clone(), named_symbol("MS_MOVE")),
+                vec![&dst_link, &dst, &src_link, &src],
+            ),
+            (
+                "mount",
+                mount(
+                    src_arg.clone(),
+                    binary_or_flags(&["MS_RDONLY", "MS_REMOUNT", "MS_BIND"]),
+                ),
+                vec![&dst_link, &dst],
+            ),
+            (
+                "mount",
+                mount(
+                    buf_expr(b"none"),
+                    binary_or_flags(&["MS_MOVE", "MS_REC", "MS_PRIVATE"]),
+                ),
+                vec![&dst_link, &dst],
+            ),
+            (
+                "mount",
+                mount(buf_expr(b"tmpfs"), int_literal(0)),
+                vec![&dst_link, &dst],
+            ),
+            // The device, and the quota file of Q_QUOTAON
+            (
+                "quotactl",
+                vec![
+                    qcmd("Q_QUOTAON"),
+                    dst_arg.clone(),
+                    named_symbol("QFMT_VFS_V0"),
+                    src_arg.clone(),
+                ],
+                vec![&src_link, &src, &dst_link, &dst],
+            ),
+            (
+                "quotactl",
+                vec![
+                    qcmd("Q_GETQUOTA"),
+                    dst_arg.clone(),
+                    int_literal(1000),
+                    int_literal(0x7fe5_8fbc_12f0),
+                ],
+                vec![&dst_link, &dst],
+            ),
+            (
+                "quotactl",
+                vec![qcmd("Q_SYNC"), named_symbol("NULL")],
+                vec![],
+            ),
+        ] {
+            let mut expected: Vec<_> = reads
+                .into_iter()
+                .map(|path| ProgramAction::Read(path.clone()))
+                .collect();
+            expected.push(ProgramAction::Syscalls([name.into()].into()));
+            assert_eq!(
+                summarize([Ok(syscall(name, args))], program_state()).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn open_for_writing_calls_write() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = temp_dir.path().join("file");
+        let link = temp_dir.path().join("link");
+        File::create(&file).unwrap();
+        unix::fs::symlink(&file, &link).unwrap();
+        let link_arg = buf_expr(link.as_os_str().as_bytes());
+        let link_written = vec![
+            ProgramAction::Read(link.clone()),
+            ProgramAction::Write(file.clone()),
+        ];
+        for (name, args, path_actions) in [
+            ("acct", vec![link_arg.clone()], link_written.clone()),
+            ("acct", vec![named_symbol("NULL")], vec![]),
+            ("swapoff", vec![link_arg.clone()], link_written.clone()),
+            (
+                "swapon",
+                vec![link_arg.clone(), int_literal(0)],
+                link_written.clone(),
+            ),
+            // A device
+            (
+                "swapon",
+                vec![buf_expr(b"/dev/null"), named_symbol("SWAP_FLAG_DISCARD")],
+                vec![ProgramAction::WriteSpecial("/dev/null".into())],
+            ),
+        ] {
+            assert_eq!(
+                summarize([Ok(syscall(name, args))], program_state()).unwrap(),
+                [
+                    path_actions,
+                    vec![ProgramAction::Syscalls([name.into()].into())]
+                ]
+                .concat()
             );
         }
     }
