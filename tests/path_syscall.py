@@ -7,6 +7,7 @@ import select
 import struct
 import subprocess
 import sys
+import threading
 
 EVENT_TIMEOUT_S = 5
 # Values from <fcntl.h>, <linux/fs.h>, <linux/stat.h>, <sys/fanotify.h> and
@@ -85,6 +86,21 @@ match kind:
         os.waitpid(pid, 0)
         os.mkdir("rel")
         os.rmdir("rel")
+    case "chdir-thread-exec":
+        # A thread with its own working directory executes a program making a directory relative to it
+        def exec_in_dir() -> None:
+            """Execute a program from a working directory private to this thread."""
+            os.unshare(os.CLONE_FS)
+            os.chdir(path)
+            os.execv(
+                sys.executable,
+                [sys.executable, "-c", "import os; os.mkdir('rel'); os.rmdir('rel')"],
+            )
+
+        thread = threading.Thread(target=exec_in_dir)
+        thread.start()
+        thread.join()
+        sys.exit(1)
     case "chdir-vfork":
         # A child spawned with vfork changes its working directory, then executes a shell making a directory
         # relative to it

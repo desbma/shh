@@ -6,7 +6,7 @@ mod parser;
 mod run;
 
 use nix::libc::pid_t;
-pub(crate) use parser::SyscallItem;
+pub(crate) use parser::{ProcessEvent, TraceItem};
 pub(crate) use run::Strace;
 
 const STRACE_BIN: &str = if let Some(p) = option_env!("SHH_STRACE_BIN_PATH") {

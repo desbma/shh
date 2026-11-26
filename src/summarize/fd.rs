@@ -4,7 +4,7 @@ use std::{collections::HashMap, os::fd::RawFd};
 
 use nix::libc::pid_t;
 
-use crate::summarize::{SocketFamily, SocketType};
+use crate::summarize::{SocketFamily, SocketType, by_pid::SharedByPid};
 
 /// Address family info for a socket
 #[derive(Debug, Clone)]
@@ -50,9 +50,6 @@ pub(crate) struct SocketInfo {
     pub label: Option<Vec<u8>>,
 }
 
-/// Synthetic fd-table identifier, used to group pids that share an fd table
-type FdTableId = usize;
-
 /// Index of a tracked socket
 type SocketId = usize;
 
@@ -71,24 +68,20 @@ enum SocketRef {
 #[derive(Debug, Default)]
 #[cfg_attr(test, derive(Eq, PartialEq))]
 pub(crate) struct ProcessFdTracker {
-    /// Tracked socket references keyed by fd-table ID and descriptor
-    socket_refs: HashMap<(FdTableId, RawFd), SocketRef>,
+    /// Tracked socket references of each process's fd table, keyed by descriptor
+    tables: SharedByPid<HashMap<RawFd, SocketRef>>,
     /// Tracked sockets, shared by the descriptors designating them
     sockets: Vec<SocketInfo>,
     /// Tracked socket IDs keyed by the metadata of their descriptors
     metadata_ids: HashMap<Vec<u8>, SocketId>,
-    /// Which fd table each pid currently uses.
-    pid_table: HashMap<pid_t, FdTableId>,
-    /// Counter for allocating synthetic fd-table ids.
-    next_table_id: FdTableId,
 }
 
 impl ProcessFdTracker {
     /// Register socket info for a PID and socket file descriptor
     pub(crate) fn add_sock_info(&mut self, pid: pid_t, fd: RawFd, info: SocketInfo) {
-        let table_id = self.table_id_for_pid_mut(pid);
-        self.socket_refs
-            .insert((table_id, fd), SocketRef::Id(self.sockets.len()));
+        self.tables
+            .get_mut(pid)
+            .insert(fd, SocketRef::Id(self.sockets.len()));
         self.sockets.push(info);
     }
 
@@ -113,28 +106,23 @@ impl ProcessFdTracker {
     /// Make a descriptor designate the tracked socket registered under its metadata, now or later, or none without
     /// metadata
     pub(crate) fn designate_by_metadata(&mut self, pid: pid_t, fd: RawFd, metadata: Option<&[u8]>) {
-        let table_id = self.table_id_for_pid_mut(pid);
+        let mut table = self.tables.get_mut(pid);
         if let Some(metadata) = metadata {
-            self.socket_refs
-                .insert((table_id, fd), SocketRef::Metadata(metadata.to_vec()));
+            table.insert(fd, SocketRef::Metadata(metadata.to_vec()));
         } else {
-            self.socket_refs.remove(&(table_id, fd));
+            table.remove(&fd);
         }
     }
 
     /// Make a descriptor designate the same tracked socket as a descriptor of a process, or none
     pub(crate) fn dup_fd(&mut self, old: Option<(pid_t, RawFd)>, pid: pid_t, new_fd: RawFd) {
-        let socket_ref = old
-            .and_then(|(old_pid, old_fd)| {
-                let old_table_id = self.pid_table.get(&old_pid)?;
-                self.socket_refs.get(&(*old_table_id, old_fd))
-            })
-            .cloned();
-        let table_id = self.table_id_for_pid_mut(pid);
+        let socket_ref =
+            old.and_then(|(old_pid, old_fd)| self.tables.get(old_pid).get(&old_fd).cloned());
+        let mut table = self.tables.get_mut(pid);
         if let Some(socket_ref) = socket_ref {
-            self.socket_refs.insert((table_id, new_fd), socket_ref);
+            table.insert(new_fd, socket_ref);
         } else {
-            self.socket_refs.remove(&(table_id, new_fd));
+            table.remove(&new_fd);
         }
     }
 
@@ -145,57 +133,32 @@ impl ProcessFdTracker {
         child_pid: pid_t,
         share_fd_table: bool,
     ) {
-        let parent_table_id = self.table_id_for_pid_mut(parent_pid);
-        if share_fd_table {
-            self.pid_table.insert(child_pid, parent_table_id);
-        } else {
-            let child_table_id = self.alloc_table_id();
-            self.copy_socket_refs(parent_table_id, child_table_id);
-            self.pid_table.insert(child_pid, child_table_id);
-        }
+        self.tables
+            .add_child_proc(parent_pid, child_pid, share_fd_table);
     }
 
     /// Ensure a process has its own private fd table
     pub(crate) fn split_fd_table(&mut self, pid: pid_t) {
-        let old_table_id = self.table_id_for_pid_mut(pid);
-        let new_table_id = self.alloc_table_id();
-        self.copy_socket_refs(old_table_id, new_table_id);
-        self.pid_table.insert(pid, new_table_id);
+        self.tables.split(pid);
     }
 
-    fn alloc_table_id(&mut self) -> FdTableId {
-        let id = self.next_table_id;
-        self.next_table_id += 1;
-        id
+    /// Forget the fd table of an exited process
+    pub(crate) fn remove_proc(&mut self, pid: pid_t) {
+        self.tables.remove(pid);
     }
 
-    /// Get existing or new table id for a PID
-    fn table_id_for_pid_mut(&mut self, pid: pid_t) -> FdTableId {
-        let next = &mut self.next_table_id;
-        *self.pid_table.entry(pid).or_insert_with(|| {
-            let id = *next;
-            *next += 1;
-            id
-        })
+    /// Give a process leader its own copy of the fd table of the thread taking its place
+    pub(crate) fn supersede_proc(&mut self, leader_pid: pid_t, exec_tid: pid_t) {
+        self.tables.supersede(leader_pid, exec_tid);
+        self.tables.split(leader_pid);
     }
 
     /// Get the ID of the tracked socket a descriptor designates
     fn socket_id(&self, pid: pid_t, fd: RawFd) -> Option<SocketId> {
-        let table_id = self.pid_table.get(&pid)?;
-        match self.socket_refs.get(&(*table_id, fd))? {
+        match self.tables.get(pid).get(&fd)? {
             SocketRef::Id(socket_id) => Some(*socket_id),
             SocketRef::Metadata(metadata) => self.metadata_ids.get(metadata).copied(),
         }
-    }
-
-    fn copy_socket_refs(&mut self, src_table: FdTableId, dst_table: FdTableId) {
-        let refs_to_copy = self
-            .socket_refs
-            .iter()
-            .filter(|((table_id, _), _)| *table_id == src_table)
-            .map(|((_, fd), socket_ref)| ((dst_table, *fd), socket_ref.clone()))
-            .collect::<Vec<_>>();
-        self.socket_refs.extend(refs_to_copy);
     }
 }
 
@@ -203,12 +166,12 @@ impl ProcessFdTracker {
 mod tests {
     use super::*;
     use crate::{
-        strace::{Expression, Syscall, SyscallItem},
+        strace::{Expression, ProcessEvent, Syscall, TraceItem},
         summarize::{
             ActivityAddress, NetworkActivity, NetworkActivityKind, ProgramAction,
             handlers::tests::{
-                binary_or_flags, bind_inet_action, dispatch, make_bind_inet, make_socket_inet,
-                make_syscall, named_symbol,
+                binary_or_flags, bind_inet_action, buf_expr, call_item, dispatch, item_actions,
+                make_bind_inet, make_failed_syscall, make_socket_inet, make_syscall, named_symbol,
             },
             program_state, summarize,
         },
@@ -263,7 +226,7 @@ mod tests {
                 child,
                 make_bind_inet(2000, 3, 80),
             ]
-            .map(|sc| Ok(SyscallItem::Complete(Box::new(sc))));
+            .map(|sc| Ok(TraceItem::Complete(Box::new(sc))));
             assert_eq!(
                 summarize(syscalls, program_state()).unwrap(),
                 vec![
@@ -619,6 +582,98 @@ mod tests {
 
         let bind2 = actions.last().unwrap();
         assert_eq!(bind2, &bind_inet_action(SocketType::Datagram, 8080));
+    }
+
+    // A thread with its own fd table executes a program, which goes on with it under its leader's PID
+    #[test]
+    fn thread_exec_fd_table() {
+        let thread = Syscall {
+            args: vec![Expression::Struct(HashMap::from([(
+                "flags".to_owned(),
+                binary_or_flags(&["CLONE_VM", "CLONE_FILES", "CLONE_SIGHAND", "CLONE_THREAD"]),
+            )]))],
+            ..make_clone(1000, 1001, true)
+        };
+        // Kept open across the exec
+        let mut socket = make_socket_inet(1001, "SOCK_DGRAM", 3);
+        socket.args[1] = named_symbol("SOCK_DGRAM");
+        assert_eq!(
+            item_actions([
+                call_item(thread),
+                call_item(make_unshare_files(1001)),
+                call_item(socket),
+                TraceItem::Process(ProcessEvent::Superseded {
+                    leader_pid: 1000,
+                    exec_tid: 1001,
+                }),
+                call_item(make_bind_inet(1000, 3, 80)),
+            ]),
+            vec![
+                ProgramAction::NetworkActivity(
+                    NetworkActivity {
+                        af: SocketFamily::Ipv4,
+                        socket_type: SocketType::Datagram,
+                        kind: NetworkActivityKind::SocketCreation,
+                        local_port: None,
+                        address: ActivityAddress::None
+                    }
+                    .into()
+                ),
+                bind_inet_action(SocketType::Datagram, 80),
+            ]
+        );
+    }
+
+    // A successful exec gives its process its own fd table, a failed one keeps it shared
+    #[test]
+    fn exec_splits_shared_fd_table() {
+        for (exec, parent_type) in [
+            (
+                make_syscall("execve", vec![buf_expr(b"/x")], 0),
+                SocketType::Datagram,
+            ),
+            (
+                make_failed_syscall("execve", vec![buf_expr(b"/x")], "EAGAIN"),
+                SocketType::Stream,
+            ),
+        ] {
+            let mut actions = vec![];
+            let mut state = program_state();
+            dispatch(
+                &make_socket_inet(1000, "SOCK_DGRAM", 3),
+                &mut actions,
+                &mut state,
+            );
+            dispatch(&make_clone(1000, 2000, true), &mut actions, &mut state);
+            dispatch(&Syscall { pid: 2000, ..exec }, &mut actions, &mut state);
+            dispatch(
+                &make_socket_inet(2000, "SOCK_STREAM", 3),
+                &mut actions,
+                &mut state,
+            );
+            dispatch(&make_bind_inet(1000, 3, 80), &mut actions, &mut state);
+            assert_eq!(actions.last().unwrap(), &bind_inet_action(parent_type, 80));
+        }
+    }
+
+    // A thread taking the place of its leader gives it its own fd table, no longer shared with its clone parent
+    #[test]
+    fn supersede_splits_shared_fd_table() {
+        let mut tracker = ProcessFdTracker::default();
+        tracker.add_child_proc(1000, 2000, true);
+        tracker.add_child_proc(2000, 2001, true);
+        tracker.supersede_proc(2000, 2001);
+        tracker.add_sock_info(
+            2000,
+            3,
+            SocketInfo {
+                socket_type: SocketType::Stream,
+                af: SocketAfInfo::Ipv4,
+                connected: false,
+                label: None,
+            },
+        );
+        assert_eq!(tracker.get_sock_info(1000, 3), None);
     }
 
     #[test]

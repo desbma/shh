@@ -15,11 +15,11 @@ use nix::libc::pid_t;
 
 use super::{Expression, IntegerExpression};
 
-/// Syscall parsed from strace output
+/// Syscall or process event parsed from strace output
 #[expect(clippy::large_enum_variant)]
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq))]
-pub(crate) enum SyscallItem {
+pub(crate) enum TraceItem {
     /// Fully parsed syscall (has a handler)
     Complete(Box<Syscall>),
     /// Only the syscall name and return value were parsed (no handler needed)
@@ -27,6 +27,17 @@ pub(crate) enum SyscallItem {
         name: SyscallName,
         ret_val: Option<IntegerExpression>,
     },
+    Process(ProcessEvent),
+}
+
+/// Lifecycle event of a traced process or thread
+#[derive(Debug, PartialEq)]
+#[cfg_attr(test, derive(serde::Serialize))]
+pub(crate) enum ProcessEvent {
+    /// End of a thread or process
+    Exit { pid: pid_t },
+    /// Successful `execve` by a thread other than its process leader
+    Superseded { leader_pid: pid_t, exec_tid: pid_t },
 }
 
 pub(crate) struct LogParser {
@@ -60,8 +71,8 @@ impl LogParser {
 #[derive(Debug, PartialEq)]
 #[cfg_attr(test, derive(serde::Serialize))]
 enum ParseLineResult {
-    /// Successfully parsed syscall
-    Parsed(ParsedSyscall),
+    /// Successfully parsed syscall or process event
+    Parsed(ParsedLine),
     /// This line was ignored
     /// (strace sometimes outputs complete garbage like '1008333      0.000045 ???( <unfinished ...>')
     Ignored,
@@ -69,18 +80,19 @@ enum ParseLineResult {
 
 #[derive(Debug, PartialEq)]
 #[cfg_attr(test, derive(serde::Serialize))]
-enum ParsedSyscall {
-    /// Unfinished syscall
-    SyscallStart(SyscallStart),
-    /// Previously unfinished syscall that is now finished
-    SyscallEnd(SyscallEnd),
-    /// Complete syscall
-    Syscall(Syscall),
+enum ParsedLine {
     /// Syscall name and return value only
     Name {
         name: SyscallName,
         ret_val: Option<IntegerExpression>,
     },
+    Process(ProcessEvent),
+    /// Complete syscall
+    Syscall(Syscall),
+    /// Previously unfinished syscall that is now finished
+    SyscallEnd(SyscallEnd),
+    /// Unfinished syscall
+    SyscallStart(SyscallStart),
 }
 
 /// A syscall started that did not yet return
@@ -117,10 +129,9 @@ pub(crate) struct SyscallEnd {
 }
 
 impl Iterator for LogParser {
-    type Item = anyhow::Result<SyscallItem>;
+    type Item = anyhow::Result<TraceItem>;
 
-    /// Parse strace output lines and yield syscalls
-    /// Ignore invalid lines, but bubble up errors if the parsing matches and we fail subsequent parsing
+    /// Yield the next trace item, skipping unparsable lines
     fn next(&mut self) -> Option<Self::Item> {
         let item = loop {
             self.buf.clear();
@@ -130,8 +141,8 @@ impl Iterator for LogParser {
                 Err(e) => return Some(Err(anyhow::Error::new(e).context("Failed to read line"))),
             };
 
-            if line.ends_with(" +++") || line.ends_with(" ---") {
-                // Process exited, or signal received, not a syscall
+            if line.ends_with(" ---") {
+                // Signal received, not a syscall
                 continue;
             }
 
@@ -145,13 +156,13 @@ impl Iterator for LogParser {
                 Ok(ParseLineResult::Parsed(parsed)) => {
                     log::trace!("Parsed line: {line:?}");
                     match parsed {
-                        ParsedSyscall::Syscall(sc) => {
-                            break SyscallItem::Complete(Box::new(sc));
+                        ParsedLine::Syscall(sc) => {
+                            break TraceItem::Complete(Box::new(sc));
                         }
-                        ParsedSyscall::SyscallStart(sc) => {
+                        ParsedLine::SyscallStart(sc) => {
                             self.unfinished_syscalls.push(sc);
                         }
-                        ParsedSyscall::SyscallEnd(sc_end) => {
+                        ParsedLine::SyscallEnd(sc_end) => {
                             if let Some(unfinished_index) = self
                                 .unfinished_syscalls
                                 .iter()
@@ -159,13 +170,14 @@ impl Iterator for LogParser {
                             {
                                 let sc_start =
                                     self.unfinished_syscalls.swap_remove(unfinished_index); // I fucking love Rust <3
-                                break SyscallItem::Complete(Box::new(sc_start.end(sc_end)));
+                                break TraceItem::Complete(Box::new(sc_start.end(sc_end)));
                             }
                             log::warn!("Unable to find first part of syscall");
                         }
-                        ParsedSyscall::Name { name, ret_val } => {
-                            break SyscallItem::Name { name, ret_val };
+                        ParsedLine::Name { name, ret_val } => {
+                            break TraceItem::Name { name, ret_val };
                         }
+                        ParsedLine::Process(event) => break TraceItem::Process(event),
                     }
                 }
                 Ok(ParseLineResult::Ignored) => {
@@ -422,8 +434,8 @@ mod tests {
         let syscalls: Vec<Syscall> = parser
             .into_iter()
             .map(|r| match r.unwrap() {
-                SyscallItem::Complete(sc) => *sc,
-                SyscallItem::Name { .. } => panic!(),
+                TraceItem::Complete(sc) => *sc,
+                item => panic!("{item:?}"),
             })
             .collect();
 
@@ -473,7 +485,7 @@ mod tests {
         );
         let handled = HashSet::from(["rmdir", "unlink"]);
         let parser = LogParser::new(Box::new(lines), None, handled).unwrap();
-        let items: Vec<SyscallItem> = parser.into_iter().collect::<Result<_, _>>().unwrap();
+        let items: Vec<TraceItem> = parser.into_iter().collect::<Result<_, _>>().unwrap();
 
         let failure = |error: &str| {
             Some(IntegerExpression {
@@ -482,7 +494,7 @@ mod tests {
             })
         };
         let full_failure = |name: &str, rel_ts, error| {
-            SyscallItem::Complete(Box::new(Syscall {
+            TraceItem::Complete(Box::new(Syscall {
                 pid: 1,
                 rel_ts,
                 name: name.into(),
@@ -498,17 +510,45 @@ mod tests {
             vec![
                 full_failure("rmdir", 1e-6, "EACCES (Permission denied)"),
                 full_failure("unlink", 3e-6, "EACCES (Permission denied)"),
-                SyscallItem::Name {
+                TraceItem::Name {
                     name: "access".into(),
                     ret_val: failure("ENOENT (No such file or directory)"),
                 },
-                SyscallItem::Name {
+                TraceItem::Name {
                     name: "sched_yield".into(),
                     ret_val: Some(IntegerExpression {
                         value: IntegerExpressionValue::Literal(0),
                         metadata: None,
                     }),
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn process_events_yielded_by_iterator() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        // Signal deliveries are skipped
+        let lines = Cursor::new(
+            "1534       0.000001 +++ exited with 0 +++\n\
+             1532       0.000002 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1535, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---\n\
+             1535       0.000003 +++ killed by SIGKILL +++\n\
+             1540       0.000004 +++ killed by SIGABRT (core dumped) +++\n\
+             1532       0.000005 +++ superseded by execve in pid 1533 +++\n",
+        );
+        let parser = LogParser::new(Box::new(lines), None, HashSet::new()).unwrap();
+        let items: Vec<TraceItem> = parser.into_iter().collect::<Result<_, _>>().unwrap();
+        assert_eq!(
+            items,
+            vec![
+                TraceItem::Process(ProcessEvent::Exit { pid: 1534 }),
+                TraceItem::Process(ProcessEvent::Exit { pid: 1535 }),
+                TraceItem::Process(ProcessEvent::Exit { pid: 1540 }),
+                TraceItem::Process(ProcessEvent::Superseded {
+                    leader_pid: 1532,
+                    exec_tid: 1533
+                }),
             ]
         );
     }
@@ -790,7 +830,7 @@ mod tests {
                     &HashSet::from(["dup"]),
                 )
                 .unwrap(),
-                ParseLineResult::Parsed(ParsedSyscall::Syscall(Syscall {
+                ParseLineResult::Parsed(ParsedLine::Syscall(Syscall {
                     pid: 14384,
                     rel_ts: 1e-5,
                     name: "dup".into(),

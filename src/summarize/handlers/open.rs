@@ -85,7 +85,7 @@ impl SyscallHandler for OpenHandler {
         } else {
             lookup_dir(relfd, &dirs.cwd)
         };
-        let (Some(start), Some(mut path)) = (start, resolve_path(&path, relfd, dirs)) else {
+        let (Some(start), Some(mut path)) = (start, resolve_path(&path, relfd, &dirs)) else {
             return Ok(());
         };
         let walk = PathWalk {
@@ -166,7 +166,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        strace::{IntegerExpression, IntegerExpressionValue, SyscallItem},
+        strace::{IntegerExpression, IntegerExpressionValue, TraceItem},
         summarize::{
             handlers::tests::{
                 actions, binary_or_flags, buf_expr, fd_expr, int_literal, make_failed_syscall,
@@ -264,7 +264,7 @@ mod tests {
         path: &str,
         flags: &[&str],
         resolve: &[&str],
-    ) -> SyscallItem {
+    ) -> TraceItem {
         syscall(
             "openat2",
             vec![
@@ -451,7 +451,7 @@ mod tests {
         let _ = simple_logger::SimpleLogger::new().init();
 
         // glibc's tmpfile()
-        let syscalls = [Ok(SyscallItem::Complete(Box::new(Syscall {
+        let syscalls = [Ok(TraceItem::Complete(Box::new(Syscall {
             ret_val: Some(IntegerExpression {
                 value: IntegerExpressionValue::Literal(3),
                 metadata: Some(b"/tmp/#80".to_vec()),

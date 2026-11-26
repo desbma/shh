@@ -223,7 +223,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        strace::SyscallItem,
+        strace::TraceItem,
         summarize::{
             LocalPort,
             fd::ProcessFdTracker,
@@ -563,7 +563,7 @@ mod tests {
     ) -> Vec<ProgramAction> {
         let syscalls = calls
             .into_iter()
-            .map(|sc| Ok(SyscallItem::Complete(Box::new(sc))));
+            .map(|sc| Ok(TraceItem::Complete(Box::new(sc))));
         let actions = summarize(syscalls, ProgramState::new("/", bindv6only_default)).unwrap();
         actions[1..actions.len() - 1].to_vec()
     }

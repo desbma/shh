@@ -1,4 +1,4 @@
-//! Summarize program syscalls into higher level action
+//! Summarize a program trace into higher level actions
 
 use std::{
     collections::{HashMap, HashSet},
@@ -11,10 +11,10 @@ use anyhow::Context as _;
 use itertools::Itertools as _;
 use nix::libc::pid_t;
 
-use crate::strace::{IntegerExpression, Syscall, SyscallItem, SyscallName};
+use crate::strace::{IntegerExpression, ProcessEvent, Syscall, SyscallName, TraceItem};
 
 mod action;
-mod dirs;
+mod by_pid;
 mod fd;
 mod handlers;
 mod syscall_map;
@@ -23,22 +23,32 @@ pub(crate) use action::{
     ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramAction, SocketFamily,
     SocketType, split_last_command,
 };
-use dirs::{ProcessDirs, ProcessDirsTracker};
+use by_pid::SharedByPid;
 use fd::ProcessFdTracker;
 pub(crate) use handlers::{PathWalk, traverse_path_within};
 use syscall_map::SYSCALL_MAP;
 
-/// Maximum number of calls held for processes whose creation the trace has not shown yet
-const MAX_HELD_CALLS: usize = 10_000;
+/// Maximum number of items held for processes whose creation the trace has not shown yet
+const MAX_HELD_ITEMS: usize = 10_000;
+
+/// Directories a process resolves paths from
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
+pub(crate) struct ProcessDirs {
+    pub root: PathBuf,
+    /// Working directory
+    pub cwd: PathBuf,
+}
 
 /// Information that persists between syscalls and that we need to handle
 /// Obviously, keeping this to a minimum is a goal
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct ProgramState {
     /// Process fd-table topology and shared socket state
     proc_fd: ProcessFdTracker,
     /// Root and working directories of each process
-    dirs: ProcessDirsTracker,
+    dirs: SharedByPid<ProcessDirs>,
     /// System default for `IPV6_V6ONLY` (from net.ipv6.bindv6only sysctl)
     bindv6only_default: bool,
     /// Process created by the last handled call, not yet taken by the summarizer
@@ -52,7 +62,7 @@ impl ProgramState {
     {
         Self {
             proc_fd: ProcessFdTracker::default(),
-            dirs: ProcessDirsTracker::new(ProcessDirs {
+            dirs: SharedByPid::new(ProcessDirs {
                 root: PathBuf::from("/"),
                 cwd: cur_dir.into(),
             }),
@@ -62,65 +72,104 @@ impl ProgramState {
     }
 }
 
-/// Calls held until the trace shows the creation of their process, or the summarizer stops waiting for it
-#[derive(Default)]
-struct HeldCalls {
-    /// Processes whose calls are summarized as they come
-    known_pids: HashSet<pid_t>,
-    /// Calls of the other processes, in trace order
-    calls: Vec<Syscall>,
+/// Call or process event of a traced process
+enum HeldItem {
+    Call(Box<Syscall>),
+    Process(ProcessEvent),
 }
 
-impl HeldCalls {
-    /// Summarize a call, or hold it while the creation of its process is awaited
+impl HeldItem {
+    /// Get the thread or process whose creation the item waits for
+    fn pid(&self) -> pid_t {
+        match self {
+            Self::Call(syscall) => syscall.pid,
+            Self::Process(
+                ProcessEvent::Exit { pid } | ProcessEvent::Superseded { exec_tid: pid, .. },
+            ) => *pid,
+        }
+    }
+}
+
+/// Items held until the trace shows the creation of their process, or the summarizer stops waiting for it
+#[derive(Default)]
+struct HeldItems {
+    /// Live processes whose items are summarized as they come
+    known_pids: HashSet<pid_t>,
+    /// Items of the other processes, in trace order
+    items: Vec<HeldItem>,
+    /// Whether the process of the first handled item was made known
+    started: bool,
+}
+
+impl HeldItems {
+    /// Summarize an item, or hold it while the creation of its process is awaited
     fn handle(
         &mut self,
-        syscall: Syscall,
+        item: HeldItem,
         actions: &mut Vec<ProgramAction>,
         state: &mut ProgramState,
     ) -> anyhow::Result<()> {
-        if self.known_pids.is_empty() {
-            self.known_pids.insert(syscall.pid);
+        if !self.started {
+            self.started = true;
+            self.known_pids.insert(item.pid());
         }
-        let Some(handler) = SYSCALL_MAP.get(syscall.name.as_str()) else {
-            return Ok(());
-        };
-        if !self.known_pids.contains(&syscall.pid) {
-            self.calls.push(syscall);
-            if self.calls.len() > MAX_HELD_CALLS {
+        if !self.known_pids.contains(&item.pid()) {
+            self.items.push(item);
+            if self.items.len() > MAX_HELD_ITEMS {
                 self.release(actions, state)?;
             }
             return Ok(());
         }
-        log::trace!("{syscall:?}");
-        handler
-            .handle(&syscall, actions, state)
-            .with_context(|| format!("Failed to summarize syscall {syscall:?}"))?;
-        if let Some(pid) = state.spawned.take() {
-            self.known_pids.insert(pid);
-            let calls: Vec<_> = self.calls.extract_if(.., |sc| sc.pid == pid).collect();
-            for sc in calls {
-                self.handle(sc, actions, state)?;
+        match item {
+            HeldItem::Call(syscall) => {
+                let Some(handler) = SYSCALL_MAP.get(syscall.name.as_str()) else {
+                    return Ok(());
+                };
+                log::trace!("{syscall:?}");
+                handler
+                    .handle(&syscall, actions, state)
+                    .with_context(|| format!("Failed to summarize syscall {syscall:?}"))?;
+                if let Some(pid) = state.spawned.take() {
+                    self.known_pids.insert(pid);
+                    let items: Vec<_> = self.items.extract_if(.., |i| i.pid() == pid).collect();
+                    for i in items {
+                        self.handle(i, actions, state)?;
+                    }
+                }
+            }
+            HeldItem::Process(ProcessEvent::Exit { pid }) => {
+                self.known_pids.remove(&pid);
+                state.proc_fd.remove_proc(pid);
+                state.dirs.remove(pid);
+            }
+            HeldItem::Process(ProcessEvent::Superseded {
+                leader_pid,
+                exec_tid,
+            }) => {
+                self.known_pids.remove(&exec_tid);
+                self.known_pids.insert(leader_pid);
+                state.proc_fd.supersede_proc(leader_pid, exec_tid);
+                state.dirs.supersede(leader_pid, exec_tid);
             }
         }
         Ok(())
     }
 
-    /// Summarize every held call, as made by a process of unknown creation
+    /// Summarize every held item, as those of a process of unknown creation
     fn release(
         &mut self,
         actions: &mut Vec<ProgramAction>,
         state: &mut ProgramState,
     ) -> anyhow::Result<()> {
-        if !self.calls.is_empty() {
+        if !self.items.is_empty() {
             log::warn!(
-                "Summarizing {count} calls of processes whose creation the trace has not shown",
-                count = self.calls.len()
+                "Summarizing {count} calls and process events of processes whose creation the trace has not shown",
+                count = self.items.len()
             );
         }
-        for syscall in mem::take(&mut self.calls) {
-            self.known_pids.insert(syscall.pid);
-            self.handle(syscall, actions, state)?;
+        for item in mem::take(&mut self.items) {
+            self.known_pids.insert(item.pid());
+            self.handle(item, actions, state)?;
         }
         Ok(())
     }
@@ -131,13 +180,14 @@ pub(crate) fn handled_syscall_names() -> HashSet<&'static str> {
     SYSCALL_MAP.keys().copied().collect()
 }
 
-/// Tell whether a call is summarized
-fn should_retain(item: &SyscallItem) -> bool {
+/// Tell whether an item is summarized
+fn should_retain(item: &TraceItem) -> bool {
     match item {
-        SyscallItem::Complete(sc) => {
+        TraceItem::Complete(sc) => {
             sc.ret_val.as_ref().is_none_or(should_retain_ret_val) || is_path_dependent_failure(sc)
         }
-        SyscallItem::Name { ret_val, .. } => ret_val.as_ref().is_none_or(should_retain_ret_val),
+        TraceItem::Name { ret_val, .. } => ret_val.as_ref().is_none_or(should_retain_ret_val),
+        TraceItem::Process(_) => true,
     }
 }
 
@@ -185,22 +235,26 @@ pub(crate) fn summarize<I>(
     mut program_state: ProgramState,
 ) -> anyhow::Result<Vec<ProgramAction>>
 where
-    I: IntoIterator<Item = anyhow::Result<SyscallItem>>,
+    I: IntoIterator<Item = anyhow::Result<TraceItem>>,
 {
     let mut actions = Vec::new();
     let mut stats: HashMap<SyscallName, u64> = HashMap::new();
-    let mut held = HeldCalls::default();
+    let mut held = HeldItems::default();
     for item in syscalls {
         let item = item?;
         if !should_retain(&item) {
             continue;
         }
         let name = match item {
-            SyscallItem::Name { name, .. } => name,
-            SyscallItem::Complete(syscall) => {
+            TraceItem::Name { name, .. } => name,
+            TraceItem::Complete(syscall) => {
                 let name = syscall.name.clone();
-                held.handle(*syscall, &mut actions, &mut program_state)?;
+                held.handle(HeldItem::Call(syscall), &mut actions, &mut program_state)?;
                 name
+            }
+            TraceItem::Process(event) => {
+                held.handle(HeldItem::Process(event), &mut actions, &mut program_state)?;
+                continue;
             }
         };
         *stats.entry(name).or_default() += 1;
@@ -233,8 +287,23 @@ mod tests {
     use super::*;
     use crate::summarize::handlers::tests::{make_failed_syscall, make_syscall};
 
-    fn failed(name: &str, errno: &str) -> SyscallItem {
-        SyscallItem::Complete(Box::new(make_failed_syscall(name, vec![], errno)))
+    #[test]
+    fn exit_frees_process_state() {
+        // An exited process leaves no state behind
+        let mut actions = Vec::new();
+        let mut state = program_state();
+        let mut held = HeldItems::default();
+        for item in [
+            HeldItem::Call(Box::new(make_syscall("fork", vec![], 2000))),
+            HeldItem::Process(ProcessEvent::Exit { pid: 2000 }),
+        ] {
+            held.handle(item, &mut actions, &mut state).unwrap();
+        }
+        assert_eq!(state, program_state());
+    }
+
+    fn failed(name: &str, errno: &str) -> TraceItem {
+        TraceItem::Complete(Box::new(make_failed_syscall(name, vec![], errno)))
     }
 
     #[test]
@@ -244,11 +313,11 @@ mod tests {
         let sched_yield = make_syscall("sched_yield", vec![], 0);
         let items = [
             failed("connect", "ECONNREFUSED"),
-            SyscallItem::Name {
+            TraceItem::Name {
                 name: access.name,
                 ret_val: access.ret_val,
             },
-            SyscallItem::Name {
+            TraceItem::Name {
                 name: sched_yield.name,
                 ret_val: sched_yield.ret_val,
             },
@@ -297,15 +366,15 @@ mod tests {
         let mut clock_nanosleep = make_syscall("clock_nanosleep", vec![], 0);
         clock_nanosleep.ret_val = None;
         let items = [
-            SyscallItem::Name {
+            TraceItem::Name {
                 name: futex.name.clone(),
                 ret_val: futex.ret_val,
             },
-            SyscallItem::Name {
+            TraceItem::Name {
                 name: futex.name,
                 ret_val: None,
             },
-            SyscallItem::Complete(Box::new(clock_nanosleep)),
+            TraceItem::Complete(Box::new(clock_nanosleep)),
         ];
         assert_eq!(items.each_ref().map(should_retain), [true; 3]);
     }

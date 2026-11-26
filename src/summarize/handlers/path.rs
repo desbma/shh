@@ -94,7 +94,7 @@ impl PathHandler {
         let traverse = !path_bytes.is_empty();
 
         let dirs = state.dirs.get(sc.pid);
-        let Some(mut path) = resolve_path(&path, relfd, dirs) else {
+        let Some(mut path) = resolve_path(&path, relfd, &dirs) else {
             return Ok(None);
         };
         if traverse {

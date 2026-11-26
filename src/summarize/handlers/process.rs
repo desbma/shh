@@ -47,7 +47,7 @@ impl SyscallHandler for ChdirHandler {
         let dirs = state.dirs.get(sc.pid);
         let dir = match *self {
             Self::RootPath(path) | Self::WorkingPath(path) => {
-                resolve_path(path_arg(path.extract(sc)?)?, None, dirs)
+                resolve_path(path_arg(path.extract(sc)?)?, None, &dirs)
             }
             Self::WorkingFd(fd) => fd_path(fd.extract(sc)?),
         };
@@ -55,7 +55,8 @@ impl SyscallHandler for ChdirHandler {
             traverse_path(&mut dir, &dirs.root, true, actions);
             debug_assert!(dir.is_absolute());
             actions.push(ProgramAction::Read(dir.clone()));
-            let changed = state.dirs.get_mut(sc.pid);
+            drop(dirs);
+            let mut changed = state.dirs.get_mut(sc.pid);
             match self {
                 Self::RootPath(_) => changed.root = dir,
                 Self::WorkingPath(_) | Self::WorkingFd(_) => changed.cwd = dir,
@@ -150,14 +151,19 @@ impl SyscallHandler for ExecHandler {
         let relfd = self.relfd.extract(sc)?;
         let path_expr = self.path.extract(sc)?;
 
+        // A successful exec unshares the fd table
+        if sc.is_successful() {
+            state.proc_fd.split_fd_table(sc.pid);
+        }
+
         let dirs = state.dirs.get(sc.pid);
-        let mut next_path = resolve_path(path_arg(path_expr)?, relfd, dirs);
+        let mut next_path = resolve_path(path_arg(path_expr)?, relfd, &dirs);
         while let Some(mut cur_path) = next_path {
             traverse_path(&mut cur_path, &dirs.root, true, actions);
             actions.push(ProgramAction::Exec(cur_path.clone()));
             next_path = read_elf_interpreter(&cur_path)
                 .or_else(|| read_shebang_interpreter(&cur_path))
-                .and_then(|interpreter| resolve_path(&interpreter, None, dirs));
+                .and_then(|interpreter| resolve_path(&interpreter, None, &dirs));
         }
         Ok(())
     }
@@ -357,18 +363,30 @@ mod tests {
     };
 
     use super::*;
-    use crate::summarize::{
-        MAX_HELD_CALLS,
-        handlers::tests::{
-            actions, binary_or_flags, buf_expr, fd_expr, int_literal, make_syscall, named_symbol,
-            summarize_syscall,
+    use crate::{
+        strace::{ProcessEvent, TraceItem},
+        summarize::{
+            MAX_HELD_ITEMS,
+            handlers::tests::{
+                actions, binary_or_flags, buf_expr, call_item, fd_expr, int_literal, item_actions,
+                make_syscall, named_symbol, summarize_syscall,
+            },
+            program_state,
+            syscall_map::SYSCALL_MAP,
         },
-        program_state,
-        syscall_map::SYSCALL_MAP,
     };
 
     /// Process ID above the kernel's `PID_MAX_LIMIT`, of no process
     const NO_SUCH_PID: i64 = 4_194_305;
+
+    /// Flags of a `clone3` call creating a thread
+    const THREAD_FLAGS: &[&str] = &[
+        "CLONE_VM",
+        "CLONE_FS",
+        "CLONE_FILES",
+        "CLONE_SIGHAND",
+        "CLONE_THREAD",
+    ];
 
     /// Build a successful syscall made by a process
     fn proc_syscall(pid: pid_t, name: &str, args: Vec<Expression>, ret_val: i64) -> Syscall {
@@ -802,6 +820,118 @@ x86_Thread_features_locked:
     }
 
     #[test]
+    fn reused_pid_calls_before_creation() {
+        // The calls a vfork child makes before its creation line are held, even when an exited process had its PID
+        assert_eq!(
+            item_actions([
+                call_item(path_syscall(1000, "chdir", "/a")),
+                call_item(proc_syscall(1000, "fork", vec![], 2000)),
+                TraceItem::Process(ProcessEvent::Exit { pid: 2000 }),
+                call_item(path_syscall(2000, "chdir", "sub")),
+                call_item(proc_syscall(1000, "vfork", vec![], 2000)),
+                call_item(path_syscall(2000, "mkdir", "new")),
+            ]),
+            vec![
+                ProgramAction::Read("/a".into()),
+                ProgramAction::Read("/a/sub".into()),
+                ProgramAction::Create("/a/sub/new".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn exit_before_creation() {
+        // A process exit printed before its creation line applies after the process's earlier calls
+        assert_eq!(
+            item_actions([
+                call_item(path_syscall(1000, "chdir", "/a")),
+                call_item(path_syscall(2000, "chdir", "first")),
+                TraceItem::Process(ProcessEvent::Exit { pid: 2000 }),
+                call_item(proc_syscall(1000, "fork", vec![], 2000)),
+                call_item(path_syscall(2000, "chdir", "second")),
+                call_item(proc_syscall(1000, "vfork", vec![], 2000)),
+                call_item(path_syscall(2000, "mkdir", "new")),
+            ]),
+            vec![
+                ProgramAction::Read("/a".into()),
+                ProgramAction::Read("/a/first".into()),
+                ProgramAction::Read("/a/second".into()),
+                ProgramAction::Create("/a/second/new".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn reused_exec_tid_calls_before_creation() {
+        // The calls a vfork child makes before its creation line are held, even when a thread that executed a program
+        // had its ID
+        assert_eq!(
+            item_actions([
+                call_item(path_syscall(1000, "chdir", "/a")),
+                call_item(clone3(1000, 1001, THREAD_FLAGS)),
+                TraceItem::Process(ProcessEvent::Superseded {
+                    leader_pid: 1000,
+                    exec_tid: 1001
+                }),
+                call_item(path_syscall(1001, "chdir", "sub")),
+                call_item(proc_syscall(1000, "vfork", vec![], 1001)),
+                call_item(path_syscall(1001, "mkdir", "new")),
+            ]),
+            vec![
+                ProgramAction::Read("/a".into()),
+                ProgramAction::Read("/a/sub".into()),
+                ProgramAction::Create("/a/sub/new".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_after_last_known_exit() {
+        // Once every known process exited, the calls of a process of unknown creation are still held
+        assert_eq!(
+            item_actions([
+                call_item(path_syscall(1000, "chdir", "/a")),
+                call_item(path_syscall(2000, "chdir", "/b")),
+                TraceItem::Process(ProcessEvent::Exit { pid: 1000 }),
+                call_item(path_syscall(2000, "mkdir", "new")),
+            ]),
+            vec![
+                ProgramAction::Read("/a".into()),
+                ProgramAction::Read("/b".into()),
+                ProgramAction::Create("/b/new".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn thread_exec_dirs() {
+        // A thread with its own directories executes a program, which goes on with them under its leader's PID
+        assert_eq!(
+            item_actions([
+                call_item(path_syscall(1000, "chdir", "/a")),
+                call_item(clone3(1000, 1001, THREAD_FLAGS)),
+                call_item(proc_syscall(
+                    1001,
+                    "unshare",
+                    vec![named_symbol("CLONE_FS")],
+                    0
+                )),
+                call_item(path_syscall(1001, "chdir", "sub")),
+                TraceItem::Process(ProcessEvent::Superseded {
+                    leader_pid: 1000,
+                    exec_tid: 1001
+                }),
+                call_item(path_syscall(1000, "mkdir", "new")),
+            ]),
+            vec![
+                ProgramAction::Read("/a".into()),
+                ProgramAction::Read("/a/sub".into()),
+                ProgramAction::Create("/a/sub/new".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn calls_of_unknown_creation() {
         // The calls of a process whose creation the trace never shows are summarized last
         assert_eq!(
@@ -821,7 +951,7 @@ x86_Thread_features_locked:
     #[test]
     fn held_calls_limit() {
         // Past the limit, the calls held for processes of unknown creation are summarized at once
-        let held = iter::repeat_with(|| path_syscall(2000, "mkdir", "x")).take(MAX_HELD_CALLS + 1);
+        let held = iter::repeat_with(|| path_syscall(2000, "mkdir", "x")).take(MAX_HELD_ITEMS + 1);
         assert_eq!(
             actions(
                 iter::once(path_syscall(1000, "chdir", "/a"))

@@ -40,8 +40,8 @@ impl SyscallHandler for RenameHandler {
 
         let dirs = state.dirs.get(sc.pid);
         let (Some(mut path_src), Some(mut path_dst)) = (
-            resolve_path(path_src, relfd_src, dirs),
-            resolve_path(path_dst, relfd_dst, dirs),
+            resolve_path(path_src, relfd_src, &dirs),
+            resolve_path(path_dst, relfd_dst, &dirs),
         ) else {
             return Ok(());
         };
@@ -167,7 +167,7 @@ mod tests {
     use crate::{
         strace::{
             BufferExpression, BufferType, Expression, IntegerExpression, IntegerExpressionValue,
-            NamedSymbol, SyscallItem,
+            NamedSymbol, TraceItem,
         },
         summarize::{
             handlers::tests::{
@@ -255,7 +255,7 @@ mod tests {
 
         let temp_dir_src = tempfile::tempdir().unwrap();
         let temp_dir_dst = tempfile::tempdir().unwrap();
-        let syscalls = [Ok(SyscallItem::Complete(Box::new(Syscall {
+        let syscalls = [Ok(TraceItem::Complete(Box::new(Syscall {
             pid: 1068781,
             rel_ts: 0.000083,
             name: "renameat".into(),

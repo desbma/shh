@@ -229,7 +229,7 @@ fn handle_sockaddr(
             type_: BufferType::Unknown,
         })) = addr_struct.get("sun_path")
         && let dirs = state.dirs.get(sc.pid)
-        && let Some(mut path) = resolve_path(Path::new(OsStr::from_bytes(b)), None, dirs)
+        && let Some(mut path) = resolve_path(Path::new(OsStr::from_bytes(b)), None, &dirs)
     {
         // A bind creates its last component, other calls look up the socket it names
         let bind = sc.name == "bind";
@@ -366,7 +366,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        strace::SyscallItem,
+        strace::TraceItem,
         summarize::{
             handlers::tests::{
                 bind_inet_action, buf_expr, fd_expr, int_literal, macro_expr, make_bind_inet,
@@ -873,7 +873,7 @@ mod tests {
         let names = calls.iter().map(|sc| sc.name.clone()).collect();
         let syscalls = calls
             .into_iter()
-            .map(|sc| Ok(SyscallItem::Complete(Box::new(sc))));
+            .map(|sc| Ok(TraceItem::Complete(Box::new(sc))));
         assert_eq!(
             summarize(syscalls, program_state()).unwrap(),
             [activities, vec![ProgramAction::Syscalls(names)]].concat()
@@ -1521,7 +1521,7 @@ mod tests {
                 3,
             );
             socket.ret_val.as_mut().unwrap().metadata = Some(b"socket:[7]".to_vec());
-            let syscalls = [socket, read(sock())].map(|sc| Ok(SyscallItem::Complete(Box::new(sc))));
+            let syscalls = [socket, read(sock())].map(|sc| Ok(TraceItem::Complete(Box::new(sc))));
             assert_eq!(
                 summarize(syscalls, ProgramState::new("/", bindv6only)).unwrap(),
                 [

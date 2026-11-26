@@ -20,7 +20,7 @@ use super::ParseLineResult;
 use crate::strace::{
     BufferExpression, BufferType, Expression, IntegerExpression, IntegerExpressionValue,
     NamedSymbol, Syscall,
-    parser::{ParsedSyscall, SyscallEnd, SyscallStart},
+    parser::{ParsedLine, ProcessEvent, SyscallEnd, SyscallStart},
 };
 
 macro_rules! dbg_parser_entry {
@@ -43,7 +43,7 @@ pub(crate) fn parse_line(
     match parse_syscall_line(line, names_complete).map(|s| s.1) {
         Err(nom::Err::Incomplete(_) | nom::Err::Error(_)) => Ok(ParseLineResult::Ignored),
         Err(nom::Err::Failure(e)) => Err(anyhow::anyhow!("{e}")),
-        Ok(res) => Ok(res),
+        Ok(parsed) => Ok(ParseLineResult::Parsed(parsed)),
     }
 }
 
@@ -53,11 +53,34 @@ pub(crate) fn parse_line(
 fn parse_syscall_line<'a>(
     i: &'a str,
     names_complete: &HashSet<&str>,
-) -> IResult<&'a str, ParseLineResult> {
+) -> IResult<&'a str, ParsedLine> {
     // Parse common prefix (pid + timestamp)
-    let (i, (pid, rel_ts)) = (parse_pid, parse_rel_ts).parse(i)?;
+    let (i, (pid, rel_ts)) = (terminated(parse_pid, space1), parse_rel_ts).parse(i)?;
 
     alt((
+        // Process event
+        delimited(
+            tag("+++ "),
+            alt((
+                map(
+                    alt((
+                        preceded(tag("exited with "), digit1),
+                        preceded(tag("killed by "), take_until(" +++")),
+                    )),
+                    |_| ParsedLine::Process(ProcessEvent::Exit { pid }),
+                ),
+                map(
+                    preceded(tag("superseded by execve in pid "), parse_pid),
+                    |exec_tid| {
+                        ParsedLine::Process(ProcessEvent::Superseded {
+                            leader_pid: pid,
+                            exec_tid,
+                        })
+                    },
+                ),
+            )),
+            tag(" +++"),
+        ),
         // Finished syscall
         map(
             (
@@ -66,17 +89,17 @@ fn parse_syscall_line<'a>(
             ),
             |(name, ret_val)| {
                 if names_complete.contains(name) {
-                    ParseLineResult::Parsed(ParsedSyscall::SyscallEnd(SyscallEnd {
+                    ParsedLine::SyscallEnd(SyscallEnd {
                         pid,
                         rel_ts,
                         name: name.into(),
                         ret_val,
-                    }))
+                    })
                 } else {
-                    ParseLineResult::Parsed(ParsedSyscall::Name {
+                    ParsedLine::Name {
                         name: name.into(),
                         ret_val,
-                    })
+                    }
                 }
             },
         ),
@@ -88,13 +111,13 @@ fn parse_syscall_line<'a>(
                 parse_ret_val,
             ),
             |(name, args, ret_val)| {
-                ParseLineResult::Parsed(ParsedSyscall::Syscall(Syscall {
+                ParsedLine::Syscall(Syscall {
                     pid,
                     rel_ts,
                     name: name.into(),
                     args,
                     ret_val,
-                }))
+                })
             },
         ),
         // Unfinished syscall
@@ -104,12 +127,12 @@ fn parse_syscall_line<'a>(
                 parse_args_incomplete,
             ),
             |(name, args)| {
-                ParseLineResult::Parsed(ParsedSyscall::SyscallStart(SyscallStart {
+                ParsedLine::SyscallStart(SyscallStart {
                     pid,
                     rel_ts,
                     name: name.into(),
                     args,
-                }))
+                })
             },
         ),
         // Unhandled syscall
@@ -119,11 +142,9 @@ fn parse_syscall_line<'a>(
                 skip_args,
                 parse_ret_val,
             ),
-            |(name, (), ret_val)| {
-                ParseLineResult::Parsed(ParsedSyscall::Name {
-                    name: name.into(),
-                    ret_val,
-                })
+            |(name, (), ret_val)| ParsedLine::Name {
+                name: name.into(),
+                ret_val,
             },
         ),
     ))
@@ -134,7 +155,7 @@ fn parse_syscall_line<'a>(
 #[function_name::named]
 fn parse_pid(i: &str) -> IResult<&str, pid_t> {
     dbg_parser_entry!(i);
-    terminated(map_res(digit1, str::parse), space1)
+    map_res(digit1, str::parse)
         .parse(i)
         .inspect(|r| dbg_parser_success!(r))
 }

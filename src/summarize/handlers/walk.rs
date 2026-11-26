@@ -11,7 +11,7 @@ use path_clean::PathClean as _;
 
 use crate::{
     strace::Expression,
-    summarize::{action::ProgramAction, dirs::ProcessDirs},
+    summarize::{ProcessDirs, action::ProgramAction},
 };
 
 /// Get the directory a relative path is looked up from

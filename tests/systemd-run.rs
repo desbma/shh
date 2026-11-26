@@ -1942,6 +1942,13 @@ else:
     }
 
     #[test]
+    fn systemd_run_chdir_thread_exec() {
+        // Make a relative directory from a program executed by a thread that changed its working directory
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        profile_and_run(&path_syscall_cmd("chdir-thread-exec", dir.path()), false);
+    }
+
+    #[test]
     fn systemd_run_chdir_vfork() {
         // Make a relative directory from a vfork child that changed its working directory
         let dir = tempfile::tempdir_in("/var/lib").unwrap();

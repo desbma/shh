@@ -215,7 +215,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{
-        strace::{IntegerExpression, IntegerExpressionValue, NamedSymbol, SyscallItem},
+        strace::{IntegerExpression, IntegerExpressionValue, NamedSymbol, TraceItem},
         summarize::{
             ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramState,
             SocketFamily, SocketType, program_state, summarize, syscall_map::SYSCALL_MAP,
@@ -354,23 +354,30 @@ pub(crate) mod tests {
         sc
     }
 
-    pub(crate) fn syscall(name: &str, args: Vec<Expression>) -> SyscallItem {
-        SyscallItem::Complete(Box::new(make_syscall(name, args, 0)))
+    pub(crate) fn syscall(name: &str, args: Vec<Expression>) -> TraceItem {
+        TraceItem::Complete(Box::new(make_syscall(name, args, 0)))
     }
 
     pub(crate) fn summarize_syscall(sc: Syscall) -> Vec<ProgramAction> {
-        let item = SyscallItem::Complete(Box::new(sc));
+        let item = TraceItem::Complete(Box::new(sc));
         summarize([Ok(item)], program_state()).unwrap()
     }
 
     /// Summarize calls into their actions, without the syscall names
     pub(crate) fn actions(syscalls: impl IntoIterator<Item = Syscall>) -> Vec<ProgramAction> {
-        let items = syscalls
-            .into_iter()
-            .map(|sc| Ok(SyscallItem::Complete(Box::new(sc))));
-        let mut actions = summarize(items, program_state()).unwrap();
+        item_actions(syscalls.into_iter().map(call_item))
+    }
+
+    /// Summarize calls and process events into their actions, without the syscall names
+    pub(crate) fn item_actions(items: impl IntoIterator<Item = TraceItem>) -> Vec<ProgramAction> {
+        let mut actions = summarize(items.into_iter().map(Ok), program_state()).unwrap();
         actions.retain(|a| !matches!(a, ProgramAction::Syscalls(_)));
         actions
+    }
+
+    /// Wrap a fully parsed call as a parser item
+    pub(crate) fn call_item(sc: Syscall) -> TraceItem {
+        TraceItem::Complete(Box::new(sc))
     }
 
     /// Summarize a call with its registered handler, without holding it
