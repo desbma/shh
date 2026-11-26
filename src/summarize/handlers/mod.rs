@@ -101,13 +101,12 @@ pub(crate) use path::{
     QuotactlHandler,
 };
 pub(crate) use process::{
-    ChdirHandler, Clone3Handler, ExecHandler, ForkHandler, KillHandler, PidfdSendSignalHandler,
-    SetSchedulerHandler, UnshareHandler,
+    ChdirHandler, ExecHandler, KillHandler, PidfdSendSignalHandler, SetSchedulerHandler,
+    SpawnHandler, UnshareHandler,
 };
 pub(crate) use sockaddr::{NetworkHandler, SockaddrArg};
 pub(crate) use socket::{DupHandler, DupQualifier, SetsockoptHandler, SocketHandler};
 pub(crate) use timer::{EpollCtlHandler, TimerHandler};
-use walk::resolve_path;
 pub(crate) use walk::{PathWalk, traverse_path_within};
 
 /// Trait for handling a syscall and producing summary actions
@@ -143,34 +142,6 @@ impl ExtractArg for Option<usize> {
 
     fn extract<'a>(&self, sc: &'a Syscall) -> Result<Option<&'a Expression>, HandlerError> {
         self.map(|i| i.extract(sc)).transpose()
-    }
-}
-
-impl ExtractArg for FdOrPath<usize> {
-    type Output<'a> = FdOrPath<&'a Expression>;
-
-    fn extract<'a>(&self, sc: &'a Syscall) -> Result<FdOrPath<&'a Expression>, HandlerError> {
-        match self {
-            FdOrPath::Fd(i) => Ok(FdOrPath::Fd(i.extract(sc)?)),
-            FdOrPath::Path(i) => Ok(FdOrPath::Path(i.extract(sc)?)),
-        }
-    }
-}
-
-#[derive(Debug)]
-#[cfg_attr(test, derive(Eq, PartialEq))]
-pub(crate) enum FdOrPath<T> {
-    Fd(T),
-    Path(T),
-}
-
-impl FdOrPath<&Expression> {
-    /// Resolve an fd-or-path reference to an optional absolute path
-    fn resolve(self, cur_dir: &Path) -> Result<Option<PathBuf>, HandlerError> {
-        match self {
-            FdOrPath::Fd(fd) => Ok(resolve_path(Path::new(""), Some(fd), cur_dir)),
-            FdOrPath::Path(path) => Ok(resolve_path(path_arg(path)?, None, cur_dir)),
-        }
     }
 }
 
@@ -419,78 +390,5 @@ pub(crate) mod tests {
         let result: Result<Option<&Expression>, _> = idx.extract(&sc);
         assert!(result.is_ok());
         assert!(result.unwrap().is_some());
-    }
-
-    #[test]
-    fn extract_arg_fd_or_path_fd() {
-        let sc = make_syscall("test", vec![int_literal(42)], 0);
-        let fd_or_path: FdOrPath<usize> = FdOrPath::Fd(0);
-        let result: Result<FdOrPath<&Expression>, _> = fd_or_path.extract(&sc);
-        assert_eq!(result.unwrap(), FdOrPath::Fd(&int_literal(42)));
-    }
-
-    #[test]
-    fn extract_arg_fd_or_path_path() {
-        let sc = make_syscall("test", vec![buf_expr(b"/tmp")], 0);
-        let fd_or_path: FdOrPath<usize> = FdOrPath::Path(0);
-        let result: Result<FdOrPath<&Expression>, _> = fd_or_path.extract(&sc);
-        assert_eq!(result.unwrap(), FdOrPath::Path(&buf_expr(b"/tmp")));
-    }
-
-    // chdir("/tmp")
-    #[test]
-    fn resolve_chdir_absolute() {
-        let path = FdOrPath::Path(&buf_expr(b"/tmp"));
-        assert_eq!(
-            path.resolve(Path::new("/")).unwrap(),
-            Some(PathBuf::from("/tmp"))
-        );
-    }
-
-    // chdir("subdir")
-    #[test]
-    fn resolve_chdir_relative() {
-        let path = FdOrPath::Path(&buf_expr(b"subdir"));
-        assert_eq!(
-            path.resolve(Path::new("/home/user")).unwrap(),
-            Some(PathBuf::from("/home/user/subdir"))
-        );
-    }
-
-    // fchdir(3) with fd metadata pointing to /var/log
-    #[test]
-    fn resolve_fchdir() {
-        let fd = fd_expr(3, "/var/log");
-        let path = FdOrPath::Fd(&fd);
-        assert_eq!(
-            path.resolve(Path::new("/")).unwrap(),
-            Some(PathBuf::from("/var/log"))
-        );
-    }
-
-    // A pathname shaped like a pseudo file (eg pipe:[12345]) is a relative path
-    #[test]
-    fn resolve_pseudo_file_name() {
-        let path = FdOrPath::Path(&buf_expr(b"pipe:[12345]"));
-        assert_eq!(
-            path.resolve(Path::new("/")).unwrap(),
-            Some(PathBuf::from("/pipe:[12345]"))
-        );
-    }
-
-    // Fd with pipe pseudo metadata returns None
-    #[test]
-    fn resolve_fd_pseudo_metadata() {
-        let fd = fd_expr(3, "pipe:[12345]");
-        let path = FdOrPath::Fd(&fd);
-        assert_eq!(path.resolve(Path::new("/")).unwrap(), None);
-    }
-
-    // Wrong expression type for Path variant returns error
-    #[test]
-    fn resolve_path_type_mismatch() {
-        let expr = int_literal(42);
-        let path = FdOrPath::Path(&expr);
-        assert!(path.resolve(Path::new("/")).is_err());
     }
 }

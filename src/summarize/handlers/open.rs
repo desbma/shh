@@ -1,10 +1,6 @@
 //! File opening and creation syscall handlers
 
-use std::{
-    ffi::OsStr,
-    os::unix::ffi::OsStrExt as _,
-    path::{Path, PathBuf},
-};
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _, path::PathBuf};
 
 use super::{
     ExtractArg as _, HandlerError, SyscallHandler, integer_arg,
@@ -83,19 +79,18 @@ impl SyscallHandler for OpenHandler {
         if in_root && path.is_absolute() {
             path = path.components().skip(1).collect();
         }
+        let dirs = state.dirs.get(sc.pid);
         let start = if path.is_absolute() {
-            Some(PathBuf::from("/"))
+            Some(dirs.root.clone())
         } else {
-            lookup_dir(relfd, state.cur_dir.as_ref())
+            lookup_dir(relfd, &dirs.cwd)
         };
-        let (Some(start), Some(mut path)) =
-            (start, resolve_path(&path, relfd, state.cur_dir.as_ref()))
-        else {
+        let (Some(start), Some(mut path)) = (start, resolve_path(&path, relfd, dirs)) else {
             return Ok(());
         };
         let walk = PathWalk {
             start: &start,
-            root: if in_root { &start } else { Path::new("/") },
+            root: if in_root { &start } else { &dirs.root },
             same_mount: resolve.is_some_and(|r| r.is_flag_set("RESOLVE_NO_XDEV")),
         };
 
@@ -164,6 +159,7 @@ mod tests {
         collections::HashMap,
         fs::{self, File},
         os::unix,
+        path::Path,
     };
 
     use nix::{sys::stat, unistd};

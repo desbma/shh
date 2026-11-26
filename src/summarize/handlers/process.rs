@@ -17,7 +17,7 @@ use nix::{
 };
 
 use super::{
-    ExtractArg as _, FdOrPath, HandlerError, SyscallHandler, integer_arg, path_arg, pidfd_pid,
+    ExtractArg as _, HandlerError, SyscallHandler, integer_arg, path_arg, pidfd_pid,
     walk::{resolve_path, traverse_path},
 };
 use crate::{
@@ -25,9 +25,11 @@ use crate::{
     summarize::{ProgramState, action::ProgramAction},
 };
 
-/// Handler for chdir-like syscalls
-pub(crate) struct ChdirHandler {
-    pub path: FdOrPath<usize>,
+/// Handler for syscalls setting the root or working directory of their process, by argument index
+pub(crate) enum ChdirHandler {
+    RootPath(usize),
+    WorkingPath(usize),
+    WorkingFd(usize),
 }
 
 impl SyscallHandler for ChdirHandler {
@@ -40,23 +42,34 @@ impl SyscallHandler for ChdirHandler {
         if !sc.is_successful() {
             return Ok(());
         }
-        let dir = self.path.extract(sc)?.resolve(state.cur_dir.as_ref())?;
+        let dirs = state.dirs.get(sc.pid);
+        let dir = match *self {
+            Self::RootPath(path) | Self::WorkingPath(path) => {
+                resolve_path(path_arg(path.extract(sc)?)?, None, dirs)
+            }
+            Self::WorkingFd(fd) => resolve_path(Path::new(""), Some(fd.extract(sc)?), dirs),
+        };
         if let Some(mut dir) = dir {
-            traverse_path(&mut dir, true, actions);
+            traverse_path(&mut dir, &dirs.root, true, actions);
             debug_assert!(dir.is_absolute());
             actions.push(ProgramAction::Read(dir.clone()));
-            state.cur_dir = dir;
+            let changed = state.dirs.get_mut(sc.pid);
+            match self {
+                Self::RootPath(_) => changed.root = dir,
+                Self::WorkingPath(_) | Self::WorkingFd(_) => changed.cwd = dir,
+            }
         }
         Ok(())
     }
 }
 
-/// Handler for clone/clone3 syscalls
-pub(crate) struct Clone3Handler {
-    pub args: usize,
+/// Handler for syscalls creating a process or thread
+pub(crate) struct SpawnHandler {
+    /// Index of the clone arguments, absent for fork-like syscalls
+    pub clone_args: Option<usize>,
 }
 
-impl SyscallHandler for Clone3Handler {
+impl SyscallHandler for SpawnHandler {
     fn handle(
         &self,
         sc: &Syscall,
@@ -73,39 +86,21 @@ impl SyscallHandler for Clone3Handler {
         let child_pid = TryInto::<pid_t>::try_into(child_pid)
             .map_err(|_| err_value!(child_pid, i64 => pid_t))?;
 
-        let clone_args = self.args.extract(sc)?;
-        let members = unpack_expr!(clone_args, Expression::Struct(members) => members);
-        let flags_expr = unpack_struct_member!(members, "flags");
-        let flags = integer_arg(flags_expr)?;
-        let share_fd_table = flags.is_flag_set("CLONE_FILES");
+        let (share_fd_table, share_dirs) = if let Some(clone_args) = self.clone_args.extract(sc)? {
+            let members = unpack_expr!(clone_args, Expression::Struct(members) => members);
+            let flags = integer_arg(unpack_struct_member!(members, "flags"))?;
+            (
+                flags.is_flag_set("CLONE_FILES"),
+                flags.is_flag_set("CLONE_FS"),
+            )
+        } else {
+            (false, false)
+        };
         state
             .proc_fd
             .add_child_proc(sc.pid, child_pid, share_fd_table);
-        Ok(())
-    }
-}
-
-/// Handler for fork/vfork syscalls
-pub(crate) struct ForkHandler;
-
-impl SyscallHandler for ForkHandler {
-    fn handle(
-        &self,
-        sc: &Syscall,
-        _actions: &mut Vec<ProgramAction>,
-        state: &mut ProgramState,
-    ) -> Result<(), HandlerError> {
-        let child_pid = match &sc.ret_val {
-            Some(rv) => rv.value().ok_or_else(|| err_value!(sc.ret_val, i64))?,
-            None => return Ok(()),
-        };
-        if child_pid <= 0 {
-            return Ok(());
-        }
-        let child_pid = TryInto::<pid_t>::try_into(child_pid)
-            .map_err(|_| err_value!(child_pid, i64 => pid_t))?;
-
-        state.proc_fd.add_child_proc(sc.pid, child_pid, false);
+        state.dirs.add_child_proc(sc.pid, child_pid, share_dirs);
+        state.spawned = Some(child_pid);
         Ok(())
     }
 }
@@ -129,6 +124,10 @@ impl SyscallHandler for UnshareHandler {
         if flags.is_flag_set("CLONE_FILES") {
             state.proc_fd.split_fd_table(sc.pid);
         }
+        // Unsharing the mount or user namespace also unshares the root and working directories
+        if flags.is_any_flag_set(&["CLONE_FS", "CLONE_NEWNS", "CLONE_NEWUSER"]) {
+            state.dirs.split(sc.pid);
+        }
         Ok(())
     }
 }
@@ -149,12 +148,14 @@ impl SyscallHandler for ExecHandler {
         let relfd = self.relfd.extract(sc)?;
         let path_expr = self.path.extract(sc)?;
 
-        let mut next_path = resolve_path(path_arg(path_expr)?, relfd, state.cur_dir.as_ref());
+        let dirs = state.dirs.get(sc.pid);
+        let mut next_path = resolve_path(path_arg(path_expr)?, relfd, dirs);
         while let Some(mut cur_path) = next_path {
-            traverse_path(&mut cur_path, true, actions);
+            traverse_path(&mut cur_path, &dirs.root, true, actions);
             actions.push(ProgramAction::Exec(cur_path.clone()));
-            next_path =
-                read_elf_interpreter(&cur_path).or_else(|| read_shebang_interpreter(&cur_path));
+            next_path = read_elf_interpreter(&cur_path)
+                .or_else(|| read_shebang_interpreter(&cur_path))
+                .and_then(|interpreter| resolve_path(&interpreter, None, dirs));
         }
         Ok(())
     }
@@ -347,16 +348,57 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::HashMap,
+        iter,
+        os::unix::{self, ffi::OsStrExt as _},
+    };
+
     use super::*;
-    use crate::summarize::{
-        handlers::tests::{
-            buf_expr, fd_expr, int_literal, make_syscall, named_symbol, summarize_syscall,
+    use crate::{
+        strace::SyscallItem,
+        summarize::{
+            MAX_HELD_CALLS,
+            handlers::tests::{
+                binary_or_flags, buf_expr, fd_expr, int_literal, make_syscall, named_symbol,
+                summarize_syscall,
+            },
+            program_state, summarize,
         },
-        program_state,
     };
 
     /// Process ID above the kernel's `PID_MAX_LIMIT`, of no process
     const NO_SUCH_PID: i64 = 4_194_305;
+
+    /// Build a successful syscall made by a process
+    fn proc_syscall(pid: pid_t, name: &str, args: Vec<Expression>, ret_val: i64) -> SyscallItem {
+        let mut sc = make_syscall(name, args, ret_val);
+        sc.pid = pid;
+        SyscallItem::Complete(Box::new(sc))
+    }
+
+    /// Build a path syscall made by a process
+    fn path_syscall(pid: pid_t, name: &str, path: impl AsRef<[u8]>) -> SyscallItem {
+        proc_syscall(pid, name, vec![buf_expr(path.as_ref())], 0)
+    }
+
+    /// Build a `clone3` call creating a child process with the given flags
+    fn clone3(pid: pid_t, child_pid: pid_t, flags: &[&str]) -> SyscallItem {
+        let args = HashMap::from([("flags".to_owned(), binary_or_flags(flags))]);
+        proc_syscall(
+            pid,
+            "clone3",
+            vec![Expression::Struct(args)],
+            i64::from(child_pid),
+        )
+    }
+
+    /// Summarize syscalls into their actions, without the syscall names
+    fn actions(items: impl IntoIterator<Item = SyscallItem>) -> Vec<ProgramAction> {
+        let mut actions = summarize(items.into_iter().map(Ok), program_state()).unwrap();
+        actions.retain(|a| !matches!(a, ProgramAction::Syscalls(_)));
+        actions
+    }
 
     /// Build a successful syscall made by the test process
     fn own_syscall(name: &str, args: Vec<Expression>) -> Syscall {
@@ -472,24 +514,287 @@ x86_Thread_features_locked:
 
     #[test]
     fn chdir_handler_with_path() {
-        let handler = ChdirHandler {
-            path: FdOrPath::Path(0),
-        };
+        let handler = ChdirHandler::WorkingPath(0);
         let sc = make_syscall("chdir", vec![buf_expr(b"/tmp")], 0);
         let mut actions = vec![];
         let mut state = program_state();
 
         let result = handler.handle(&sc, &mut actions, &mut state);
         assert!(result.is_ok());
-        assert_eq!(state.cur_dir.to_str(), Some("/tmp"));
+        assert_eq!(state.dirs.get(1000).cwd.to_str(), Some("/tmp"));
         assert_eq!(actions, vec![ProgramAction::Read("/tmp".into())]);
+    }
+
+    // fchdir(3) with fd metadata pointing to /a
+    #[test]
+    fn fchdir_to_descriptor_path() {
+        assert_eq!(
+            actions([
+                proc_syscall(1000, "fchdir", vec![fd_expr(3, "/a")], 0),
+                path_syscall(1000, "mkdir", "rel"),
+            ]),
+            vec![
+                ProgramAction::Read("/a".into()),
+                ProgramAction::Create("/a/rel".into()),
+            ]
+        );
+    }
+
+    // Fd with pipe pseudo metadata leaves the working directory unchanged
+    #[test]
+    fn fchdir_to_pseudo_file() {
+        assert_eq!(
+            actions([
+                proc_syscall(1000, "fchdir", vec![fd_expr(3, "pipe:[12345]")], 0),
+                path_syscall(1000, "mkdir", "rel"),
+            ]),
+            vec![ProgramAction::Create("/rel".into())]
+        );
+    }
+
+    #[test]
+    fn chroot_resolves_absolute_paths() {
+        // The working directory set after a chroot is inside it too
+        assert_eq!(
+            actions([
+                path_syscall(1000, "chroot", "/jail"),
+                path_syscall(1000, "chdir", "/"),
+                path_syscall(1000, "mkdir", "/sub/new"),
+                path_syscall(1000, "mkdir", "rel"),
+            ]),
+            vec![
+                ProgramAction::Read("/jail".into()),
+                ProgramAction::Create("/jail/sub/new".into()),
+                ProgramAction::Create("/jail/rel".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn chroot_bounds_path_walks() {
+        // An absolute symlink target restarts from the root, and `..` stops at it
+        let jail = tempfile::tempdir().unwrap();
+        unix::fs::symlink("/target", jail.path().join("link")).unwrap();
+        assert_eq!(
+            actions([
+                path_syscall(1000, "chroot", jail.path().as_os_str().as_bytes()),
+                path_syscall(1000, "stat", "/link"),
+                path_syscall(1000, "stat", "/../file"),
+            ]),
+            vec![
+                ProgramAction::Read(jail.path().to_owned()),
+                ProgramAction::Read(jail.path().join("link")),
+                ProgramAction::Read(jail.path().join("target")),
+                ProgramAction::Read(jail.path().join("file")),
+            ]
+        );
+    }
+
+    #[test]
+    fn chroot_bounds_open_walks() {
+        // An open walks absolute symlink targets from the process root, whatever path its returned descriptor has
+        let jail = tempfile::tempdir().unwrap();
+        File::create(jail.path().join("target")).unwrap();
+        unix::fs::symlink("/alias", jail.path().join("link")).unwrap();
+        unix::fs::symlink("target", jail.path().join("alias")).unwrap();
+        let mut open = make_syscall(
+            "open",
+            vec![buf_expr(b"/link"), binary_or_flags(&["O_RDONLY"])],
+            3,
+        );
+        open.ret_val = Some(IntegerExpression {
+            value: IntegerExpressionValue::Literal(3),
+            metadata: Some(jail.path().join("target").as_os_str().as_bytes().to_vec()),
+        });
+        assert_eq!(
+            actions([
+                path_syscall(1000, "chroot", jail.path().as_os_str().as_bytes()),
+                SyscallItem::Complete(Box::new(open)),
+            ]),
+            vec![
+                ProgramAction::Read(jail.path().to_owned()),
+                ProgramAction::Read(jail.path().join("link")),
+                ProgramAction::Read(jail.path().join("alias")),
+                ProgramAction::Read(jail.path().join("target")),
+            ]
+        );
+    }
+
+    #[test]
+    fn chroot_resolves_interpreters() {
+        let jail = tempfile::tempdir().unwrap();
+        fs::write(jail.path().join("script"), "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            actions([
+                path_syscall(1000, "chroot", jail.path().as_os_str().as_bytes()),
+                path_syscall(1000, "execve", "/script"),
+            ]),
+            vec![
+                ProgramAction::Read(jail.path().to_owned()),
+                ProgramAction::Exec(jail.path().join("script")),
+                ProgramAction::Exec(jail.path().join("bin/sh")),
+            ]
+        );
+    }
+
+    #[test]
+    fn chroot_keeps_descriptor_paths() {
+        assert_eq!(
+            actions([
+                path_syscall(1000, "chroot", "/jail"),
+                proc_syscall(1000, "fstat", vec![fd_expr(3, "/etc/hosts")], 0),
+            ]),
+            vec![
+                ProgramAction::Read("/jail".into()),
+                ProgramAction::Read("/etc/hosts".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn child_dirs_copied() {
+        // Each process changes its own directories after a fork
+        assert_eq!(
+            actions([
+                path_syscall(1000, "chdir", "/a"),
+                proc_syscall(1000, "fork", vec![], 2000),
+                path_syscall(2000, "chdir", "/"),
+                path_syscall(2000, "chroot", "/jail"),
+                path_syscall(1000, "mkdir", "rel"),
+                path_syscall(1000, "mkdir", "/abs"),
+            ]),
+            vec![
+                ProgramAction::Read("/a".into()),
+                ProgramAction::Read("/".into()),
+                ProgramAction::Read("/jail".into()),
+                ProgramAction::Create("/a/rel".into()),
+                ProgramAction::Create("/abs".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn child_root_inherited() {
+        // A child keeps the root of its parent, copied at a fork or at an unshare
+        assert_eq!(
+            actions([
+                path_syscall(1000, "chroot", "/jail"),
+                proc_syscall(1000, "fork", vec![], 2000),
+                clone3(1000, 3000, &["CLONE_FS"]),
+                proc_syscall(3000, "unshare", vec![named_symbol("CLONE_FS")], 0),
+                path_syscall(2000, "mkdir", "/a"),
+                path_syscall(3000, "mkdir", "/b"),
+            ]),
+            vec![
+                ProgramAction::Read("/jail".into()),
+                ProgramAction::Create("/jail/a".into()),
+                ProgramAction::Create("/jail/b".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn clone_fs_dirs_shared() {
+        // A child created with `CLONE_FS` changes the directories of its parent
+        assert_eq!(
+            actions([
+                path_syscall(1000, "chdir", "/a"),
+                clone3(
+                    1000,
+                    2000,
+                    &["CLONE_VM", "CLONE_FS", "CLONE_SIGHAND", "CLONE_THREAD"],
+                ),
+                path_syscall(2000, "chdir", "/b"),
+                path_syscall(2000, "chroot", "/jail"),
+                path_syscall(1000, "mkdir", "rel"),
+                path_syscall(1000, "mkdir", "/abs"),
+            ]),
+            vec![
+                ProgramAction::Read("/a".into()),
+                ProgramAction::Read("/b".into()),
+                ProgramAction::Read("/jail".into()),
+                ProgramAction::Create("/b/rel".into()),
+                ProgramAction::Create("/jail/abs".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unshare_splits_dirs() {
+        for flag in ["CLONE_FS", "CLONE_NEWNS", "CLONE_NEWUSER"] {
+            assert_eq!(
+                actions([
+                    path_syscall(1000, "chdir", "/a"),
+                    clone3(1000, 2000, &["CLONE_FS"]),
+                    proc_syscall(2000, "unshare", vec![named_symbol(flag)], 0),
+                    path_syscall(2000, "chdir", "/b"),
+                    path_syscall(1000, "mkdir", "rel"),
+                ]),
+                vec![
+                    ProgramAction::Read("/a".into()),
+                    ProgramAction::Read("/b".into()),
+                    ProgramAction::Create("/a/rel".into()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn child_calls_before_creation() {
+        // The calls a vfork child makes before it executes come before the parent's `vfork` line
+        assert_eq!(
+            actions([
+                path_syscall(1000, "chdir", "/a"),
+                path_syscall(2000, "chdir", "sub"),
+                proc_syscall(1000, "vfork", vec![], 2000),
+                path_syscall(2000, "mkdir", "new"),
+            ]),
+            vec![
+                ProgramAction::Read("/a".into()),
+                ProgramAction::Read("/a/sub".into()),
+                ProgramAction::Create("/a/sub/new".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_of_unknown_creation() {
+        // The calls of a process whose creation the trace never shows are summarized last
+        assert_eq!(
+            actions([
+                path_syscall(1000, "chdir", "/a"),
+                path_syscall(2000, "mkdir", "x"),
+                path_syscall(1000, "mkdir", "y"),
+            ]),
+            vec![
+                ProgramAction::Read("/a".into()),
+                ProgramAction::Create("/a/y".into()),
+                ProgramAction::Create("/x".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn held_calls_limit() {
+        // Past the limit, the calls held for processes of unknown creation are summarized at once
+        let held = iter::repeat_with(|| path_syscall(2000, "mkdir", "x")).take(MAX_HELD_CALLS + 1);
+        assert_eq!(
+            actions(
+                iter::once(path_syscall(1000, "chdir", "/a"))
+                    .chain(held)
+                    .chain([path_syscall(1000, "mkdir", "y")])
+            ),
+            vec![
+                ProgramAction::Read("/a".into()),
+                ProgramAction::Create("/x".into()),
+                ProgramAction::Create("/a/y".into()),
+            ]
+        );
     }
 
     #[test]
     fn chdir_handler_wrong_arg_type() {
-        let handler = ChdirHandler {
-            path: FdOrPath::Path(0),
-        };
+        let handler = ChdirHandler::WorkingPath(0);
         let sc = make_syscall("chdir", vec![int_literal(42)], 0);
         let mut actions = vec![];
         let mut state = program_state();
@@ -504,9 +809,7 @@ x86_Thread_features_locked:
 
     #[test]
     fn chdir_handler_missing_arg() {
-        let handler = ChdirHandler {
-            path: FdOrPath::Path(0),
-        };
+        let handler = ChdirHandler::WorkingPath(0);
         let sc = make_syscall("chdir", vec![], 0);
         let mut actions = vec![];
         let mut state = program_state();

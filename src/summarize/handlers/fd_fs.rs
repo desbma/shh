@@ -1,30 +1,17 @@
 //! Syscall handlers acting on the filesystem entry a descriptor refers to
 
-use std::{
-    ffi::OsStr,
-    os::unix::ffi::OsStrExt as _,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-use super::{
-    ExtractArg as _, HandlerError, SyscallHandler, integer_arg,
-    walk::{is_fd_pseudo_path, resolve_path, traverse_path},
-};
+use super::{ExtractArg as _, HandlerError, SyscallHandler, integer_arg, walk::fd_metadata_path};
 use crate::{
     strace::{Expression, Syscall},
     summarize::{ProgramState, action::ProgramAction},
 };
 
-/// Push the actions to reach the path of a file descriptor, and return that path
-pub(super) fn fd_path(
-    fd: &Expression,
-    actions: &mut Vec<ProgramAction>,
-    cur_dir: &Path,
-) -> Option<PathBuf> {
-    let metadata = fd.metadata().filter(|m| !is_fd_pseudo_path(m))?;
-    let mut path = resolve_path(Path::new(OsStr::from_bytes(metadata)), None, cur_dir)?;
-    traverse_path(&mut path, true, actions);
-    Some(path)
+/// Get the path of a file descriptor
+pub(super) fn fd_path(fd: &Expression) -> Option<PathBuf> {
+    // A descriptor path is absolute from the host root, whatever the process root
+    fd_metadata_path(fd.metadata()?).map(Path::to_path_buf)
 }
 
 /// Handler for stat-like syscalls operating on file descriptors
@@ -37,9 +24,9 @@ impl SyscallHandler for StatFdHandler {
         &self,
         sc: &Syscall,
         actions: &mut Vec<ProgramAction>,
-        state: &mut ProgramState,
+        _state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
-        if let Some(path) = fd_path(self.fd.extract(sc)?, actions, &state.cur_dir) {
+        if let Some(path) = fd_path(self.fd.extract(sc)?) {
             actions.push(ProgramAction::Read(path));
         }
         Ok(())
@@ -56,9 +43,9 @@ impl SyscallHandler for FdSetAttributesHandler {
         &self,
         sc: &Syscall,
         actions: &mut Vec<ProgramAction>,
-        state: &mut ProgramState,
+        _state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
-        if let Some(path) = fd_path(self.fd.extract(sc)?, actions, &state.cur_dir) {
+        if let Some(path) = fd_path(self.fd.extract(sc)?) {
             actions.push(ProgramAction::SetAttributes(path));
         }
         Ok(())
@@ -76,7 +63,7 @@ impl SyscallHandler for IoctlHandler {
         &self,
         sc: &Syscall,
         actions: &mut Vec<ProgramAction>,
-        state: &mut ProgramState,
+        _state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
         /// Requests changing the attributes of the file of the descriptor
         const SET_ATTRIBUTES_REQUESTS: [&str; 7] = [
@@ -145,7 +132,7 @@ impl SyscallHandler for IoctlHandler {
             actions.push(ProgramAction::ControlVirtualConsole);
         }
         if request.is_any_flag_set(&SET_ATTRIBUTES_REQUESTS)
-            && let Some(path) = fd_path(self.fd.extract(sc)?, actions, &state.cur_dir)
+            && let Some(path) = fd_path(self.fd.extract(sc)?)
         {
             actions.push(ProgramAction::SetAttributes(path));
         }
@@ -156,7 +143,7 @@ impl SyscallHandler for IoctlHandler {
 #[expect(clippy::unreadable_literal)]
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, os::unix};
 
     use super::*;
     use crate::{
@@ -204,6 +191,8 @@ mod tests {
                 r#"UNIX-STREAM:[4913849->4913848,"\x2f\x74\x6d\x70\x2f\x73"]"#,
             ),
             fd_expr(3, "L2TP/IP:[4951101]"),
+            fd_expr(3, "anon_inode:[eventfd]"),
+            fd_expr(3, "pid:24996"),
         ] {
             let sc = make_syscall("fstat", vec![fd], 0);
             let mut actions = vec![];
@@ -213,6 +202,21 @@ mod tests {
             assert!(result.is_ok());
             assert!(actions.is_empty());
         }
+    }
+
+    #[test]
+    fn stat_fd_handler_symlink() {
+        // A descriptor opened on a symlink without following it designates the symlink
+        let temp_dir = tempfile::tempdir().unwrap();
+        let link = temp_dir.path().join("link");
+        unix::fs::symlink("target", &link).unwrap();
+        assert_eq!(
+            summarize_syscall(make_syscall("fstat", vec![fd_expr(3, &link)], 0)),
+            vec![
+                ProgramAction::Read(link),
+                ProgramAction::Syscalls(["fstat".into()].into()),
+            ]
+        );
     }
 
     #[test]

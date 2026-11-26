@@ -5,6 +5,7 @@ import errno
 import os
 import select
 import struct
+import subprocess
 import sys
 
 EVENT_TIMEOUT_S = 5
@@ -75,8 +76,27 @@ match kind:
         check(libc.syscall(SYS_access, p, os.W_OK))
     case "chdir":
         os.chdir(path)
+    case "chdir-fork":
+        # A child changes its own working directory, then the parent makes a directory relative to its own
+        os.chdir(path)
+        if (pid := os.fork()) == 0:
+            os.chdir("/")
+            os._exit(0)
+        os.waitpid(pid, 0)
+        os.mkdir("rel")
+        os.rmdir("rel")
+    case "chdir-vfork":
+        # A child spawned with vfork changes its working directory, then executes a shell making a directory
+        # relative to it
+        subprocess.run(["sh", "-c", "mkdir rel && rmdir rel"], cwd=path, check=True)
     case "chroot":
         os.chroot(path)
+    case "chroot-mkdir":
+        # A directory made inside the new root by absolute path
+        os.chroot(path)
+        os.chdir("/")
+        os.mkdir("/sub/new")
+        os.rmdir("/sub/new")
     case "faccessat":
         check(libc.syscall(SYS_faccessat, AT_FDCWD, p, os.W_OK))
     case "faccessat2":

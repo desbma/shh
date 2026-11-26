@@ -9,27 +9,29 @@ use std::{
 
 use path_clean::PathClean as _;
 
-use crate::{strace::Expression, summarize::action::ProgramAction};
+use crate::{
+    strace::Expression,
+    summarize::{action::ProgramAction, dirs::ProcessDirs},
+};
 
-/// Get the directory a relative path is looked up from, unless it is a pseudo file
+/// Get the directory a relative path is looked up from
 pub(super) fn lookup_dir(relfd: Option<&Expression>, cur_dir: &Path) -> Option<PathBuf> {
     match relfd.and_then(|a| a.metadata()) {
-        Some(metadata) if is_fd_pseudo_path(metadata) => None,
-        Some(metadata) => Some(PathBuf::from(OsStr::from_bytes(metadata))),
+        Some(metadata) => fd_metadata_path(metadata).map(Path::to_path_buf),
         None => Some(cur_dir.to_owned()),
     }
 }
 
-/// Make a path absolute if possible, normalizing its separators and `.` components but not its `..` components
+/// Make a path argument of a process absolute if possible, normalizing its separators and `.` components but not its
+/// `..` components
 pub(super) fn resolve_path(
     path: &Path,
     relfd: Option<&Expression>,
-    cur_dir: &Path,
+    dirs: &ProcessDirs,
 ) -> Option<PathBuf> {
-    let path = if path.is_relative() {
-        lookup_dir(relfd, cur_dir)?.join(path)
-    } else {
-        path.to_path_buf()
+    let path = match path.strip_prefix("/") {
+        Ok(path) => dirs.root.join(path),
+        Err(_) => lookup_dir(relfd, &dirs.cwd)?.join(path),
     };
     Some(path.components().collect())
 }
@@ -44,16 +46,16 @@ pub(crate) struct PathWalk<'a> {
     pub same_mount: bool,
 }
 
-/// Resolve the path, following its final symlink only if `follow_last`, and record reads of followed symlinks
-/// and directories exited through `..`
+/// Resolve the path, following its final symlink only if `follow_last`, and record reads of followed symlinks and
+/// directories exited through `..`
 pub(super) fn traverse_path(
     in_path: &mut PathBuf,
+    root: &Path,
     follow_last: bool,
     actions: &mut Vec<ProgramAction>,
 ) {
-    let root = Path::new("/");
     let walk = PathWalk {
-        start: root,
+        start: Path::new("/"),
         root,
         same_mount: false,
     };
@@ -122,14 +124,10 @@ pub(crate) fn traverse_path_within(
     actions.extend(walk_actions);
 }
 
-/// Tell whether fd metadata names no file of the filesystem tree
-pub(super) fn is_fd_pseudo_path(metadata: &[u8]) -> bool {
-    #[expect(clippy::unwrap_used)]
-    static SOCKET_DETAILS_REGEX_BYTES: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
-        regex::bytes::Regex::new(r"(?s-u)^[0-9A-Za-z][0-9A-Za-z/-]*:\[.*\]$").unwrap()
-    });
-    is_pseudo_path(Path::new(OsStr::from_bytes(metadata)))
-        || SOCKET_DETAILS_REGEX_BYTES.is_match(metadata)
+/// Get the path fd metadata names, unless it names no file of the filesystem tree
+pub(super) fn fd_metadata_path(metadata: &[u8]) -> Option<&Path> {
+    let path = Path::new(OsStr::from_bytes(metadata));
+    (path.is_absolute() && !is_pseudo_path(path)).then_some(path)
 }
 
 /// Tell whether a path is the kernel's name for a file outside the filesystem tree
@@ -147,12 +145,56 @@ mod tests {
 
     use super::*;
 
+    /// Build the directories of a process at the root, with the given working directory
+    fn cwd_dirs(cwd: &str) -> ProcessDirs {
+        ProcessDirs {
+            root: "/".into(),
+            cwd: cwd.into(),
+        }
+    }
+
+    // chdir("/tmp")
     #[test]
-    fn is_socket_or_pipe_pseudo_path() {
-        assert!(!is_fd_pseudo_path("plop".as_bytes()));
-        assert!(is_fd_pseudo_path("pipe:[12334]".as_bytes()));
-        assert!(is_fd_pseudo_path("socket:[1234]/".as_bytes()));
-        assert!(!is_fd_pseudo_path("/srv/data:[1234]".as_bytes()));
+    fn resolve_absolute_path() {
+        assert_eq!(
+            resolve_path(Path::new("/tmp"), None, &cwd_dirs("/")),
+            Some(PathBuf::from("/tmp"))
+        );
+    }
+
+    // chdir("subdir")
+    #[test]
+    fn resolve_relative_path() {
+        assert_eq!(
+            resolve_path(Path::new("subdir"), None, &cwd_dirs("/home/user")),
+            Some(PathBuf::from("/home/user/subdir"))
+        );
+    }
+
+    // A pathname shaped like a pseudo file (eg pipe:[12345]) is a relative path
+    #[test]
+    fn resolve_pseudo_file_name() {
+        assert_eq!(
+            resolve_path(Path::new("pipe:[12345]"), None, &cwd_dirs("/")),
+            Some(PathBuf::from("/pipe:[12345]"))
+        );
+    }
+
+    #[test]
+    fn fd_metadata_paths() {
+        assert_eq!(
+            fd_metadata_path(b"/srv/data:[1234]"),
+            Some(Path::new("/srv/data:[1234]"))
+        );
+        for metadata in [
+            "plop",
+            "pipe:[12334]",
+            "socket:[1234]/",
+            "anon_inode:[eventfd]",
+            "/memfd:x (deleted)",
+        ] {
+            assert_eq!(fd_metadata_path(metadata.as_bytes()), None);
+        }
     }
 
     #[test]
@@ -178,7 +220,7 @@ mod tests {
 
         let mut in_path = tmp_dir.path().join("lib/x86_64-linux-gnu/libselinux.so");
         let mut actions = Vec::new();
-        traverse_path(&mut in_path, true, &mut actions);
+        traverse_path(&mut in_path, Path::new("/"), true, &mut actions);
         assert_eq!(
             actions,
             vec![
@@ -207,7 +249,7 @@ mod tests {
 
         let mut in_path = tmp_dir.path().join("a/b/c/e");
         let mut actions = Vec::new();
-        traverse_path(&mut in_path, true, &mut actions);
+        traverse_path(&mut in_path, Path::new("/"), true, &mut actions);
         assert_eq!(
             actions,
             vec![
@@ -232,7 +274,7 @@ mod tests {
 
         let mut in_path = tmp_dir.path().join("a/b/c/e");
         let mut actions = Vec::new();
-        traverse_path(&mut in_path, true, &mut actions);
+        traverse_path(&mut in_path, Path::new("/"), true, &mut actions);
         assert!(actions.is_empty());
         assert_eq!(in_path, tmp_dir.path().join("a/b/c/e"));
     }
@@ -257,7 +299,7 @@ mod tests {
 
         let mut in_path = tmp_dir.path().join("link0/link0");
         let mut actions = Vec::new();
-        traverse_path(&mut in_path, true, &mut actions);
+        traverse_path(&mut in_path, Path::new("/"), true, &mut actions);
         assert_eq!(
             actions,
             links
@@ -278,7 +320,7 @@ mod tests {
 
         let mut in_path = tmp_dir.path().join("link0/link0");
         let mut actions = Vec::new();
-        traverse_path(&mut in_path, true, &mut actions);
+        traverse_path(&mut in_path, Path::new("/"), true, &mut actions);
         assert!(actions.is_empty());
         assert_eq!(in_path, tmp_dir.path().join("link0/link0"));
     }
@@ -288,7 +330,7 @@ mod tests {
         let ns_path = PathBuf::from(format!("/proc/{pid}/ns/net", pid = process::id()));
         let mut in_path = PathBuf::from("/proc/self/ns/net");
         let mut actions = Vec::new();
-        traverse_path(&mut in_path, true, &mut actions);
+        traverse_path(&mut in_path, Path::new("/"), true, &mut actions);
         assert_eq!(
             actions,
             vec![

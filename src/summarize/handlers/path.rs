@@ -93,11 +93,12 @@ impl PathHandler {
         // A descriptor path is already resolved, and may designate a symlink itself
         let traverse = !path_bytes.is_empty();
 
-        let Some(mut path) = resolve_path(&path, relfd, state.cur_dir.as_ref()) else {
+        let dirs = state.dirs.get(sc.pid);
+        let Some(mut path) = resolve_path(&path, relfd, dirs) else {
             return Ok(None);
         };
         if traverse {
-            traverse_path(&mut path, follow, actions);
+            traverse_path(&mut path, &dirs.root, follow, actions);
         }
         if matches!(self.follow, FollowSymlink::Never) && !sc.is_successful() {
             // A call failing on an absent entry does not act on it

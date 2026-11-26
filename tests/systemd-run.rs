@@ -1927,6 +1927,28 @@ else:
     }
 
     #[test]
+    fn systemd_run_chroot_create() {
+        // Make a directory by absolute path inside a new root
+        let jail = tempfile::tempdir_in("/var/lib").unwrap();
+        fs::create_dir(jail.path().join("sub")).unwrap();
+        profile_and_run(&path_syscall_cmd("chroot-mkdir", jail.path()), false);
+    }
+
+    #[test]
+    fn systemd_run_chdir_fork() {
+        // Make a relative directory after a child process changed its own working directory
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        profile_and_run(&path_syscall_cmd("chdir-fork", dir.path()), false);
+    }
+
+    #[test]
+    fn systemd_run_chdir_vfork() {
+        // Make a relative directory from a vfork child that changed its working directory
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        profile_and_run(&path_syscall_cmd("chdir-vfork", dir.path()), false);
+    }
+
+    #[test]
     fn systemd_run_32bit_abi() {
         // 32-bit x86 programs making one syscall named differently from its x86_64 call: writes on the tmpfs of
         // the test environment, reads on a pre-existing file hidden by PrivateTmp=, in the /tmp tmpfs for an

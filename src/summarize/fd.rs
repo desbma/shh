@@ -207,8 +207,8 @@ mod tests {
         summarize::{
             ActivityAddress, NetworkActivity, NetworkActivityKind, ProgramAction,
             handlers::{
-                Clone3Handler, ForkHandler, NetworkHandler, SockaddrArg, SocketHandler,
-                SyscallHandler as _, UnshareHandler,
+                NetworkHandler, SockaddrArg, SocketHandler, SpawnHandler, SyscallHandler as _,
+                UnshareHandler,
                 tests::{
                     binary_or_flags, bind_inet_action, make_bind_inet, make_socket_inet,
                     make_syscall, named_symbol,
@@ -328,7 +328,7 @@ mod tests {
     #[test]
     fn fork_independent_tables() {
         let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let fork_handler = ForkHandler;
+        let fork_handler = SpawnHandler { clone_args: None };
         let network_handler = NetworkHandler {
             fd: 0,
             sockaddr: SockaddrArg::Sockaddr(1),
@@ -381,7 +381,9 @@ mod tests {
     #[test]
     fn clone_files_shares_fd_table() {
         let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let clone_handler = Clone3Handler { args: 0 };
+        let clone_handler = SpawnHandler {
+            clone_args: Some(0),
+        };
         let network_handler = NetworkHandler {
             fd: 0,
             sockaddr: SockaddrArg::Sockaddr(1),
@@ -426,7 +428,9 @@ mod tests {
     #[test]
     fn clone_without_clone_files_copies_fd_table() {
         let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let clone_handler = Clone3Handler { args: 0 };
+        let clone_handler = SpawnHandler {
+            clone_args: Some(0),
+        };
         let network_handler = NetworkHandler {
             fd: 0,
             sockaddr: SockaddrArg::Sockaddr(1),
@@ -471,7 +475,9 @@ mod tests {
     #[test]
     fn unshare_splits_shared_fd_table() {
         let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let clone_handler = Clone3Handler { args: 0 };
+        let clone_handler = SpawnHandler {
+            clone_args: Some(0),
+        };
         let unshare_handler = UnshareHandler { flags: 0 };
         let network_handler = NetworkHandler {
             fd: 0,
@@ -530,7 +536,9 @@ mod tests {
     #[test]
     fn unshare_preserves_existing_socket_types() {
         let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let clone_handler = Clone3Handler { args: 0 };
+        let clone_handler = SpawnHandler {
+            clone_args: Some(0),
+        };
         let unshare_handler = UnshareHandler { flags: 0 };
 
         let mut actions = vec![];
@@ -571,7 +579,9 @@ mod tests {
     #[test]
     fn multiple_children_share_fd_table() {
         let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let clone_handler = Clone3Handler { args: 0 };
+        let clone_handler = SpawnHandler {
+            clone_args: Some(0),
+        };
         let network_handler = NetworkHandler {
             fd: 0,
             sockaddr: SockaddrArg::Sockaddr(1),
@@ -640,7 +650,9 @@ mod tests {
     #[test]
     fn grandchild_inherits_shared_table() {
         let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let clone_handler = Clone3Handler { args: 0 };
+        let clone_handler = SpawnHandler {
+            clone_args: Some(0),
+        };
         let network_handler = NetworkHandler {
             fd: 0,
             sockaddr: SockaddrArg::Sockaddr(1),
@@ -682,8 +694,10 @@ mod tests {
     #[test]
     fn fork_then_clone_files_mixed_semantics() {
         let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let fork_handler = ForkHandler;
-        let clone_handler = Clone3Handler { args: 0 };
+        let fork_handler = SpawnHandler { clone_args: None };
+        let clone_handler = SpawnHandler {
+            clone_args: Some(0),
+        };
         let network_handler = NetworkHandler {
             fd: 0,
             sockaddr: SockaddrArg::Sockaddr(1),

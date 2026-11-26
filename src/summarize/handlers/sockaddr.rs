@@ -228,12 +228,12 @@ fn handle_sockaddr(
             value: b,
             type_: BufferType::Unknown,
         })) = addr_struct.get("sun_path")
-        && let Some(mut path) =
-            resolve_path(Path::new(OsStr::from_bytes(b)), None, &state.cur_dir)
+        && let dirs = state.dirs.get(sc.pid)
+        && let Some(mut path) = resolve_path(Path::new(OsStr::from_bytes(b)), None, dirs)
     {
         // A bind creates its last component, other calls look up the socket it names
         let bind = sc.name == "bind";
-        traverse_path(&mut path, !bind, actions);
+        traverse_path(&mut path, &dirs.root, !bind, actions);
         // A bind failing on an existing entry depends on it
         if !bind || sc.errno() == Some("EADDRINUSE") {
             actions.push(ProgramAction::Read(path.clone()));

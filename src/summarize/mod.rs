@@ -2,16 +2,19 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    mem,
     path::PathBuf,
     str,
 };
 
 use anyhow::Context as _;
 use itertools::Itertools as _;
+use nix::libc::pid_t;
 
 use crate::strace::{IntegerExpression, Syscall, SyscallItem, SyscallName};
 
 mod action;
+mod dirs;
 mod fd;
 mod handlers;
 mod syscall_map;
@@ -20,9 +23,13 @@ pub(crate) use action::{
     ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramAction, SocketFamily,
     SocketType, split_last_command,
 };
+use dirs::{ProcessDirs, ProcessDirsTracker};
 use fd::ProcessFdTracker;
 pub(crate) use handlers::{PathWalk, traverse_path_within};
 use syscall_map::SYSCALL_MAP;
+
+/// Maximum number of calls held for processes whose creation the trace has not shown yet
+const MAX_HELD_CALLS: usize = 10_000;
 
 /// Information that persists between syscalls and that we need to handle
 /// Obviously, keeping this to a minimum is a goal
@@ -30,10 +37,12 @@ use syscall_map::SYSCALL_MAP;
 pub(crate) struct ProgramState {
     /// Process fd-table topology and shared socket state
     proc_fd: ProcessFdTracker,
-    /// Current working directory
-    cur_dir: PathBuf,
+    /// Root and working directories of each process
+    dirs: ProcessDirsTracker,
     /// System default for `IPV6_V6ONLY` (from net.ipv6.bindv6only sysctl)
     bindv6only_default: bool,
+    /// Process created by the last handled call, not yet taken by the summarizer
+    spawned: Option<pid_t>,
 }
 
 impl ProgramState {
@@ -43,9 +52,77 @@ impl ProgramState {
     {
         Self {
             proc_fd: ProcessFdTracker::default(),
-            cur_dir: cur_dir.into(),
+            dirs: ProcessDirsTracker::new(ProcessDirs {
+                root: PathBuf::from("/"),
+                cwd: cur_dir.into(),
+            }),
             bindv6only_default,
+            spawned: None,
         }
+    }
+}
+
+/// Calls held until the trace shows the creation of their process, or the summarizer stops waiting for it
+#[derive(Default)]
+struct HeldCalls {
+    /// Processes whose calls are summarized as they come
+    known_pids: HashSet<pid_t>,
+    /// Calls of the other processes, in trace order
+    calls: Vec<Syscall>,
+}
+
+impl HeldCalls {
+    /// Summarize a call, or hold it while the creation of its process is awaited
+    fn handle(
+        &mut self,
+        syscall: Syscall,
+        actions: &mut Vec<ProgramAction>,
+        state: &mut ProgramState,
+    ) -> anyhow::Result<()> {
+        if self.known_pids.is_empty() {
+            self.known_pids.insert(syscall.pid);
+        }
+        let Some(handler) = SYSCALL_MAP.get(syscall.name.as_str()) else {
+            return Ok(());
+        };
+        if !self.known_pids.contains(&syscall.pid) {
+            self.calls.push(syscall);
+            if self.calls.len() > MAX_HELD_CALLS {
+                self.release(actions, state)?;
+            }
+            return Ok(());
+        }
+        log::trace!("{syscall:?}");
+        handler
+            .handle(&syscall, actions, state)
+            .with_context(|| format!("Failed to summarize syscall {syscall:?}"))?;
+        if let Some(pid) = state.spawned.take() {
+            self.known_pids.insert(pid);
+            let calls: Vec<_> = self.calls.extract_if(.., |sc| sc.pid == pid).collect();
+            for sc in calls {
+                self.handle(sc, actions, state)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Summarize every held call, as made by a process of unknown creation
+    fn release(
+        &mut self,
+        actions: &mut Vec<ProgramAction>,
+        state: &mut ProgramState,
+    ) -> anyhow::Result<()> {
+        if !self.calls.is_empty() {
+            log::warn!(
+                "Summarizing {count} calls of processes whose creation the trace has not shown",
+                count = self.calls.len()
+            );
+        }
+        for syscall in mem::take(&mut self.calls) {
+            self.known_pids.insert(syscall.pid);
+            self.handle(syscall, actions, state)?;
+        }
+        Ok(())
     }
 }
 
@@ -112,6 +189,7 @@ where
 {
     let mut actions = Vec::new();
     let mut stats: HashMap<SyscallName, u64> = HashMap::new();
+    let mut held = HeldCalls::default();
     for item in syscalls {
         let item = item?;
         if !should_retain(&item) {
@@ -120,17 +198,14 @@ where
         let name = match item {
             SyscallItem::Name { name, .. } => name,
             SyscallItem::Complete(syscall) => {
-                log::trace!("{syscall:?}");
-                if let Some(handler) = SYSCALL_MAP.get(syscall.name.as_str()) {
-                    handler
-                        .handle(syscall.as_ref(), &mut actions, &mut program_state)
-                        .with_context(|| format!("Failed to summarize syscall {syscall:?}"))?;
-                }
-                syscall.name
+                let name = syscall.name.clone();
+                held.handle(*syscall, &mut actions, &mut program_state)?;
+                name
             }
         };
         *stats.entry(name).or_default() += 1;
     }
+    held.release(&mut actions, &mut program_state)?;
 
     // Almost free optimization
     actions.dedup();

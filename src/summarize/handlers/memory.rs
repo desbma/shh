@@ -38,7 +38,7 @@ impl SyscallHandler for MmapHandler {
         &self,
         sc: &Syscall,
         actions: &mut Vec<ProgramAction>,
-        state: &mut ProgramState,
+        _state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
         let prot = self.prot.extract(sc)?;
         let flags = self.flags.extract(sc)?;
@@ -55,7 +55,7 @@ impl SyscallHandler for MmapHandler {
             }
         }
         if prot_val.is_flag_set("PROT_EXEC") {
-            if let Some(path) = fd.and_then(|fd| fd_path(fd, actions, &state.cur_dir)) {
+            if let Some(path) = fd.and_then(fd_path) {
                 actions.push(ProgramAction::Exec(path));
             }
             if sc.name.ends_with("mprotect") {

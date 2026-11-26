@@ -3,13 +3,13 @@
 use super::{
     action::ProgramAction,
     handlers::{
-        AccessHandler, ChdirHandler, Clone3Handler, DupHandler, DupQualifier, EpollCtlHandler,
-        ExecHandler, FanotifyMarkHandler, FdOrPath, FdSetAttributesHandler, FollowSymlink,
-        ForkHandler, IoctlHandler, KillHandler, LinkHandler, MemfdCreateHandler, MknodHandler,
-        MmapHandler, MountHandler, NetworkHandler, OpenHandler, PathHandler, PathPairHandler,
-        PidfdSendSignalHandler, QuotactlHandler, RemoveHandler, RenameHandler, SetSchedulerHandler,
-        SetsockoptHandler, ShmAtHandler, ShmCtlHandler, SockaddrArg, SocketHandler, StatFdHandler,
-        SyscallHandler, TimerHandler, UnshareHandler, write_path_action,
+        AccessHandler, ChdirHandler, DupHandler, DupQualifier, EpollCtlHandler, ExecHandler,
+        FanotifyMarkHandler, FdSetAttributesHandler, FollowSymlink, IoctlHandler, KillHandler,
+        LinkHandler, MemfdCreateHandler, MknodHandler, MmapHandler, MountHandler, NetworkHandler,
+        OpenHandler, PathHandler, PathPairHandler, PidfdSendSignalHandler, QuotactlHandler,
+        RemoveHandler, RenameHandler, SetSchedulerHandler, SetsockoptHandler, ShmAtHandler,
+        ShmCtlHandler, SockaddrArg, SocketHandler, SpawnHandler, StatFdHandler, SyscallHandler,
+        TimerHandler, UnshareHandler, write_path_action,
     },
 };
 
@@ -30,14 +30,12 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
     },
     "acct" => &PathHandler::following(0, write_path_action),
     "bind" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::Sockaddr(1) },
-    "chdir" => &ChdirHandler {
-        path: FdOrPath::Path(0),
-    },
+    "chdir" => &ChdirHandler::WorkingPath(0),
     "chmod" | "chown" | "chown32" => &PathHandler::following(0, ProgramAction::SetAttributes),
-    "chroot" => &PathHandler::following(0, ProgramAction::Read),
+    "chroot" => &ChdirHandler::RootPath(0),
     "clock_nanosleep" | "clock_nanosleep_time64" => &TimerHandler { clockid: 0 },
     // Note: strace decodes clone's arguments as a struct, like clone3
-    "clone" | "clone3" => &Clone3Handler { args: 0 },
+    "clone" | "clone3" => &SpawnHandler { clone_args: Some(0) },
     "connect" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::Sockaddr(1) },
     "creat" => &OpenHandler {
         relfd: None,
@@ -81,9 +79,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         },
         flags: 1,
     },
-    "fchdir" => &ChdirHandler {
-        path: FdOrPath::Fd(0),
-    },
+    "fchdir" => &ChdirHandler::WorkingFd(0),
     "fchmod" => &FdSetAttributesHandler { fd: 0 },
     "fchmodat" => &PathHandler {
         relfd: Some(0),
@@ -117,7 +113,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         follow: FollowSymlink::UnlessNoFollowFlag(4, "AT_SYMLINK_NOFOLLOW"),
         action: ProgramAction::SetAttributes,
     },
-    "fork" => &ForkHandler,
+    "fork" => &SpawnHandler { clone_args: None },
     "fremovexattr" | "fsetxattr" => &FdSetAttributesHandler { fd: 0 },
     "fspick" => &PathHandler {
         relfd: Some(0),
@@ -459,5 +455,5 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         action: ProgramAction::SetAttributes,
     },
     "utimes" => &PathHandler::following(0, ProgramAction::SetAttributes),
-    "vfork" => &ForkHandler,
+    "vfork" => &SpawnHandler { clone_args: None },
 };
