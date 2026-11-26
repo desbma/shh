@@ -171,8 +171,8 @@ mod tests {
         },
         summarize::{
             handlers::tests::{
-                buf_expr, fd_expr, int_literal, make_failed_syscall, make_syscall, named_symbol,
-                summarize_syscall, syscall,
+                actions, buf_expr, fd_expr, int_literal, make_failed_syscall, make_syscall,
+                named_symbol, summarize_syscall, syscall,
             },
             program_state, summarize,
         },
@@ -180,25 +180,13 @@ mod tests {
 
     #[test]
     fn rename_handler_normal() {
-        let handler = RenameHandler {
-            relfd_src: None,
-            path_src: 0,
-            relfd_dst: None,
-            path_dst: 1,
-            flags: None,
-        };
         let sc = make_syscall(
             "rename",
             vec![buf_expr(b"/tmp/old"), buf_expr(b"/tmp/new")],
             0,
         );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
         assert_eq!(
-            actions,
+            actions([sc]),
             vec![
                 ProgramAction::Read("/tmp/old".into()),
                 ProgramAction::Remove("/tmp/old".into()),
@@ -211,13 +199,6 @@ mod tests {
 
     #[test]
     fn renameat_handler() {
-        let handler = RenameHandler {
-            relfd_src: Some(0),
-            path_src: 1,
-            relfd_dst: Some(2),
-            path_dst: 3,
-            flags: None,
-        };
         let sc = make_syscall(
             "renameat",
             vec![
@@ -228,13 +209,8 @@ mod tests {
             ],
             0,
         );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
         assert_eq!(
-            actions,
+            actions([sc]),
             vec![
                 ProgramAction::Read("/old".into()),
                 ProgramAction::Remove("/old".into()),
@@ -247,29 +223,19 @@ mod tests {
 
     #[test]
     fn rename_handler_exchange_flag() {
-        let handler = RenameHandler {
-            relfd_src: None,
-            path_src: 0,
-            relfd_dst: None,
-            path_dst: 1,
-            flags: Some(2),
-        };
         let sc = make_syscall(
             "renameat2",
             vec![
+                named_symbol("AT_FDCWD"),
                 buf_expr(b"/tmp/a"),
+                named_symbol("AT_FDCWD"),
                 buf_expr(b"/tmp/b"),
                 named_symbol("RENAME_EXCHANGE"),
             ],
             0,
         );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
         assert_eq!(
-            actions,
+            actions([sc]),
             vec![
                 ProgramAction::Read("/tmp/a".into()),
                 ProgramAction::Remove("/tmp/a".into()),

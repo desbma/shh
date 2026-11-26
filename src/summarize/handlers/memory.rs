@@ -111,43 +111,36 @@ impl SyscallHandler for ShmCtlHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::summarize::{
-        handlers::tests::{
-            binary_or_flags, buf_expr, int_literal, make_syscall, named_symbol, summarize_syscall,
+    use crate::{
+        strace::Syscall,
+        summarize::{
+            handlers::tests::{
+                actions, binary_or_flags, buf_expr, int_literal, make_syscall, named_symbol,
+                summarize_syscall,
+            },
+            program_state,
+            syscall_map::SYSCALL_MAP,
         },
-        program_state,
     };
 
     #[test]
     fn memfd_create_handler_with_hugetlb() {
-        let handler = MemfdCreateHandler { flags: 1 };
         let sc = make_syscall(
             "memfd_create",
             vec![buf_expr(b"test"), named_symbol("MFD_HUGETLB")],
             3,
         );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::HugePageMemoryMapping]);
+        assert_eq!(actions([sc]), vec![ProgramAction::HugePageMemoryMapping]);
     }
 
     #[test]
     fn memfd_create_handler_without_hugetlb() {
-        let handler = MemfdCreateHandler { flags: 1 };
         let sc = make_syscall(
             "memfd_create",
             vec![buf_expr(b"test"), named_symbol("MFD_CLOEXEC")],
             3,
         );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert!(actions.is_empty());
+        assert!(actions([sc]).is_empty());
     }
 
     #[test]
@@ -167,7 +160,7 @@ mod tests {
 
     #[test]
     fn memfd_create_handler_missing_flags() {
-        let handler = MemfdCreateHandler { flags: 1 };
+        let handler = SYSCALL_MAP["memfd_create"];
         let sc = make_syscall("memfd_create", vec![buf_expr(b"test")], 3);
         let mut actions = vec![];
         let mut state = program_state();
@@ -180,100 +173,48 @@ mod tests {
         assert!(actions.is_empty());
     }
 
+    /// Build an `mmap` call of a private anonymous mapping
+    fn anon_mmap(prot: &[&str], flags: &[&str]) -> Syscall {
+        make_syscall(
+            "mmap",
+            vec![
+                named_symbol("NULL"),
+                int_literal(4096),
+                binary_or_flags(prot),
+                binary_or_flags(&[&["MAP_PRIVATE", "MAP_ANONYMOUS"], flags].concat()),
+                int_literal(-1),
+                int_literal(0),
+            ],
+            0x7f00_0000_0000,
+        )
+    }
+
     #[test]
     fn mmap_handler_exec_only_prot() {
-        let handler = MmapHandler {
-            prot: 0,
-            flags: None,
-            fd: None,
-        };
-        let sc = make_syscall(
-            "mmap",
-            vec![named_symbol("PROT_EXEC"), int_literal(0), int_literal(4096)],
-            0,
-        );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert!(actions.is_empty());
+        assert!(actions([anon_mmap(&["PROT_EXEC"], &[])]).is_empty());
     }
 
     #[test]
     fn mmap_handler_exec_write_prot() {
-        let handler = MmapHandler {
-            prot: 0,
-            flags: None,
-            fd: None,
-        };
-        let sc = make_syscall(
-            "mmap",
-            vec![
-                binary_or_flags(&["PROT_EXEC", "PROT_WRITE"]),
-                int_literal(0),
-                int_literal(4096),
-            ],
-            0,
+        assert_eq!(
+            actions([anon_mmap(&["PROT_EXEC", "PROT_WRITE"], &[])]),
+            [ProgramAction::WriteExecuteMemoryMapping]
         );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::WriteExecuteMemoryMapping]);
     }
 
     #[test]
     fn mmap_handler_hugetlb_flag() {
-        let handler = MmapHandler {
-            prot: 0,
-            flags: Some(3),
-            fd: None,
-        };
-        let sc = make_syscall(
-            "mmap",
-            vec![
-                named_symbol("PROT_READ"),
-                int_literal(0),
-                int_literal(4096),
-                binary_or_flags(&["MAP_HUGETLB"]),
-            ],
-            0,
+        assert_eq!(
+            actions([anon_mmap(&["PROT_READ"], &["MAP_HUGETLB"])]),
+            [ProgramAction::HugePageMemoryMapping]
         );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::HugePageMemoryMapping]);
     }
 
     #[test]
     fn mmap_handler_exec_hugetlb_flag() {
-        let handler = MmapHandler {
-            prot: 0,
-            flags: Some(3),
-            fd: None,
-        };
-        let sc = make_syscall(
-            "mmap",
-            vec![
-                binary_or_flags(&["PROT_EXEC", "PROT_WRITE"]),
-                int_literal(0),
-                int_literal(4096),
-                binary_or_flags(&["MAP_HUGETLB"]),
-            ],
-            0,
-        );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
         assert_eq!(
-            actions,
-            vec![
+            actions([anon_mmap(&["PROT_EXEC", "PROT_WRITE"], &["MAP_HUGETLB"])]),
+            [
                 ProgramAction::HugePageMemoryMapping,
                 ProgramAction::WriteExecuteMemoryMapping
             ]
@@ -282,27 +223,10 @@ mod tests {
 
     #[test]
     fn mmap_handler_locked_flag() {
-        let handler = MmapHandler {
-            prot: 0,
-            flags: Some(3),
-            fd: None,
-        };
-        let sc = make_syscall(
-            "mmap",
-            vec![
-                named_symbol("PROT_READ"),
-                int_literal(0),
-                int_literal(4096),
-                binary_or_flags(&["MAP_LOCKED"]),
-            ],
-            0,
+        assert_eq!(
+            actions([anon_mmap(&["PROT_READ"], &["MAP_LOCKED"])]),
+            [ProgramAction::LockMemoryMapping]
         );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::LockMemoryMapping]);
     }
 
     #[test]
@@ -330,18 +254,16 @@ mod tests {
 
     #[test]
     fn mmap_handler_wrong_flags_type() {
-        let handler = MmapHandler {
-            prot: 0,
-            flags: Some(3),
-            fd: None,
-        };
+        let handler = SYSCALL_MAP["mmap"];
         let sc = make_syscall(
             "mmap",
             vec![
-                named_symbol("PROT_READ"),
-                int_literal(0),
+                named_symbol("NULL"),
                 int_literal(4096),
+                named_symbol("PROT_READ"),
                 buf_expr(b"invalid"),
+                int_literal(-1),
+                int_literal(0),
             ],
             0,
         );
@@ -383,47 +305,29 @@ mod tests {
 
     #[test]
     fn shmctl_handler_shm_lock() {
-        let handler = ShmCtlHandler { op: 1 };
         let sc = make_syscall("shmctl", vec![int_literal(1), named_symbol("SHM_LOCK")], 0);
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::LockMemoryMapping]);
+        assert_eq!(actions([sc]), vec![ProgramAction::LockMemoryMapping]);
     }
 
     #[test]
     fn shmctl_handler_shm_unlock() {
-        let handler = ShmCtlHandler { op: 1 };
         let sc = make_syscall(
             "shmctl",
             vec![int_literal(1), named_symbol("SHM_UNLOCK")],
             0,
         );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::LockMemoryMapping]);
+        assert_eq!(actions([sc]), vec![ProgramAction::LockMemoryMapping]);
     }
 
     #[test]
     fn shmctl_handler_no_lock() {
-        let handler = ShmCtlHandler { op: 1 };
         let sc = make_syscall("shmctl", vec![int_literal(1), named_symbol("SHM_STAT")], 0);
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert!(actions.is_empty());
+        assert!(actions([sc]).is_empty());
     }
 
     #[test]
     fn shmctl_handler_wrong_type() {
-        let handler = ShmCtlHandler { op: 1 };
+        let handler = SYSCALL_MAP["shmctl"];
         let sc = make_syscall("shmctl", vec![int_literal(1), buf_expr(b"invalid")], 0);
         let mut actions = vec![];
         let mut state = program_state();

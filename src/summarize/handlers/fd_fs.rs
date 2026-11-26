@@ -140,48 +140,27 @@ impl SyscallHandler for IoctlHandler {
     }
 }
 
-#[expect(clippy::unreadable_literal)]
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, os::unix};
 
     use super::*;
-    use crate::{
-        strace::{IntegerExpression, IntegerExpressionValue, NamedSymbol, SyscallItem},
-        summarize::{
-            action::ProgramAction::{AcceptKeyboardSignal, ControlClock, ControlVirtualConsole},
-            handlers::tests::{
-                binary_or_flags, buf_expr, fd_expr, int_literal, macro_expr, make_failed_syscall,
-                make_syscall, named_symbol, summarize_syscall,
-            },
-            program_state, summarize,
+    use crate::summarize::{
+        action::ProgramAction::{AcceptKeyboardSignal, ControlClock, ControlVirtualConsole},
+        handlers::tests::{
+            actions, binary_or_flags, buf_expr, fd_expr, int_literal, make_failed_syscall,
+            make_syscall, named_symbol, summarize_syscall,
         },
     };
 
     #[test]
     fn stat_fd_handler() {
-        let handler = StatFdHandler { fd: 0 };
-        let sc = Syscall {
-            pid: 1000,
-            rel_ts: 0.0,
-            name: "fstat".into(),
-            args: vec![fd_expr(3, "/etc/passwd")],
-            ret_val: Some(IntegerExpression {
-                value: IntegerExpressionValue::Literal(0),
-                metadata: None,
-            }),
-        };
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::Read("/etc/passwd".into())]);
+        let sc = make_syscall("fstat", vec![fd_expr(3, "/etc/passwd")], 0);
+        assert_eq!(actions([sc]), [ProgramAction::Read("/etc/passwd".into())]);
     }
 
     #[test]
     fn stat_fd_handler_no_path() {
-        let handler = StatFdHandler { fd: 0 };
         for fd in [
             int_literal(3),
             fd_expr(3, "UDP:[4951101]"),
@@ -194,13 +173,10 @@ mod tests {
             fd_expr(3, "anon_inode:[eventfd]"),
             fd_expr(3, "pid:24996"),
         ] {
-            let sc = make_syscall("fstat", vec![fd], 0);
-            let mut actions = vec![];
-            let mut state = program_state();
-
-            let result = handler.handle(&sc, &mut actions, &mut state);
-            assert!(result.is_ok());
-            assert!(actions.is_empty());
+            assert_eq!(
+                summarize_syscall(make_syscall("fstat", vec![fd], 0)),
+                [ProgramAction::Syscalls(["fstat".into()].into())]
+            );
         }
     }
 
@@ -216,148 +192,6 @@ mod tests {
                 ProgramAction::Read(link),
                 ProgramAction::Syscalls(["fstat".into()].into()),
             ]
-        );
-    }
-
-    #[test]
-    fn fstat_unknown() {
-        let _ = simple_logger::SimpleLogger::new().init();
-
-        let state = program_state();
-
-        let syscalls = [Ok(SyscallItem::Complete(Box::new(Syscall {
-            pid: 498133,
-            rel_ts: 7.5e-5,
-            name: "fstat".into(),
-            args: vec![
-                Expression::Integer(IntegerExpression {
-                    value: IntegerExpressionValue::Literal(3),
-                    metadata: None,
-                }),
-                Expression::Struct(
-                    [
-                        (
-                            "st_dev".to_owned(),
-                            macro_expr("makedev", vec![int_literal(0), int_literal(101)]),
-                        ),
-                        (
-                            "st_ctime_nsec".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::Literal(381300641),
-                                metadata: None,
-                            }),
-                        ),
-                        (
-                            "st_size".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::Literal(49962383),
-                                metadata: None,
-                            }),
-                        ),
-                        (
-                            "st_mtime".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::Literal(1759308185),
-                                metadata: None,
-                            }),
-                        ),
-                        (
-                            "st_mtime_nsec".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::Literal(0),
-                                metadata: None,
-                            }),
-                        ),
-                        (
-                            "st_ctime".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::Literal(1761822274),
-                                metadata: None,
-                            }),
-                        ),
-                        (
-                            "st_blksize".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::Literal(4096),
-                                metadata: None,
-                            }),
-                        ),
-                        (
-                            "st_ino".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::Literal(5369),
-                                metadata: None,
-                            }),
-                        ),
-                        (
-                            "st_uid".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::Literal(1000),
-                                metadata: None,
-                            }),
-                        ),
-                        (
-                            "st_gid".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::Literal(1000),
-                                metadata: None,
-                            }),
-                        ),
-                        (
-                            "st_blocks".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::Literal(97584),
-                                metadata: None,
-                            }),
-                        ),
-                        (
-                            "st_nlink".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::Literal(1),
-                                metadata: None,
-                            }),
-                        ),
-                        (
-                            "st_mode".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::BinaryOr(vec![
-                                    IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(
-                                        "S_IFREG".to_owned(),
-                                    )),
-                                    IntegerExpressionValue::Literal(493),
-                                ]),
-                                metadata: None,
-                            }),
-                        ),
-                        (
-                            "st_atime".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::Literal(1761822274),
-                                metadata: None,
-                            }),
-                        ),
-                        (
-                            "st_atime_nsec".to_owned(),
-                            Expression::Integer(IntegerExpression {
-                                value: IntegerExpressionValue::Literal(486303215),
-                                metadata: None,
-                            }),
-                        ),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
-            ],
-            ret_val: Some(IntegerExpression {
-                value: IntegerExpressionValue::Literal(0),
-                metadata: None,
-            }),
-        })))];
-        assert_eq!(
-            summarize(syscalls, state).unwrap(),
-            vec![ProgramAction::Syscalls(
-                ["fstat".into()].into_iter().collect()
-            )]
         );
     }
 

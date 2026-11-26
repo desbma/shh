@@ -206,13 +206,9 @@ mod tests {
         strace::{Expression, Syscall, SyscallItem},
         summarize::{
             ActivityAddress, NetworkActivity, NetworkActivityKind, ProgramAction,
-            handlers::{
-                NetworkHandler, SockaddrArg, SocketHandler, SpawnHandler, SyscallHandler as _,
-                UnshareHandler,
-                tests::{
-                    binary_or_flags, bind_inet_action, make_bind_inet, make_socket_inet,
-                    make_syscall, named_symbol,
-                },
+            handlers::tests::{
+                binary_or_flags, bind_inet_action, dispatch, make_bind_inet, make_socket_inet,
+                make_syscall, named_symbol,
             },
             program_state, summarize,
         },
@@ -295,12 +291,6 @@ mod tests {
 
     #[test]
     fn bind_handler_socket_type_isolated_between_processes() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
         let socket_pid_1000 = make_socket_inet(1000, "SOCK_STREAM", 3);
         let socket_pid_3000 = make_socket_inet(3000, "SOCK_DGRAM", 3);
         let bind_sc = make_bind_inet(1000, 3, 80);
@@ -308,15 +298,9 @@ mod tests {
         let mut actions = vec![];
         let mut state = program_state();
 
-        socket_handler
-            .handle(&socket_pid_1000, &mut actions, &mut state)
-            .unwrap();
-        socket_handler
-            .handle(&socket_pid_3000, &mut actions, &mut state)
-            .unwrap();
-        network_handler
-            .handle(&bind_sc, &mut actions, &mut state)
-            .unwrap();
+        dispatch(&socket_pid_1000, &mut actions, &mut state);
+        dispatch(&socket_pid_3000, &mut actions, &mut state);
+        dispatch(&bind_sc, &mut actions, &mut state);
 
         assert_eq!(
             actions.last(),
@@ -327,51 +311,34 @@ mod tests {
     // fork creates independent copy: new socket in child doesn't affect parent
     #[test]
     fn fork_independent_tables() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let fork_handler = SpawnHandler { clone_args: None };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
         let mut actions = vec![];
         let mut state = program_state();
 
         // Parent opens a stream socket on fd 3
-        socket_handler
-            .handle(
-                &make_socket_inet(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(1000, "SOCK_STREAM", 3),
+            &mut actions,
+            &mut state,
+        );
 
         // fork => child 2000 gets a copy
-        fork_handler
-            .handle(&make_fork(1000, 2000), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_fork(1000, 2000), &mut actions, &mut state);
 
         // Child opens a datagram socket reusing fd 3 (after closing it)
-        socket_handler
-            .handle(
-                &make_socket_inet(2000, "SOCK_DGRAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(2000, "SOCK_DGRAM", 3),
+            &mut actions,
+            &mut state,
+        );
 
         // Parent binds fd 3 => should still be stream (child's change didn't affect parent)
-        network_handler
-            .handle(&make_bind_inet(1000, 3, 80), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_bind_inet(1000, 3, 80), &mut actions, &mut state);
 
         let bind_action = actions.last().unwrap();
         assert_eq!(bind_action, &bind_inet_action(SocketType::Stream, 80));
 
         // Child binds fd 3 => should be datagram
-        network_handler
-            .handle(&make_bind_inet(2000, 3, 8080), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_bind_inet(2000, 3, 8080), &mut actions, &mut state);
 
         let child_bind = actions.last().unwrap();
         assert_eq!(child_bind, &bind_inet_action(SocketType::Datagram, 8080));
@@ -380,45 +347,28 @@ mod tests {
     // clone3 with CLONE_FILES shares the fd table: new socket visible to both
     #[test]
     fn clone_files_shares_fd_table() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let clone_handler = SpawnHandler {
-            clone_args: Some(0),
-        };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
         let mut actions = vec![];
         let mut state = program_state();
 
         // Parent opens a stream socket on fd 3
-        socket_handler
-            .handle(
-                &make_socket_inet(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(1000, "SOCK_STREAM", 3),
+            &mut actions,
+            &mut state,
+        );
 
         // clone3 with CLONE_FILES => shared fd table
-        clone_handler
-            .handle(&make_clone(1000, 2000, true), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_clone(1000, 2000, true), &mut actions, &mut state);
 
         // Child opens a datagram socket on fd 5 => parent should also see it
-        socket_handler
-            .handle(
-                &make_socket_inet(2000, "SOCK_DGRAM", 5),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(2000, "SOCK_DGRAM", 5),
+            &mut actions,
+            &mut state,
+        );
 
         // Parent binds fd 5 => should resolve to datagram (shared table)
-        network_handler
-            .handle(&make_bind_inet(1000, 5, 443), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_bind_inet(1000, 5, 443), &mut actions, &mut state);
 
         let bind_action = actions.last().unwrap();
         assert_eq!(bind_action, &bind_inet_action(SocketType::Datagram, 443));
@@ -427,45 +377,28 @@ mod tests {
     // clone3 without CLONE_FILES copies the fd table (like fork)
     #[test]
     fn clone_without_clone_files_copies_fd_table() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let clone_handler = SpawnHandler {
-            clone_args: Some(0),
-        };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
         let mut actions = vec![];
         let mut state = program_state();
 
         // Parent opens a stream socket on fd 3
-        socket_handler
-            .handle(
-                &make_socket_inet(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(1000, "SOCK_STREAM", 3),
+            &mut actions,
+            &mut state,
+        );
 
         // clone3 without CLONE_FILES => independent copy
-        clone_handler
-            .handle(&make_clone(1000, 2000, false), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_clone(1000, 2000, false), &mut actions, &mut state);
 
         // Child opens a datagram socket on fd 3 (overwriting the copied stream entry)
-        socket_handler
-            .handle(
-                &make_socket_inet(2000, "SOCK_DGRAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(2000, "SOCK_DGRAM", 3),
+            &mut actions,
+            &mut state,
+        );
 
         // Parent binds fd 3 => still stream (independent table)
-        network_handler
-            .handle(&make_bind_inet(1000, 3, 80), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_bind_inet(1000, 3, 80), &mut actions, &mut state);
 
         let bind_action = actions.last().unwrap();
         assert_eq!(bind_action, &bind_inet_action(SocketType::Stream, 80));
@@ -474,59 +407,37 @@ mod tests {
     // unshare(CLONE_FILES) splits a previously shared fd table
     #[test]
     fn unshare_splits_shared_fd_table() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let clone_handler = SpawnHandler {
-            clone_args: Some(0),
-        };
-        let unshare_handler = UnshareHandler { flags: 0 };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
         let mut actions = vec![];
         let mut state = program_state();
 
         // Parent opens a stream socket on fd 3
-        socket_handler
-            .handle(
-                &make_socket_inet(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(1000, "SOCK_STREAM", 3),
+            &mut actions,
+            &mut state,
+        );
 
         // clone3 with CLONE_FILES => shared fd table
-        clone_handler
-            .handle(&make_clone(1000, 2000, true), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_clone(1000, 2000, true), &mut actions, &mut state);
 
         // Child calls unshare(CLONE_FILES) => splits off its own table (copy of shared)
-        unshare_handler
-            .handle(&make_unshare_files(2000), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_unshare_files(2000), &mut actions, &mut state);
 
         // Child opens a datagram socket on fd 3 (in its now-private table)
-        socket_handler
-            .handle(
-                &make_socket_inet(2000, "SOCK_DGRAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(2000, "SOCK_DGRAM", 3),
+            &mut actions,
+            &mut state,
+        );
 
         // Parent binds fd 3 => still stream (unshare isolated the child)
-        network_handler
-            .handle(&make_bind_inet(1000, 3, 80), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_bind_inet(1000, 3, 80), &mut actions, &mut state);
 
         let parent_bind = actions.last().unwrap();
         assert_eq!(parent_bind, &bind_inet_action(SocketType::Stream, 80));
 
         // Child binds fd 3 => datagram (its own table)
-        network_handler
-            .handle(&make_bind_inet(2000, 3, 8080), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_bind_inet(2000, 3, 8080), &mut actions, &mut state);
 
         let child_bind = actions.last().unwrap();
         assert_eq!(child_bind, &bind_inet_action(SocketType::Datagram, 8080));
@@ -535,33 +446,21 @@ mod tests {
     // unshare preserves existing socket types from the shared table
     #[test]
     fn unshare_preserves_existing_socket_types() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let clone_handler = SpawnHandler {
-            clone_args: Some(0),
-        };
-        let unshare_handler = UnshareHandler { flags: 0 };
-
         let mut actions = vec![];
         let mut state = program_state();
 
         // Parent opens a stream socket on fd 3
-        socket_handler
-            .handle(
-                &make_socket_inet(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(1000, "SOCK_STREAM", 3),
+            &mut actions,
+            &mut state,
+        );
 
         // clone3 with CLONE_FILES
-        clone_handler
-            .handle(&make_clone(1000, 2000, true), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_clone(1000, 2000, true), &mut actions, &mut state);
 
         // child unshares
-        unshare_handler
-            .handle(&make_unshare_files(2000), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_unshare_files(2000), &mut actions, &mut state);
 
         // Child should still see fd 3 as a stream socket (copied during unshare)
         assert_eq!(
@@ -578,50 +477,31 @@ mod tests {
     // Multiple children sharing same fd table via CLONE_FILES all see each other's sockets
     #[test]
     fn multiple_children_share_fd_table() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let clone_handler = SpawnHandler {
-            clone_args: Some(0),
-        };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
         let mut actions = vec![];
         let mut state = program_state();
 
         // Parent opens a stream socket on fd 3
-        socket_handler
-            .handle(
-                &make_socket_inet(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(1000, "SOCK_STREAM", 3),
+            &mut actions,
+            &mut state,
+        );
 
         // clone3 with CLONE_FILES => child 2000 shares fd table
-        clone_handler
-            .handle(&make_clone(1000, 2000, true), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_clone(1000, 2000, true), &mut actions, &mut state);
 
         // clone3 with CLONE_FILES => child 3000 also shares the same fd table
-        clone_handler
-            .handle(&make_clone(1000, 3000, true), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_clone(1000, 3000, true), &mut actions, &mut state);
 
         // Child 2000 opens a datagram socket on fd 5
-        socket_handler
-            .handle(
-                &make_socket_inet(2000, "SOCK_DGRAM", 5),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(2000, "SOCK_DGRAM", 5),
+            &mut actions,
+            &mut state,
+        );
 
         // Child 3000 binds fd 5 => should resolve to datagram (shared table)
-        network_handler
-            .handle(&make_bind_inet(3000, 5, 53), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_bind_inet(3000, 5, 53), &mut actions, &mut state);
 
         let bind_action = actions.last().unwrap();
         assert_eq!(bind_action, &bind_inet_action(SocketType::Datagram, 53));
@@ -630,18 +510,11 @@ mod tests {
     // Bind with unknown fd (no prior socket call) produces no network action
     #[test]
     fn bind_unknown_fd_no_action() {
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
         let mut actions = vec![];
         let mut state = program_state();
 
         // Bind fd 3 without any prior socket() => no socket type known
-        network_handler
-            .handle(&make_bind_inet(1000, 3, 80), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_bind_inet(1000, 3, 80), &mut actions, &mut state);
 
         assert!(actions.is_empty());
     }
@@ -649,41 +522,24 @@ mod tests {
     // Grandchild inherits shared fd table through chain of clone(CLONE_FILES)
     #[test]
     fn grandchild_inherits_shared_table() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let clone_handler = SpawnHandler {
-            clone_args: Some(0),
-        };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
         let mut actions = vec![];
         let mut state = program_state();
 
         // Parent opens a stream socket on fd 3
-        socket_handler
-            .handle(
-                &make_socket_inet(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(1000, "SOCK_STREAM", 3),
+            &mut actions,
+            &mut state,
+        );
 
         // clone with CLONE_FILES => child 2000
-        clone_handler
-            .handle(&make_clone(1000, 2000, true), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_clone(1000, 2000, true), &mut actions, &mut state);
 
         // child 2000 clone with CLONE_FILES => grandchild 3000
-        clone_handler
-            .handle(&make_clone(2000, 3000, true), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_clone(2000, 3000, true), &mut actions, &mut state);
 
         // Grandchild binds fd 3 => should see stream
-        network_handler
-            .handle(&make_bind_inet(3000, 3, 80), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_bind_inet(3000, 3, 80), &mut actions, &mut state);
 
         let bind_action = actions.last().unwrap();
         assert_eq!(bind_action, &bind_inet_action(SocketType::Stream, 80));
@@ -693,51 +549,31 @@ mod tests {
     // cloned grandchild shares with its parent but not grandparent
     #[test]
     fn fork_then_clone_files_mixed_semantics() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let fork_handler = SpawnHandler { clone_args: None };
-        let clone_handler = SpawnHandler {
-            clone_args: Some(0),
-        };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
         let mut actions = vec![];
         let mut state = program_state();
 
         // Parent opens a stream socket on fd 3
-        socket_handler
-            .handle(
-                &make_socket_inet(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(1000, "SOCK_STREAM", 3),
+            &mut actions,
+            &mut state,
+        );
 
         // fork => child 2000 (independent copy)
-        fork_handler
-            .handle(&make_fork(1000, 2000), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_fork(1000, 2000), &mut actions, &mut state);
 
         // child 2000 opens a datagram socket on fd 4
-        socket_handler
-            .handle(
-                &make_socket_inet(2000, "SOCK_DGRAM", 4),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(2000, "SOCK_DGRAM", 4),
+            &mut actions,
+            &mut state,
+        );
 
         // child 2000 clones with CLONE_FILES => grandchild 3000 shares with 2000
-        clone_handler
-            .handle(&make_clone(2000, 3000, true), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_clone(2000, 3000, true), &mut actions, &mut state);
 
         // Grandchild binds fd 4 => should see datagram (shared with child 2000)
-        network_handler
-            .handle(&make_bind_inet(3000, 4, 53), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_bind_inet(3000, 4, 53), &mut actions, &mut state);
 
         let gc_bind = actions.last().unwrap();
         assert_eq!(gc_bind, &bind_inet_action(SocketType::Datagram, 53));
@@ -746,9 +582,7 @@ mod tests {
         assert!(state.proc_fd.get_sock_info(1000, 4).is_none());
 
         // Grandchild binds fd 3 => should see stream (copied from parent at fork time)
-        network_handler
-            .handle(&make_bind_inet(3000, 3, 443), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_bind_inet(3000, 3, 443), &mut actions, &mut state);
 
         let gc_bind2 = actions.last().unwrap();
         assert_eq!(gc_bind2, &bind_inet_action(SocketType::Stream, 443));
@@ -757,45 +591,31 @@ mod tests {
     // Same fd number reused by different unrelated processes resolves independently
     #[test]
     fn same_fd_different_unrelated_processes() {
-        let socket_handler = SocketHandler { af: 0, flags: 1 };
-        let network_handler = NetworkHandler {
-            fd: 0,
-            sockaddr: SockaddrArg::Sockaddr(1),
-        };
-
         let mut actions = vec![];
         let mut state = program_state();
 
         // Process 1000 opens a stream socket on fd 3
-        socket_handler
-            .handle(
-                &make_socket_inet(1000, "SOCK_STREAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(1000, "SOCK_STREAM", 3),
+            &mut actions,
+            &mut state,
+        );
 
         // Process 5000 (unrelated, never cloned from 1000) opens a datagram socket on fd 3
-        socket_handler
-            .handle(
-                &make_socket_inet(5000, "SOCK_DGRAM", 3),
-                &mut actions,
-                &mut state,
-            )
-            .unwrap();
+        dispatch(
+            &make_socket_inet(5000, "SOCK_DGRAM", 3),
+            &mut actions,
+            &mut state,
+        );
 
         // Process 1000 binds fd 3 => stream
-        network_handler
-            .handle(&make_bind_inet(1000, 3, 80), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_bind_inet(1000, 3, 80), &mut actions, &mut state);
 
         let bind1 = actions.last().unwrap();
         assert_eq!(bind1, &bind_inet_action(SocketType::Stream, 80));
 
         // Process 5000 binds fd 3 => datagram
-        network_handler
-            .handle(&make_bind_inet(5000, 3, 8080), &mut actions, &mut state)
-            .unwrap();
+        dispatch(&make_bind_inet(5000, 3, 8080), &mut actions, &mut state);
 
         let bind2 = actions.last().unwrap();
         assert_eq!(bind2, &bind_inet_action(SocketType::Datagram, 8080));

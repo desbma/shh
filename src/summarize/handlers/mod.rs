@@ -217,8 +217,8 @@ pub(crate) mod tests {
     use crate::{
         strace::{IntegerExpression, IntegerExpressionValue, NamedSymbol, SyscallItem},
         summarize::{
-            ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, SocketFamily,
-            SocketType, program_state, summarize,
+            ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramState,
+            SocketFamily, SocketType, program_state, summarize, syscall_map::SYSCALL_MAP,
         },
     };
 
@@ -361,6 +361,27 @@ pub(crate) mod tests {
     pub(crate) fn summarize_syscall(sc: Syscall) -> Vec<ProgramAction> {
         let item = SyscallItem::Complete(Box::new(sc));
         summarize([Ok(item)], program_state()).unwrap()
+    }
+
+    /// Summarize calls into their actions, without the syscall names
+    pub(crate) fn actions(syscalls: impl IntoIterator<Item = Syscall>) -> Vec<ProgramAction> {
+        let items = syscalls
+            .into_iter()
+            .map(|sc| Ok(SyscallItem::Complete(Box::new(sc))));
+        let mut actions = summarize(items, program_state()).unwrap();
+        actions.retain(|a| !matches!(a, ProgramAction::Syscalls(_)));
+        actions
+    }
+
+    /// Summarize a call with its registered handler, without holding it
+    pub(crate) fn dispatch(
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        state: &mut ProgramState,
+    ) {
+        SYSCALL_MAP[sc.name.as_str()]
+            .handle(sc, actions, state)
+            .unwrap();
     }
 
     #[test]

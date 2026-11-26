@@ -81,7 +81,7 @@ impl SyscallHandler for OpenHandler {
         }
         let dirs = state.dirs.get(sc.pid);
         let start = if path.is_absolute() {
-            Some(dirs.root.clone())
+            Some(dirs.root.as_path())
         } else {
             lookup_dir(relfd, &dirs.cwd)
         };
@@ -89,8 +89,8 @@ impl SyscallHandler for OpenHandler {
             return Ok(());
         };
         let walk = PathWalk {
-            start: &start,
-            root: if in_root { &start } else { &dirs.root },
+            start,
+            root: if in_root { start } else { &dirs.root },
             same_mount: resolve.is_some_and(|r| r.is_flag_set("RESOLVE_NO_XDEV")),
         };
 
@@ -168,12 +168,9 @@ mod tests {
     use crate::{
         strace::{IntegerExpression, IntegerExpressionValue, SyscallItem},
         summarize::{
-            handlers::{
-                FollowSymlink,
-                tests::{
-                    binary_or_flags, buf_expr, fd_expr, int_literal, make_failed_syscall,
-                    make_syscall, named_symbol, summarize_syscall, syscall,
-                },
+            handlers::tests::{
+                actions, binary_or_flags, buf_expr, fd_expr, int_literal, make_failed_syscall,
+                make_syscall, named_symbol, summarize_syscall, syscall,
             },
             program_state, summarize,
         },
@@ -655,47 +652,23 @@ mod tests {
 
     #[test]
     fn mknod_handler_regular_file() {
-        let handler = MknodHandler {
-            path: PathHandler {
-                relfd: None,
-                path: 0,
-                follow: FollowSymlink::Never,
-                action: ProgramAction::Create,
-            },
-            mode: 1,
-        };
         let sc = make_syscall(
             "mknod",
             vec![buf_expr(b"/tmp/file"), int_literal(0o100_644)],
             0,
         );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::Create("/tmp/file".into())]);
+        assert_eq!(
+            actions([sc]),
+            vec![ProgramAction::Create("/tmp/file".into())]
+        );
     }
 
     #[test]
     fn mknod_handler_special_device() {
-        let handler = MknodHandler {
-            path: PathHandler {
-                relfd: None,
-                path: 0,
-                follow: FollowSymlink::Never,
-                action: ProgramAction::Create,
-            },
-            mode: 1,
-        };
         for mode in ["S_IFBLK", "S_IFCHR"] {
             let sc = make_syscall("mknod", vec![buf_expr(b"/tmp/dev"), named_symbol(mode)], 0);
-            let mut actions = vec![];
-            let mut state = program_state();
-
-            handler.handle(&sc, &mut actions, &mut state).unwrap();
             assert_eq!(
-                actions,
+                actions([sc]),
                 vec![
                     ProgramAction::MknodSpecial,
                     ProgramAction::Create("/tmp/dev".into())

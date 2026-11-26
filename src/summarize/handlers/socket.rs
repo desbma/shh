@@ -228,16 +228,16 @@ mod tests {
             LocalPort,
             fd::ProcessFdTracker,
             handlers::tests::{
-                binary_or_flags, bind_inet_action, buf_expr, fd_expr, int_literal, macro_expr,
-                make_bind_inet, make_socket_inet, make_syscall, named_symbol,
+                binary_or_flags, bind_inet_action, buf_expr, dispatch, fd_expr, int_literal,
+                macro_expr, make_bind_inet, make_socket_inet, make_syscall, named_symbol,
             },
             program_state, summarize,
+            syscall_map::SYSCALL_MAP,
         },
     };
 
     #[test]
     fn socket_handler_stream() {
-        let handler = SocketHandler { af: 0, flags: 1 };
         let sc = make_syscall(
             "socket",
             vec![
@@ -249,8 +249,7 @@ mod tests {
         let mut actions = vec![];
         let mut state = program_state();
 
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
+        dispatch(&sc, &mut actions, &mut state);
         assert_eq!(
             state.proc_fd.get_sock_info(1000, 3),
             Some(SocketInfo {
@@ -278,7 +277,6 @@ mod tests {
 
     #[test]
     fn socket_handler_datagram() {
-        let handler = SocketHandler { af: 0, flags: 1 };
         let sc = make_syscall(
             "socket",
             vec![
@@ -290,8 +288,7 @@ mod tests {
         let mut actions = vec![];
         let mut state = program_state();
 
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
+        dispatch(&sc, &mut actions, &mut state);
         assert_eq!(
             state.proc_fd.get_sock_info(1000, 5),
             Some(SocketInfo {
@@ -319,7 +316,7 @@ mod tests {
 
     #[test]
     fn socket_handler_bad_af() {
-        let handler = SocketHandler { af: 0, flags: 1 };
+        let handler = SYSCALL_MAP["socket"];
         let sc = make_syscall(
             "socket",
             vec![int_literal(999), binary_or_flags(&["SOCK_STREAM"])],
@@ -339,7 +336,7 @@ mod tests {
 
     #[test]
     fn socket_handler_bad_flags() {
-        let handler = SocketHandler { af: 0, flags: 1 };
+        let handler = SYSCALL_MAP["socket"];
         let sc = make_syscall(
             "socket",
             vec![named_symbol("AF_INET"), buf_expr(b"invalid")],
@@ -359,7 +356,7 @@ mod tests {
 
     #[test]
     fn socket_handler_no_sock_flag() {
-        let handler = SocketHandler { af: 0, flags: 1 };
+        let handler = SYSCALL_MAP["socket"];
         let sc = make_syscall("socket", vec![named_symbol("AF_INET"), int_literal(0)], -1);
         let mut actions = vec![];
         let mut state = program_state();
@@ -375,7 +372,7 @@ mod tests {
 
     #[test]
     fn socket_handler_bad_socket_type() {
-        let handler = SocketHandler { af: 0, flags: 1 };
+        let handler = SYSCALL_MAP["socket"];
         let sc = make_syscall("socket", vec![named_symbol("AF_INET"), int_literal(123)], 3);
         let mut actions = vec![];
         let mut state = program_state();
@@ -424,19 +421,12 @@ mod tests {
 
     #[test]
     fn setsockopt_v6only_set() {
-        let handler = SetsockoptHandler {
-            fd: 0,
-            level: 1,
-            optname: 2,
-            optval: 3,
-        };
         let mut state = program_state();
         setup_ipv6_socket(&mut state, 3);
 
         let sc = make_setsockopt(3, "SOL_IPV6", "IPV6_V6ONLY", 1);
         let mut actions = vec![];
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
+        dispatch(&sc, &mut actions, &mut state);
         assert_eq!(
             state.proc_fd.get_sock_info(1000, 3),
             Some(SocketInfo {
@@ -452,19 +442,12 @@ mod tests {
 
     #[test]
     fn setsockopt_v6only_clear() {
-        let handler = SetsockoptHandler {
-            fd: 0,
-            level: 1,
-            optname: 2,
-            optval: 3,
-        };
         let mut state = program_state();
         setup_ipv6_socket(&mut state, 3);
 
         let sc = make_setsockopt(3, "SOL_IPV6", "IPV6_V6ONLY", 0);
         let mut actions = vec![];
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
+        dispatch(&sc, &mut actions, &mut state);
         assert_eq!(
             state.proc_fd.get_sock_info(1000, 3),
             Some(SocketInfo {
@@ -482,19 +465,12 @@ mod tests {
 
     #[test]
     fn setsockopt_non_ipv6_ignored() {
-        let handler = SetsockoptHandler {
-            fd: 0,
-            level: 1,
-            optname: 2,
-            optval: 3,
-        };
         let mut state = program_state();
         setup_ipv6_socket(&mut state, 3);
 
         let sc = make_setsockopt(3, "SOL_SOCKET", "SO_REUSEADDR", 1);
         let mut actions = vec![];
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
+        dispatch(&sc, &mut actions, &mut state);
         // v6only should remain None (unchanged)
         assert_eq!(
             state.proc_fd.get_sock_info(1000, 3),
@@ -512,12 +488,6 @@ mod tests {
     #[test]
     fn setsockopt_v6only_other_socket() {
         // Another socket reusing the descriptor number of a tracked one
-        let handler = SetsockoptHandler {
-            fd: 0,
-            level: 1,
-            optname: 2,
-            optval: 3,
-        };
         let mut state = program_state();
         let info = || SocketInfo {
             socket_type: SocketType::Stream,
@@ -530,7 +500,7 @@ mod tests {
         let mut sc = make_setsockopt(3, "SOL_IPV6", "IPV6_V6ONLY", 1);
         sc.args[0] = fd_expr(3, "UNIX:[9]");
         let mut actions = vec![];
-        handler.handle(&sc, &mut actions, &mut state).unwrap();
+        dispatch(&sc, &mut actions, &mut state);
         assert_eq!(state.proc_fd.get_sock_info(1000, 3), Some(&info()));
         assert!(actions.is_empty());
     }

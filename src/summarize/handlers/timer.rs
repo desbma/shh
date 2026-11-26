@@ -70,13 +70,13 @@ mod tests {
 
     use super::*;
     use crate::summarize::{
-        handlers::tests::{int_literal, make_syscall, named_symbol, summarize_syscall},
+        handlers::tests::{actions, int_literal, make_syscall, named_symbol, summarize_syscall},
         program_state,
+        syscall_map::SYSCALL_MAP,
     };
 
     #[test]
     fn epoll_ctl_handler_add_with_wakeup() {
-        let handler = EpollCtlHandler { op: 1, event: 3 };
         let event_struct = HashMap::from([(
             "events".to_owned(),
             Expression::Integer(IntegerExpression {
@@ -96,17 +96,11 @@ mod tests {
             ],
             0,
         );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::Wakeup]);
+        assert_eq!(actions([sc]), vec![ProgramAction::Wakeup]);
     }
 
     #[test]
     fn epoll_ctl_handler_add_without_wakeup() {
-        let handler = EpollCtlHandler { op: 1, event: 3 };
         let event_struct = HashMap::from([(
             "events".to_owned(),
             Expression::Integer(IntegerExpression {
@@ -126,17 +120,11 @@ mod tests {
             ],
             0,
         );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert!(actions.is_empty());
+        assert!(actions([sc]).is_empty());
     }
 
     #[test]
     fn epoll_ctl_handler_del_no_wakeup() {
-        let handler = EpollCtlHandler { op: 1, event: 3 };
         let event_struct = HashMap::from([(
             "events".to_owned(),
             Expression::Integer(IntegerExpression {
@@ -156,17 +144,12 @@ mod tests {
             ],
             0,
         );
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert!(actions.is_empty());
+        assert!(actions([sc]).is_empty());
     }
 
     #[test]
     fn epoll_ctl_handler_missing_events_field() {
-        let handler = EpollCtlHandler { op: 1, event: 3 };
+        let handler = SYSCALL_MAP["epoll_ctl"];
         let event_struct = HashMap::from([]);
         let sc = make_syscall(
             "epoll_ctl",
@@ -191,7 +174,7 @@ mod tests {
 
     #[test]
     fn epoll_ctl_handler_wrong_op_type() {
-        let handler = EpollCtlHandler { op: 1, event: 3 };
+        let handler = SYSCALL_MAP["epoll_ctl"];
         let event_struct = HashMap::from([(
             "events".to_owned(),
             Expression::Integer(IntegerExpression {
@@ -224,7 +207,7 @@ mod tests {
 
     #[test]
     fn epoll_ctl_handler_wrong_event_type() {
-        let handler = EpollCtlHandler { op: 1, event: 3 };
+        let handler = SYSCALL_MAP["epoll_ctl"];
         let sc = make_syscall(
             "epoll_ctl",
             vec![
@@ -263,11 +246,7 @@ mod tests {
             (int_literal(-26114), vec![]),
         ] {
             let sc = make_syscall("timer_create", vec![clock, int_literal(0)], 0);
-            let mut actions = vec![];
-            TimerHandler { clockid: 0 }
-                .handle(&sc, &mut actions, &mut program_state())
-                .unwrap();
-            assert_eq!(actions, expected);
+            assert_eq!(actions([sc]), expected);
         }
     }
 

@@ -15,15 +15,14 @@ use crate::{
 };
 
 /// Get the directory a relative path is looked up from
-pub(super) fn lookup_dir(relfd: Option<&Expression>, cur_dir: &Path) -> Option<PathBuf> {
-    match relfd.and_then(|a| a.metadata()) {
-        Some(metadata) => fd_metadata_path(metadata).map(Path::to_path_buf),
-        None => Some(cur_dir.to_owned()),
+pub(super) fn lookup_dir<'a>(relfd: Option<&'a Expression>, cwd: &'a Path) -> Option<&'a Path> {
+    match relfd.and_then(Expression::metadata) {
+        Some(metadata) => fd_metadata_path(metadata),
+        None => Some(cwd),
     }
 }
 
-/// Make a path argument of a process absolute if possible, normalizing its separators and `.` components but not its
-/// `..` components
+/// Get the host path of a path argument of a process
 pub(super) fn resolve_path(
     path: &Path,
     relfd: Option<&Expression>,
@@ -145,39 +144,25 @@ mod tests {
 
     use super::*;
 
-    /// Build the directories of a process at the root, with the given working directory
-    fn cwd_dirs(cwd: &str) -> ProcessDirs {
-        ProcessDirs {
-            root: "/".into(),
-            cwd: cwd.into(),
+    #[test]
+    fn resolve_path_from_process_dirs() {
+        let dirs = ProcessDirs {
+            root: "/jail".into(),
+            cwd: "/jail/home".into(),
+        };
+        for (path, expected) in [
+            // chdir("/tmp")
+            ("/tmp", "/jail/tmp"),
+            // chdir("subdir")
+            ("subdir", "/jail/home/subdir"),
+            // A pathname shaped like a pseudo file (eg pipe:[12345]) is a relative path
+            ("pipe:[12345]", "/jail/home/pipe:[12345]"),
+        ] {
+            assert_eq!(
+                resolve_path(Path::new(path), None, &dirs),
+                Some(expected.into())
+            );
         }
-    }
-
-    // chdir("/tmp")
-    #[test]
-    fn resolve_absolute_path() {
-        assert_eq!(
-            resolve_path(Path::new("/tmp"), None, &cwd_dirs("/")),
-            Some(PathBuf::from("/tmp"))
-        );
-    }
-
-    // chdir("subdir")
-    #[test]
-    fn resolve_relative_path() {
-        assert_eq!(
-            resolve_path(Path::new("subdir"), None, &cwd_dirs("/home/user")),
-            Some(PathBuf::from("/home/user/subdir"))
-        );
-    }
-
-    // A pathname shaped like a pseudo file (eg pipe:[12345]) is a relative path
-    #[test]
-    fn resolve_pseudo_file_name() {
-        assert_eq!(
-            resolve_path(Path::new("pipe:[12345]"), None, &cwd_dirs("/")),
-            Some(PathBuf::from("/pipe:[12345]"))
-        );
     }
 
     #[test]

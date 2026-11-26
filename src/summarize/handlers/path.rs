@@ -274,8 +274,8 @@ mod tests {
     use super::*;
     use crate::summarize::{
         handlers::tests::{
-            binary_or_flags, buf_expr, fd_expr, int_literal, macro_expr, make_failed_syscall,
-            make_syscall, named_symbol, summarize_syscall, syscall,
+            actions, binary_or_flags, buf_expr, fd_expr, int_literal, macro_expr,
+            make_failed_syscall, make_syscall, named_symbol, summarize_syscall, syscall,
         },
         program_state, summarize,
         syscall_map::SYSCALL_MAP,
@@ -283,46 +283,22 @@ mod tests {
 
     #[test]
     fn mkdir_handler() {
-        let handler = PathHandler {
-            relfd: None,
-            path: 0,
-            follow: FollowSymlink::Never,
-            action: ProgramAction::Create,
-        };
         let sc = make_syscall("mkdir", vec![buf_expr(b"/tmp/newdir")], 0);
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::Create("/tmp/newdir".into())]);
+        assert_eq!(
+            actions([sc]),
+            vec![ProgramAction::Create("/tmp/newdir".into())]
+        );
     }
 
     #[test]
     fn mkdirat_handler() {
-        let handler = PathHandler {
-            relfd: Some(0),
-            path: 1,
-            follow: FollowSymlink::Never,
-            action: ProgramAction::Create,
-        };
         let sc = make_syscall("mkdirat", vec![int_literal(3), buf_expr(b"subdir")], 0);
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::Create("/subdir".into())]);
+        assert_eq!(actions([sc]), vec![ProgramAction::Create("/subdir".into())]);
     }
 
     #[test]
     fn mkdir_handler_wrong_path_type() {
-        let handler = PathHandler {
-            relfd: None,
-            path: 0,
-            follow: FollowSymlink::Never,
-            action: ProgramAction::Create,
-        };
+        let handler = SYSCALL_MAP["mkdir"];
         let sc = make_syscall("mkdir", vec![int_literal(42)], 0);
         let mut actions = vec![];
         let mut state = program_state();
@@ -358,12 +334,7 @@ mod tests {
                 ],
                 0,
             );
-            let mut actions = vec![];
-
-            SYSCALL_MAP["mount"]
-                .handle(&sc, &mut actions, &mut program_state())
-                .unwrap();
-            assert_eq!(actions, expected);
+            assert_eq!(actions([sc]), expected);
         }
     }
 
@@ -393,36 +364,22 @@ mod tests {
 
     #[test]
     fn stat_path_handler() {
-        let handler = PathHandler::following(0, ProgramAction::Read);
         let sc = make_syscall("stat", vec![buf_expr(b"/etc/passwd")], 0);
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::Read("/etc/passwd".into())]);
+        assert_eq!(
+            actions([sc]),
+            vec![ProgramAction::Read("/etc/passwd".into())]
+        );
     }
 
     #[test]
-    fn statat_handler() {
-        let handler = PathHandler {
-            relfd: Some(0),
-            path: 1,
-            follow: FollowSymlink::Always,
-            action: ProgramAction::Read,
-        };
-        let sc = make_syscall("statat", vec![int_literal(3), buf_expr(b"file")], 0);
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(result.is_ok());
-        assert_eq!(actions, vec![ProgramAction::Read("/file".into())]);
+    fn newfstatat_handler() {
+        let sc = make_syscall("newfstatat", vec![int_literal(3), buf_expr(b"file")], 0);
+        assert_eq!(actions([sc]), vec![ProgramAction::Read("/file".into())]);
     }
 
     #[test]
     fn stat_path_handler_wrong_type() {
-        let handler = PathHandler::following(0, ProgramAction::Read);
+        let handler = SYSCALL_MAP["stat"];
         let sc = make_syscall("stat", vec![int_literal(42)], 0);
         let mut actions = vec![];
         let mut state = program_state();
