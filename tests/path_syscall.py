@@ -293,5 +293,11 @@ match kind:
         check(libc.syscall(SYS_statfs, p, buf))
     case "statx":
         check(libc.syscall(SYS_statx, AT_FDCWD, p, 0, STATX_BASIC_STATS, buf))
+    case "thread-exec":
+        # A thread other than the process leader executes the program
+        thread = threading.Thread(target=os.execv, args=(path, [path]))
+        thread.start()
+        thread.join()
+        sys.exit(1)
     case _:
         raise ValueError(kind)

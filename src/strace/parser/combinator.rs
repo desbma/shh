@@ -84,7 +84,7 @@ fn parse_syscall_line<'a>(
         // Finished syscall
         map(
             (
-                delimited(tag("<... "), parse_name, (tag(" resumed> )"), space1)),
+                delimited(tag("<... "), parse_name, tag(" resumed>)")),
                 parse_ret_val,
             ),
             |(name, ret_val)| {
@@ -126,10 +126,9 @@ fn parse_syscall_line<'a>(
                 verify(parse_name, |name: &str| names_complete.contains(name)),
                 parse_args_incomplete,
             ),
-            |(name, args)| {
+            |(name, (args, new_pid))| {
                 ParsedLine::SyscallStart(SyscallStart {
-                    pid,
-                    rel_ts,
+                    pid: new_pid.unwrap_or(pid),
                     name: name.into(),
                     args,
                 })
@@ -139,7 +138,7 @@ fn parse_syscall_line<'a>(
         map(
             (
                 verify(parse_name, |name: &str| !names_complete.contains(name)),
-                skip_args,
+                skip_balanced_parens,
                 parse_ret_val,
             ),
             |(name, (), ret_val)| ParsedLine::Name {
@@ -187,26 +186,32 @@ fn skip_balanced_parens(i: &str) -> IResult<&str, ()> {
 }
 
 #[function_name::named]
-fn skip_args(i: &str) -> IResult<&str, ()> {
-    terminated(skip_balanced_parens, space1)
-        .parse(i)
-        .inspect(|r| dbg_parser_success!(r))
-}
-
-#[function_name::named]
 fn parse_args_complete(i: &str) -> IResult<&str, Vec<Expression>> {
     dbg_parser_entry!(i);
-    delimited(char('('), parse_args_inner, terminated(char(')'), space1))
+    delimited(char('('), parse_args_inner, char(')'))
         .parse(i)
         .inspect(|r| dbg_parser_success!(r))
 }
 
+/// Parse the arguments of a syscall that did not return yet, and the new PID of its thread if it changed
 #[function_name::named]
-fn parse_args_incomplete(i: &str) -> IResult<&str, Vec<Expression>> {
+fn parse_args_incomplete(i: &str) -> IResult<&str, (Vec<Expression>, Option<pid_t>)> {
     dbg_parser_entry!(i);
-    delimited(char('('), parse_args_inner, tag(" <unfinished ...>"))
-        .parse(i)
-        .inspect(|r| dbg_parser_success!(r))
+    preceded(
+        char('('),
+        (
+            parse_args_inner,
+            alt((
+                value(None, tag(" <unfinished ...>")),
+                map(
+                    delimited(tag(" <pid changed to "), parse_pid, tag(" ...>")),
+                    Some,
+                ),
+            )),
+        ),
+    )
+    .parse(i)
+    .inspect(|r| dbg_parser_success!(r))
 }
 
 #[function_name::named]
@@ -258,7 +263,7 @@ fn parse_in_out_argument(i: &str) -> IResult<&str, (Option<Expression>, Expressi
 fn parse_ret_val(i: &str) -> IResult<&str, Option<IntegerExpression>> {
     dbg_parser_entry!(i);
     preceded(
-        terminated(char('='), space1),
+        (space1, char('='), space1),
         map_opt(
             (
                 alt((map(parse_int_literal, Some), value(None, char('?')))),
@@ -1072,168 +1077,173 @@ mod tests {
     }
 
     #[test]
-    fn skip_args_empty() {
+    fn skip_balanced_parens_empty() {
         // getpid() = 641314
-        assert_eq!(skip_args("() ").unwrap(), ("", ()));
+        assert_eq!(skip_balanced_parens("()").unwrap(), ("", ()));
     }
 
     #[test]
-    fn skip_args_simple_flat() {
+    fn skip_balanced_parens_simple_flat() {
         // mmap(NULL, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f52a332e000
         assert_eq!(
-            skip_args("(NULL, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) ")
+            skip_balanced_parens(
+                "(NULL, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)"
+            )
+            .unwrap(),
+            ("", ())
+        );
+    }
+
+    #[test]
+    fn skip_balanced_parens_struct_arg() {
+        // rt_sigaction(SIGTERM, {sa_handler=SIG_DFL, sa_mask=~[RTMIN RT_1], sa_flags=SA_RESTORER, sa_restorer=0x7f6da716c510}, NULL, 8) = 0
+        assert_eq!(
+            skip_balanced_parens("(SIGTERM, {sa_handler=SIG_DFL, sa_mask=~[RTMIN RT_1], sa_flags=SA_RESTORER, sa_restorer=0x7f6da716c510}, NULL, 8)").unwrap(),
+            ("", ())
+        );
+    }
+
+    #[test]
+    fn skip_balanced_parens_nested_macro_calls() {
+        // bind(6<...>, {sa_family=AF_INET, sin_port=htons(8025), sin_addr=inet_addr("\x31\x32\x37\x2e\x30\x2e\x30\x2e\x31")}, 16) = 0
+        assert_eq!(
+            skip_balanced_parens(r#"(6<...>, {sa_family=AF_INET, sin_port=htons(8025), sin_addr=inet_addr("\x31\x32\x37\x2e\x30\x2e\x30\x2e\x31")}, 16)"#).unwrap(),
+            ("", ())
+        );
+    }
+
+    #[test]
+    fn skip_balanced_parens_makedev_nested() {
+        // fstat(3<path>, {st_dev=makedev(0, 0x1b), st_ino=1682452, ...}) = 0
+        assert_eq!(
+            skip_balanced_parens("(3<path>, {st_dev=makedev(0, 0x1b), st_ino=1682452, ...})")
                 .unwrap(),
             ("", ())
         );
     }
 
     #[test]
-    fn skip_args_struct_arg() {
-        // rt_sigaction(SIGTERM, {sa_handler=SIG_DFL, sa_mask=~[RTMIN RT_1], sa_flags=SA_RESTORER, sa_restorer=0x7f6da716c510}, NULL, 8) = 0
-        assert_eq!(
-            skip_args("(SIGTERM, {sa_handler=SIG_DFL, sa_mask=~[RTMIN RT_1], sa_flags=SA_RESTORER, sa_restorer=0x7f6da716c510}, NULL, 8) ").unwrap(),
-            ("", ())
-        );
-    }
-
-    #[test]
-    fn skip_args_nested_macro_calls() {
-        // bind(6<...>, {sa_family=AF_INET, sin_port=htons(8025), sin_addr=inet_addr("\x31\x32\x37\x2e\x30\x2e\x30\x2e\x31")}, 16) = 0
-        assert_eq!(
-            skip_args(r#"(6<...>, {sa_family=AF_INET, sin_port=htons(8025), sin_addr=inet_addr("\x31\x32\x37\x2e\x30\x2e\x30\x2e\x31")}, 16) "#).unwrap(),
-            ("", ())
-        );
-    }
-
-    #[test]
-    fn skip_args_makedev_nested() {
-        // fstat(3<path>, {st_dev=makedev(0, 0x1b), st_ino=1682452, ...}) = 0
-        assert_eq!(
-            skip_args("(3<path>, {st_dev=makedev(0, 0x1b), st_ino=1682452, ...}) ").unwrap(),
-            ("", ())
-        );
-    }
-
-    #[test]
-    fn skip_args_predicate_macros() {
+    fn skip_balanced_parens_predicate_macros() {
         // wait4(30247, [{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 30247
         assert_eq!(
-            skip_args("(30247, [{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) ").unwrap(),
+            skip_balanced_parens("(30247, [{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL)")
+                .unwrap(),
             ("", ())
         );
     }
 
     #[test]
-    fn skip_args_inet_pton_three_arg_macro() {
+    fn skip_balanced_parens_inet_pton_three_arg_macro() {
         // connect(93, {inet_pton(AF_INET6, "\x12\x34", &sin6_addr), sin6_scope_id=0}, 28) = 0
         assert_eq!(
-            skip_args(r#"(93, {sa_family=AF_INET6, sin6_port=htons(0), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "\x12\x34", &sin6_addr), sin6_scope_id=0}, 28) "#).unwrap(),
+            skip_balanced_parens(r#"(93, {sa_family=AF_INET6, sin6_port=htons(0), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "\x12\x34", &sin6_addr), sin6_scope_id=0}, 28)"#).unwrap(),
             ("", ())
         );
     }
 
     #[test]
-    fn skip_args_fd_deleted_annotation() {
+    fn skip_balanced_parens_fd_deleted_annotation() {
         // write(16<\x2f\x6d\x65\x6d\x66\x64\x3a...>(deleted), "\x20\x00"..., 856) = 856
         // (deleted) is balanced parens inside the outer args
         assert_eq!(
-            skip_args(r#"(16<\x2f\x6d\x65\x6d\x66\x64>(deleted), "\x20\x00"..., 856) "#).unwrap(),
+            skip_balanced_parens(r#"(16<\x2f\x6d\x65\x6d\x66\x64>(deleted), "\x20\x00"..., 856)"#)
+                .unwrap(),
             ("", ())
         );
     }
 
     #[test]
-    fn skip_args_clone3_in_out() {
+    fn skip_balanced_parens_clone3_in_out() {
         // clone3({flags=CLONE_VM|..., stack=0x7f3b7b800000} => {parent_tid=[664773]}, 88) = 664773
         assert_eq!(
-            skip_args("({flags=CLONE_VM|CLONE_FS, child_tid=0x748ef7218ce8, stack=0x748ef6a18000, stack_size=0x7ff6c0} => {parent_tid=[311668]}, 88) ").unwrap(),
+            skip_balanced_parens("({flags=CLONE_VM|CLONE_FS, child_tid=0x748ef7218ce8, stack=0x748ef6a18000, stack_size=0x7ff6c0} => {parent_tid=[311668]}, 88)").unwrap(),
             ("", ())
         );
     }
 
     #[test]
-    fn skip_args_four_level_nesting() {
+    fn skip_balanced_parens_four_level_nesting() {
         // sendmsg with msg_control=[{cmsg_data={pid=311662, uid=1000, gid=1000}}]
         assert_eq!(
-            skip_args("(8<...>, {msg_name=NULL, msg_iov=[{iov_base=\"\\x00\", iov_len=1}], msg_iovlen=1, msg_control=[{cmsg_len=28, cmsg_level=SOL_SOCKET, cmsg_type=SCM_CREDENTIALS, cmsg_data={pid=311662, uid=1000, gid=1000}}], msg_controllen=32, msg_flags=0}, MSG_NOSIGNAL) ").unwrap(),
+            skip_balanced_parens("(8<...>, {msg_name=NULL, msg_iov=[{iov_base=\"\\x00\", iov_len=1}], msg_iovlen=1, msg_control=[{cmsg_len=28, cmsg_level=SOL_SOCKET, cmsg_type=SCM_CREDENTIALS, cmsg_data={pid=311662, uid=1000, gid=1000}}], msg_controllen=32, msg_flags=0}, MSG_NOSIGNAL)").unwrap(),
             ("", ())
         );
     }
 
     #[test]
-    fn skip_args_epoll_pwait_array_of_structs() {
+    fn skip_balanced_parens_epoll_pwait_array_of_structs() {
         // epoll_pwait(4<...>, [{events=EPOLLOUT, data={u32=833093633, u64=9163493471957811201}}], 128, 0, NULL, 0) = 2
         assert_eq!(
-            skip_args("(4<...>, [{events=EPOLLOUT, data={u32=833093633, u64=9163493471957811201}}, {events=EPOLLOUT, data={u32=800587777, u64=9163493471925305345}}], 128, 0, NULL, 0) ").unwrap(),
+            skip_balanced_parens("(4<...>, [{events=EPOLLOUT, data={u32=833093633, u64=9163493471957811201}}, {events=EPOLLOUT, data={u32=800587777, u64=9163493471925305345}}], 128, 0, NULL, 0)").unwrap(),
             ("", ())
         );
     }
 
     #[test]
-    fn skip_args_prlimit64_multiplication() {
+    fn skip_balanced_parens_prlimit64_multiplication() {
         // prlimit64(0, RLIMIT_NOFILE, {rlim_cur=512*1024, rlim_max=512*1024}, NULL) = 0
         assert_eq!(
-            skip_args("(0, RLIMIT_NOFILE, {rlim_cur=512*1024, rlim_max=512*1024}, NULL) ").unwrap(),
+            skip_balanced_parens(
+                "(0, RLIMIT_NOFILE, {rlim_cur=512*1024, rlim_max=512*1024}, NULL)"
+            )
+            .unwrap(),
             ("", ())
         );
     }
 
     #[test]
-    fn skip_args_leaves_remainder() {
-        // Verify skip_args leaves the return value as remainder
-        assert_eq!(skip_args("(NULL, 8192) = 0").unwrap(), ("= 0", ()));
+    fn skip_balanced_parens_leaves_remainder() {
+        // Verify skip_balanced_parens leaves the return value as remainder
+        assert_eq!(
+            skip_balanced_parens("(NULL, 8192) = 0").unwrap(),
+            (" = 0", ())
+        );
     }
 
     #[test]
-    fn skip_args_no_trailing_space() {
-        // Missing trailing space after closing paren should fail
-        assert!(skip_args("()").is_err());
-    }
-
-    #[test]
-    fn skip_args_unbalanced_open() {
+    fn skip_balanced_parens_unbalanced_open() {
         // Unbalanced parens should fail
-        assert!(skip_args("((abc) ").is_err());
+        assert!(skip_balanced_parens("((abc)").is_err());
     }
 
     #[test]
-    fn skip_args_no_open_paren() {
+    fn skip_balanced_parens_no_open_paren() {
         // No opening paren should fail
-        assert!(skip_args("abc) ").is_err());
+        assert!(skip_balanced_parens("abc)").is_err());
     }
 
     #[test]
-    fn skip_args_sendto_netlink_mixed_array() {
+    fn skip_balanced_parens_sendto_netlink_mixed_array() {
         // sendto with [{struct}, "raw bytes"] mixed array
         assert_eq!(
-            skip_args(r#"(5<...>, [{nlmsg_len=40, nlmsg_type=0x14, nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK|0x600, nlmsg_seq=0, nlmsg_pid=1}, "\x02\x08\x80\xfe"], 40, 0, {sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, 12) "#).unwrap(),
+            skip_balanced_parens(r#"(5<...>, [{nlmsg_len=40, nlmsg_type=0x14, nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK|0x600, nlmsg_seq=0, nlmsg_pid=1}, "\x02\x08\x80\xfe"], 40, 0, {sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, 12)"#).unwrap(),
             ("", ())
         );
     }
 
     #[test]
-    fn skip_args_capset_bitshift() {
+    fn skip_balanced_parens_capset_bitshift() {
         // capset({version=_LINUX_CAPABILITY_VERSION_3, pid=0}, {effective=1<<CAP_SYS_CHROOT, permitted=1<<CAP_SYS_CHROOT, inheritable=0}) = 0
         assert_eq!(
-            skip_args("({version=_LINUX_CAPABILITY_VERSION_3, pid=0}, {effective=1<<CAP_SYS_CHROOT, permitted=1<<CAP_SYS_CHROOT, inheritable=0}) ").unwrap(),
+            skip_balanced_parens("({version=_LINUX_CAPABILITY_VERSION_3, pid=0}, {effective=1<<CAP_SYS_CHROOT, permitted=1<<CAP_SYS_CHROOT, inheritable=0})").unwrap(),
             ("", ())
         );
     }
 
     #[test]
-    fn skip_args_ioctl_double_nested_brackets() {
+    fn skip_balanced_parens_ioctl_double_nested_brackets() {
         // ioctl with c_cc=[[VINTR]=0x3, [VQUIT]=0x1c, ...]
         assert_eq!(
-            skip_args("(2<path>, TCGETS2, {c_iflag=ICRNL|IXON|IUTF8, c_cc=[[VINTR]=0x3, [VQUIT]=0x1c, [VERASE]=0x7f], c_ispeed=38400, c_ospeed=38400}) ").unwrap(),
+            skip_balanced_parens("(2<path>, TCGETS2, {c_iflag=ICRNL|IXON|IUTF8, c_cc=[[VINTR]=0x3, [VQUIT]=0x1c, [VERASE]=0x7f], c_ispeed=38400, c_ospeed=38400})").unwrap(),
             ("", ())
         );
     }
 
     #[test]
-    fn skip_args_recvfrom_nested_error_struct() {
+    fn skip_balanced_parens_recvfrom_nested_error_struct() {
         // recvfrom with nested nlmsg error containing msg={...}
         assert_eq!(
-            skip_args("(5<...>, [{nlmsg_len=36, nlmsg_type=NLMSG_ERROR, nlmsg_flags=NLM_F_CAPPED}, {error=0, msg={nlmsg_len=40, nlmsg_type=0x14 /* NLMSG_??? */, nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK|0x600}}], 1024, 0, NULL, NULL) ").unwrap(),
+            skip_balanced_parens("(5<...>, [{nlmsg_len=36, nlmsg_type=NLMSG_ERROR, nlmsg_flags=NLM_F_CAPPED}, {error=0, msg={nlmsg_len=40, nlmsg_type=0x14 /* NLMSG_??? */, nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK|0x600}}], 1024, 0, NULL, NULL)").unwrap(),
             ("", ())
         );
     }

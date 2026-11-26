@@ -36,7 +36,7 @@ pub(crate) enum TraceItem {
 pub(crate) enum ProcessEvent {
     /// End of a thread or process
     Exit { pid: pid_t },
-    /// Successful `execve` by a thread other than its process leader
+    /// Successful exec by a thread other than its process leader
     Superseded { leader_pid: pid_t, exec_tid: pid_t },
 }
 
@@ -99,8 +99,8 @@ enum ParsedLine {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(test, derive(serde::Serialize))]
 pub(crate) struct SyscallStart {
+    /// Thread the call returns in
     pub pid: pid_t,
-    pub rel_ts: f64,
     pub name: SyscallName,
     pub args: Vec<Expression>,
 }
@@ -109,7 +109,7 @@ impl SyscallStart {
     /// Merge syscall start and end to build a complete syscall invocation description
     pub(crate) fn end(self, end: SyscallEnd) -> Syscall {
         Syscall {
-            pid: self.pid,
+            pid: end.pid,
             rel_ts: end.rel_ts,
             name: self.name,
             args: self.args,
@@ -427,7 +427,7 @@ mod tests {
         let lines = Cursor::new(
             "1       0.000001 select(4, [3], NULL, NULL, NULL <unfinished ...>
 2       0.000002 clock_gettime(CLOCK_REALTIME, {tv_sec=1130322148, tv_nsec=3977000}) = 0
-1       0.000003 <... select resumed> )      = 1 (in [3])",
+1       0.000003 <... select resumed>)      = 1 (in [3])",
         );
         let handled = HashSet::from(["select", "clock_gettime"]);
         let parser = LogParser::new(Box::new(lines), None, handled).unwrap();
@@ -456,7 +456,7 @@ mod tests {
 
         // Resumed syscall with unhandled name
         let result = parse_line(
-            "1       0.000003 <... select resumed> )      = 1 (in [3])",
+            "1       0.000003 <... select resumed>)      = 1 (in [3])",
             &HashSet::from(["openat"]),
         )
         .unwrap();
@@ -479,7 +479,7 @@ mod tests {
         let lines = Cursor::new(
             "1       0.000001 rmdir(\"\\x2f\\x61\") = -1 EACCES (Permission denied)\n\
              1       0.000002 unlink(\"\\x2f\\x61\" <unfinished ...>\n\
-             1       0.000003 <... unlink resumed> ) = -1 EACCES (Permission denied)\n\
+             1       0.000003 <... unlink resumed>) = -1 EACCES (Permission denied)\n\
              1       0.000004 access(\"\\x2f\\x61\", R_OK) = -1 ENOENT (No such file or directory)\n\
              1       0.000005 sched_yield() = 0\n",
         );
@@ -549,6 +549,38 @@ mod tests {
                     leader_pid: 1532,
                     exec_tid: 1533
                 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn thread_execve_yielded_after_superseded() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        // A thread's execve starts under its thread ID and returns under the PID of its leader
+        let lines = Cursor::new(
+            "1533       0.000001 execve(\"\\x2f\\x78\", [\"\\x78\"], [] <pid changed to 1532 ...>\n\
+             1532       0.000002 +++ superseded by execve in pid 1533 +++\n\
+             1532       0.000003 <... execve resumed>) = 0\n",
+        );
+        let handled = HashSet::from(["execve"]);
+        let ParseLineResult::Parsed(ParsedLine::Syscall(execve)) = parse_line(
+            r#"1532       0.000003 execve("\x2f\x78", ["\x78"], []) = 0"#,
+            &handled,
+        )
+        .unwrap() else {
+            panic!("Expected a complete execve");
+        };
+        let parser = LogParser::new(Box::new(lines), None, handled).unwrap();
+        let items: Vec<TraceItem> = parser.into_iter().collect::<Result<_, _>>().unwrap();
+        assert_eq!(
+            items,
+            vec![
+                TraceItem::Process(ProcessEvent::Superseded {
+                    leader_pid: 1532,
+                    exec_tid: 1533
+                }),
+                TraceItem::Complete(Box::new(execve)),
             ]
         );
     }

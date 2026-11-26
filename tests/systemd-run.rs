@@ -1949,6 +1949,25 @@ else:
     }
 
     #[test]
+    fn systemd_run_thread_exec() {
+        // Execute a program from a thread other than the process leader
+        let mut shh_opts_sets = ALL_SHH_RUN_OPTS.clone();
+        // Without path merging, nor the bind mounts of InaccessiblePaths, which systemd leaves out of NoExecPaths=
+        shh_opts_sets.push(vec![
+            "-w",
+            "--merge-paths-threshold",
+            "100",
+            "--systemd-options",
+            "NoExecPaths",
+        ]);
+        profile_and_run_with_opts(
+            &path_syscall_cmd("thread-exec", Path::new("/usr/bin/true")),
+            &shh_opts_sets,
+            false,
+        );
+    }
+
+    #[test]
     fn systemd_run_chdir_vfork() {
         // Make a relative directory from a vfork child that changed its working directory
         let dir = tempfile::tempdir_in("/var/lib").unwrap();

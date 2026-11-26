@@ -52,7 +52,8 @@ impl Strace {
                 "--kill-on-exit",
                 "--relative-timestamps",
                 "--follow-forks",
-                "--status=successful,failed",
+                // `detached` prints the start of a successful exec by a thread other than its process leader
+                "--status=successful,failed,detached",
                 "--strings-in-hex=all",
                 // Despite this, some structs are still truncated
                 "-e",
