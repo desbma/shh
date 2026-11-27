@@ -293,6 +293,7 @@ mod tests {
                 vec![ProgramAction::SetAttributes("/usr/bin/false".into())],
                 None,
             ),
+            (vec![ProgramAction::PivotRoot("/usr/lib/jail".into())], None),
         ] {
             let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
                 .iter()
@@ -373,6 +374,10 @@ mod tests {
                 vec![ProgramAction::Write("/run/user/1000/data".into())],
                 None,
             ),
+            (
+                vec![ProgramAction::PivotRoot("/home/user/jail".into())],
+                None,
+            ),
             // The empty tmpfs is read only, its base included
             (vec![ProgramAction::Write("/home".into())], None),
             (vec![ProgramAction::Create("/home/data".into())], None),
@@ -415,6 +420,9 @@ mod tests {
             let actions = [ProgramAction::Write(path.into())];
             assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
         }
+        // The empty base lacks the content of a new root
+        let actions = [ProgramAction::PivotRoot("/tmp".into())];
+        assert!(resolve(&opts, &actions, &hardening_opts).is_empty());
         // An absent entry is absent from the empty mount too, and so is a host directory a rename moves it to
         let actions = [ProgramAction::RemoveAbsentFrom("/tmp".into())];
         assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
@@ -439,6 +447,7 @@ mod tests {
             ProgramAction::SetAttributes("/tmp/data".into()),
             ProgramAction::Exec("/tmp/data".into()),
             ProgramAction::Remove("/tmp/data".into()),
+            ProgramAction::PivotRoot("/tmp/data".into()),
         ] {
             assert!(resolve(&opts, slice::from_ref(&action), &hardening_opts).is_empty());
             let actions = [action.clone(), ProgramAction::Create("/tmp/data".into())];
@@ -962,6 +971,47 @@ mod tests {
                 &[
                     "TemporaryFileSystem=/:ro",
                     "BindPaths=-/var/lib",
+                    "PrivateMounts=true",
+                ],
+            ),
+        ] {
+            let (opts, hardening_opts) = test_options_strict(&[name]);
+            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(candidates, expected);
+        }
+    }
+
+    #[test]
+    fn resolve_pivot_root() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        // The new root stays writable and executable
+        let actions = [ProgramAction::PivotRoot("/var/lib/jail".into())];
+        for (name, expected) in [
+            (
+                "ReadOnlyPaths",
+                [
+                    "ReadOnlyPaths=-/",
+                    "ReadWritePaths=-/var/lib/jail",
+                    "PrivateMounts=true",
+                ],
+            ),
+            (
+                "InaccessiblePaths",
+                [
+                    "TemporaryFileSystem=/:ro",
+                    "BindPaths=-/var/lib/jail",
+                    "PrivateMounts=true",
+                ],
+            ),
+            (
+                "NoExecPaths",
+                [
+                    "NoExecPaths=-/",
+                    "ExecPaths=-/var/lib/jail",
                     "PrivateMounts=true",
                 ],
             ),

@@ -1436,11 +1436,6 @@ mod tests {
             ("chroot", vec![src_arg.clone()], vec![&src_link, &src]),
             // 32-bit call without flags
             ("umount", vec![dst_arg.clone()], vec![&dst_link, &dst]),
-            (
-                "pivot_root",
-                vec![dst_arg.clone(), src_arg.clone()],
-                vec![&dst_link, &dst, &src_link, &src],
-            ),
             // Each path followed with its own flag
             (
                 "move_mount",

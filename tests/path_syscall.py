@@ -10,8 +10,8 @@ import sys
 import threading
 
 EVENT_TIMEOUT_S = 5
-# Values from <fcntl.h>, <linux/fs.h>, <linux/stat.h>, <sys/fanotify.h> and
-# <sys/inotify.h>
+# Values from <fcntl.h>, <linux/fs.h>, <linux/stat.h>, <sys/fanotify.h>,
+# <sys/inotify.h> and <sys/mount.h>
 AT_FDCWD = -100
 AT_HANDLE_FID = 0x200
 FAN_CLASS_NOTIF = 0
@@ -24,6 +24,10 @@ FS_IOC_FSSETXATTR = 0x401C5820
 FS_IOC_SETFLAGS = 0x40086602
 IN_MODIFY = 2
 MAX_HANDLE_SZ = 128
+MNT_DETACH = 2
+MS_BIND = 0x1000
+MS_PRIVATE = 1 << 18
+MS_REC = 0x4000
 STATX_BASIC_STATS = 0x7FF
 # x86_64 syscall numbers
 SYS_access = 21
@@ -49,6 +53,7 @@ SYS_llistxattr = 195
 SYS_name_to_handle_at = 303
 SYS_open_tree = 428
 SYS_openat2 = 437
+SYS_pivot_root = 155
 SYS_readlink = 89
 SYS_readlinkat = 267
 SYS_removexattrat = 466
@@ -269,6 +274,31 @@ match kind:
         os.chdir(path)
         os.unshare(os.CLONE_NEWPID)
         subprocess.run(["sh", "-c", "mkdir rel && rmdir rel"], check=True)
+    case "pivot-root":
+        # The process pivots into the directory bound onto itself, then makes a directory and executes a program
+        # inside it by absolute paths
+        os.unshare(os.CLONE_NEWNS)
+        check(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None))
+        check(libc.mount(p, p, None, MS_BIND, None))
+        os.chdir(path)
+        check(libc.syscall(SYS_pivot_root, b".", b"."))
+        check(libc.umount2(b".", MNT_DETACH))
+        os.chdir("/")
+        os.mkdir("/sub/new")
+        os.rmdir("/sub/new")
+        os.execv("/true", ["/true"])
+    case "pivot-root-chroot":
+        # The process pivots into the directory bound onto itself with the host's /usr bound inside, takes its
+        # working directory as root, then executes a program of the host by absolute path
+        os.unshare(os.CLONE_NEWNS)
+        check(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None))
+        check(libc.mount(p, p, None, MS_BIND, None))
+        check(libc.mount(b"/usr", p + b"/usr", None, MS_BIND | MS_REC, None))
+        os.chdir(path)
+        check(libc.syscall(SYS_pivot_root, b".", b"old"))
+        os.chroot(".")
+        check(libc.umount2(b"old", MNT_DETACH))
+        os.execv("/usr/bin/true", ["true"])
     case "readlink":
         check(libc.syscall(SYS_readlink, p, buf, len(buf)))
     case "readlink-file":

@@ -101,8 +101,8 @@ pub(crate) use path::{
     QuotactlHandler,
 };
 pub(crate) use process::{
-    ChdirHandler, ExecHandler, KillHandler, PidfdSendSignalHandler, SetSchedulerHandler,
-    SpawnHandler, UnshareHandler,
+    ChdirHandler, ExecHandler, KillHandler, PidfdSendSignalHandler, PivotRootHandler,
+    SetSchedulerHandler, SpawnHandler, UnshareHandler,
 };
 pub(crate) use sockaddr::{NetworkHandler, SockaddrArg};
 pub(crate) use socket::{DupHandler, DupQualifier, SetsockoptHandler, SocketHandler};

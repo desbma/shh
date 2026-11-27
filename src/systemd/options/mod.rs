@@ -224,6 +224,15 @@ impl MountedSubtree {
         assert!(path.is_absolute(), "{path:?}");
         path.starts_with(&self.base) && !self.exceptions.iter().any(|e| path.starts_with(e))
     }
+
+    /// Build a copy with one more exception
+    pub(crate) fn with_exception(&self, path: PathBuf) -> Self {
+        let mut updated = self.clone();
+        // Exceptions below the new one are redundant
+        updated.exceptions.retain(|e| !e.starts_with(&path));
+        updated.exceptions.push(path);
+        updated
+    }
 }
 
 /// Paths a denial applies to
@@ -503,9 +512,9 @@ impl OptionValueEffect {
             OptionValueEffect::DenyAction(denied) => !denied.denies(action),
             OptionValueEffect::ReadOnlyMount(ro_paths) => match action {
                 // A special file stays writable on a read-only mount
-                ProgramAction::Write(path_action) | ProgramAction::SetAttributes(path_action) => {
-                    !ro_paths.matches(path_action)
-                }
+                ProgramAction::Write(path_action)
+                | ProgramAction::SetAttributes(path_action)
+                | ProgramAction::PivotRoot(path_action) => !ro_paths.matches(path_action),
                 ProgramAction::Create(path_action) => {
                     !ro_paths.matches(path_action)
                         && !creates_entry_holding_exception(
@@ -526,7 +535,9 @@ impl OptionValueEffect {
                 _ => true,
             },
             OptionValueEffect::NoExecMount(noexec_paths) => match action {
-                ProgramAction::Exec(path_action) => !noexec_paths.matches(path_action),
+                ProgramAction::Exec(path_action) | ProgramAction::PivotRoot(path_action) => {
+                    !noexec_paths.matches(path_action)
+                }
                 _ => true,
             },
             OptionValueEffect::EmptyMount(empty_paths) => {
@@ -544,9 +555,10 @@ impl OptionValueEffect {
                 };
                 // A path created on the empty base, outside the exceptions mounting existing host entries
                 let created = |path: &Path| empty_paths.covers_for_read(path) && was_created(path);
+                let writable_entry =
+                    |path: &Path| !empty_paths.covers_for_write(path) || created(path);
                 let writable = |path: &Path| {
-                    !empty_paths.covers_for_write(path)
-                        || created(path)
+                    writable_entry(path)
                         // The writable base itself exists, empty
                         || (!empty_paths.base_ro && path == empty_paths.base)
                 };
@@ -561,6 +573,8 @@ impl OptionValueEffect {
                     | ProgramAction::SetAttributes(path_action) => writable(path_action),
                     // The removal needs a writable directory to fail on the absent entry
                     ProgramAction::RemoveAbsentFrom(dir) => writable(dir),
+                    // The writable base lacks the content of the new root
+                    ProgramAction::PivotRoot(path_action) => writable_entry(path_action),
                     ProgramAction::Remove(path_action) => {
                         (!empty_paths.covers_for_write(path_action)
                             && path_action
@@ -777,7 +791,8 @@ fn accessed_path(action: &ProgramAction) -> Option<&Path> {
         | ProgramAction::Exec(p)
         | ProgramAction::Create(p)
         | ProgramAction::Remove(p)
-        | ProgramAction::RemoveAbsentFrom(p) => Some(p),
+        | ProgramAction::RemoveAbsentFrom(p)
+        | ProgramAction::PivotRoot(p) => Some(p),
         _ => None,
     }
 }

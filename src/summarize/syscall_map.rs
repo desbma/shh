@@ -6,10 +6,10 @@ use super::{
         AccessHandler, ChdirHandler, DupHandler, DupQualifier, EpollCtlHandler, ExecHandler,
         FanotifyMarkHandler, FdSetAttributesHandler, FollowSymlink, IoctlHandler, KillHandler,
         LinkHandler, MemfdCreateHandler, MknodHandler, MmapHandler, MountHandler, NetworkHandler,
-        OpenHandler, PathHandler, PathPairHandler, PidfdSendSignalHandler, QuotactlHandler,
-        RemoveHandler, RenameHandler, SetSchedulerHandler, SetsockoptHandler, ShmAtHandler,
-        ShmCtlHandler, SockaddrArg, SocketHandler, SpawnHandler, StatFdHandler, SyscallHandler,
-        TimerHandler, UnshareHandler, write_path_action,
+        OpenHandler, PathHandler, PathPairHandler, PidfdSendSignalHandler, PivotRootHandler,
+        QuotactlHandler, RemoveHandler, RenameHandler, SetSchedulerHandler, SetsockoptHandler,
+        ShmAtHandler, ShmCtlHandler, SockaddrArg, SocketHandler, SpawnHandler, StatFdHandler,
+        SyscallHandler, TimerHandler, UnshareHandler, write_path_action,
     },
 };
 
@@ -302,11 +302,9 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
     },
     "pidfd_getfd" => &DupHandler { fd: 1, qualifier: Some(DupQualifier::Pidfd(0)) },
     "pidfd_send_signal" => &PidfdSendSignalHandler { pidfd: 0, sig: 1, flags: 3 },
-    "pivot_root" => &PathPairHandler {
-        paths: [
-            PathHandler::following(0, ProgramAction::Read),
-            PathHandler::following(1, ProgramAction::Read),
-        ],
+    "pivot_root" => &PivotRootHandler {
+        new_root: PathHandler::following(0, ProgramAction::Read),
+        put_old: PathHandler::following(1, ProgramAction::Read),
     },
     "pkey_mprotect" => &MmapHandler {
         prot: 2,

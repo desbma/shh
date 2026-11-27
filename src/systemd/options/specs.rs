@@ -634,7 +634,9 @@ impl OptionUpdater for ReadOnlyPaths {
         _prev_actions: &[ProgramAction],
     ) -> Option<OptionValueEffect> {
         let action_path = match action {
-            ProgramAction::Write(action_path) | ProgramAction::SetAttributes(action_path) => {
+            ProgramAction::Write(action_path)
+            | ProgramAction::SetAttributes(action_path)
+            | ProgramAction::PivotRoot(action_path) => {
                 action_path_exception(action_path.to_owned())
             }
             ProgramAction::Create(action_path)
@@ -645,18 +647,9 @@ impl OptionUpdater for ReadOnlyPaths {
             _ => return None,
         };
         match cur_effect {
-            OptionValueEffect::ReadOnlyMount(MountedSubtree { base, exceptions })
-                if action_path != Path::new("/") =>
-            {
-                // Exceptions below the new one are redundant
-                let mut new_exceptions = exceptions.clone();
-                new_exceptions.retain(|e| !e.starts_with(&action_path));
-                new_exceptions.push(action_path);
-                Some(OptionValueEffect::ReadOnlyMount(MountedSubtree {
-                    base: base.to_owned(),
-                    exceptions: new_exceptions,
-                }))
-            }
+            OptionValueEffect::ReadOnlyMount(paths) if action_path != Path::new("/") => Some(
+                OptionValueEffect::ReadOnlyMount(paths.with_exception(action_path)),
+            ),
             _ => None,
         }
     }
@@ -786,9 +779,9 @@ impl OptionUpdater for InaccessiblePaths {
             ProgramAction::Read(action_path)
             | ProgramAction::WriteSpecial(action_path)
             | ProgramAction::Exec(action_path) => (action_path.to_owned(), true),
-            ProgramAction::Write(action_path) | ProgramAction::SetAttributes(action_path) => {
-                (action_path.to_owned(), false)
-            }
+            ProgramAction::Write(action_path)
+            | ProgramAction::SetAttributes(action_path)
+            | ProgramAction::PivotRoot(action_path) => (action_path.to_owned(), false),
             ProgramAction::Create(action_path)
             | ProgramAction::Remove(action_path)
             | ProgramAction::RequireNoMountWithin(action_path)
@@ -960,24 +953,17 @@ impl OptionUpdater for NoExecPaths {
         _prev_actions: &[ProgramAction],
     ) -> Option<OptionValueEffect> {
         let action_path = match action {
-            ProgramAction::Exec(action_path) => action_path.to_owned(),
+            ProgramAction::Exec(action_path) | ProgramAction::PivotRoot(action_path) => {
+                action_path.to_owned()
+            }
             ProgramAction::RequireNoMountWithin(action_path) => action_path.parent()?.to_owned(),
             ProgramAction::RequireSameMount(path1, path2) => common_ancestor(path1, path2)?,
             _ => return None,
         };
         match cur_effect {
-            OptionValueEffect::NoExecMount(MountedSubtree { base, exceptions })
-                if action_path != Path::new("/") =>
-            {
-                // Exceptions below the new one are redundant
-                let mut new_exceptions = exceptions.clone();
-                new_exceptions.retain(|e| !e.starts_with(&action_path));
-                new_exceptions.push(action_path);
-                Some(OptionValueEffect::NoExecMount(MountedSubtree {
-                    base: base.to_owned(),
-                    exceptions: new_exceptions,
-                }))
-            }
+            OptionValueEffect::NoExecMount(paths) if action_path != Path::new("/") => Some(
+                OptionValueEffect::NoExecMount(paths.with_exception(action_path)),
+            ),
             _ => None,
         }
     }

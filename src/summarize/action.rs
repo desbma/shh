@@ -38,6 +38,8 @@ pub(crate) enum ProgramAction {
     MknodSpecial,
     /// Network (socket) activity
     NetworkActivity(Box<NetworkActivity>),
+    /// Make a directory the root of a mount namespace
+    PivotRoot(PathBuf),
     /// Access a path (open, stat, read...)
     Read(PathBuf),
     /// Remove a path

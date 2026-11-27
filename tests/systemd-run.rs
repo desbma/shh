@@ -333,6 +333,20 @@ else:
             .collect()
     }
 
+    /// Build every `shh run` option set, and one enabling the `NoExecPaths` option alone
+    fn shh_run_opts_no_exec_paths() -> Vec<Vec<&'static str>> {
+        let mut shh_opts_sets = ALL_SHH_RUN_OPTS.clone();
+        // Without path merging, nor the bind mounts of InaccessiblePaths, which systemd leaves out of NoExecPaths=
+        shh_opts_sets.push(vec![
+            "-w",
+            "--merge-paths-threshold",
+            "100",
+            "--systemd-options",
+            "NoExecPaths",
+        ]);
+        shh_opts_sets
+    }
+
     /// Build every `shh run` option set for a 32-bit program
     fn shh_run_opts_32bit() -> Vec<Vec<&'static str>> {
         ALL_SHH_RUN_OPTS
@@ -1935,6 +1949,52 @@ else:
     }
 
     #[test]
+    fn systemd_run_pivot_root() {
+        // Make a directory and execute a program by absolute paths inside a directory bound onto itself, after
+        // pivoting into it
+        let jail = tempfile::tempdir_in("/var/lib").unwrap();
+        fs::create_dir(jail.path().join("sub")).unwrap();
+        compile_c(
+            "int main(void) { return 0; }",
+            &["-static"],
+            &jail.path().join("true"),
+        );
+        profile_and_run_with_opts(
+            &path_syscall_cmd("pivot-root", jail.path()),
+            &shh_run_opts_no_exec_paths(),
+            false,
+        );
+    }
+
+    #[test]
+    fn systemd_run_pivot_root_chroot() {
+        // Execute a host program bound inside a directory bound onto itself, after pivoting into it and taking the
+        // working directory as root
+        let jail = tempfile::tempdir_in("/var/lib").unwrap();
+        for dir in ["usr", "old"] {
+            fs::create_dir(jail.path().join(dir)).unwrap();
+        }
+        // The dynamic loader of the program is looked up through them
+        for link in ["lib", "lib64"] {
+            let target = fs::read_link(Path::new("/").join(link)).unwrap();
+            unix::fs::symlink(target, jail.path().join(link)).unwrap();
+        }
+        // Without the thresholds merging the executed paths into /usr, an ExecPaths= exception systemd 257 drops
+        // under ProtectSystem=full and ReadOnlyPaths=/
+        let mut shh_opts_sets = shh_run_opts_no_exec_paths();
+        shh_opts_sets.retain(|shh_opts| {
+            !shh_opts
+                .windows(2)
+                .any(|w| matches!(w, ["--merge-paths-threshold", "1" | "2"]))
+        });
+        profile_and_run_with_opts(
+            &path_syscall_cmd("pivot-root-chroot", jail.path()),
+            &shh_opts_sets,
+            false,
+        );
+    }
+
+    #[test]
     fn systemd_run_chdir_fork() {
         // Make a relative directory after a child process changed its own working directory
         let dir = tempfile::tempdir_in("/var/lib").unwrap();
@@ -1951,18 +2011,9 @@ else:
     #[test]
     fn systemd_run_thread_exec() {
         // Execute a program from a thread other than the process leader
-        let mut shh_opts_sets = ALL_SHH_RUN_OPTS.clone();
-        // Without path merging, nor the bind mounts of InaccessiblePaths, which systemd leaves out of NoExecPaths=
-        shh_opts_sets.push(vec![
-            "-w",
-            "--merge-paths-threshold",
-            "100",
-            "--systemd-options",
-            "NoExecPaths",
-        ]);
         profile_and_run_with_opts(
             &path_syscall_cmd("thread-exec", Path::new("/usr/bin/true")),
-            &shh_opts_sets,
+            &shh_run_opts_no_exec_paths(),
             false,
         );
     }

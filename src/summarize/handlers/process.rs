@@ -17,7 +17,7 @@ use nix::{
 };
 
 use super::{
-    ExtractArg as _, HandlerError, SyscallHandler,
+    ExtractArg as _, HandlerError, PathHandler, SyscallHandler,
     fd_fs::fd_path,
     integer_arg, path_arg, pidfd_pid,
     walk::{resolve_path, traverse_path},
@@ -60,6 +60,40 @@ impl SyscallHandler for ChdirHandler {
             match self {
                 Self::RootPath(_) => changed.root = dir,
                 Self::WorkingPath(_) | Self::WorkingFd(_) => changed.cwd = dir,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Handler for `pivot_root` syscall
+pub(crate) struct PivotRootHandler {
+    pub new_root: PathHandler,
+    pub put_old: PathHandler,
+}
+
+impl SyscallHandler for PivotRootHandler {
+    fn handle(
+        &self,
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        state: &mut ProgramState,
+    ) -> Result<(), HandlerError> {
+        let new_root = self
+            .new_root
+            .handle_path(sc, actions, state)?
+            .filter(|_| sc.is_successful());
+        if let Some(new_root) = &new_root {
+            actions.push(ProgramAction::PivotRoot(new_root.to_owned()));
+        }
+        // Both paths resolve from the directories of before the call
+        self.put_old.handle(sc, actions, state)?;
+        if let Some(new_root) = new_root {
+            let mut dirs = state.dirs.get_mut(sc.pid);
+            // The root keeps its path, and a working directory below the new root its place below the root
+            if let Ok(below) = dirs.cwd.strip_prefix(&new_root) {
+                let cwd = dirs.root.join(below);
+                dirs.cwd = cwd;
             }
         }
         Ok(())
@@ -358,6 +392,7 @@ where
 mod tests {
     use std::{
         collections::HashMap,
+        ffi::OsStr,
         iter,
         os::unix::{self, ffi::OsStrExt as _},
     };
@@ -709,6 +744,103 @@ x86_Thread_features_locked:
                 ProgramAction::Read("/etc/hosts".into()),
             ]
         );
+    }
+
+    /// Build a `pivot_root` call
+    fn pivot_root(pid: pid_t, new_root: impl AsRef<OsStr>, put_old: impl AsRef<OsStr>) -> Syscall {
+        proc_syscall(
+            pid,
+            "pivot_root",
+            vec![
+                buf_expr(new_root.as_ref().as_bytes()),
+                buf_expr(put_old.as_ref().as_bytes()),
+            ],
+            0,
+        )
+    }
+
+    #[test]
+    fn pivot_root_follows_final_symlinks() {
+        // Both paths follow their symlinks
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let jail = tmp_dir.path().join("jail");
+        let link = tmp_dir.path().join("link");
+        fs::create_dir(&jail).unwrap();
+        unix::fs::symlink(&jail, &link).unwrap();
+        assert_eq!(
+            actions([pivot_root(1000, &link, &link)]),
+            vec![
+                ProgramAction::Read(link.clone()),
+                ProgramAction::Read(jail.clone()),
+                ProgramAction::PivotRoot(jail.clone()),
+                ProgramAction::Read(link),
+                ProgramAction::Read(jail),
+            ]
+        );
+    }
+
+    #[test]
+    fn pivot_root_rebases_working_directory() {
+        // The root keeps its path, a working directory at or below the new root its place below the root, and one
+        // outside it is left alone
+        for (cwd, new_root, put_old, expected) in [
+            (
+                "/jail",
+                ".",
+                "old",
+                vec![
+                    ProgramAction::Read("/jail".into()),
+                    ProgramAction::PivotRoot("/jail".into()),
+                    ProgramAction::Read("/jail/old".into()),
+                    ProgramAction::Create("/absolute".into()),
+                    ProgramAction::Read("/".into()),
+                    ProgramAction::Create("/new".into()),
+                    ProgramAction::Create("/rel".into()),
+                ],
+            ),
+            (
+                "/jail/sub",
+                "/jail",
+                "/jail/old",
+                vec![
+                    ProgramAction::Read("/jail/sub".into()),
+                    ProgramAction::Read("/jail".into()),
+                    ProgramAction::PivotRoot("/jail".into()),
+                    ProgramAction::Read("/jail/old".into()),
+                    ProgramAction::Create("/absolute".into()),
+                    ProgramAction::Read("/sub".into()),
+                    ProgramAction::Create("/sub/new".into()),
+                    ProgramAction::Create("/sub/rel".into()),
+                ],
+            ),
+            (
+                "/srv",
+                "/jail",
+                "/jail/old",
+                vec![
+                    ProgramAction::Read("/srv".into()),
+                    ProgramAction::Read("/jail".into()),
+                    ProgramAction::PivotRoot("/jail".into()),
+                    ProgramAction::Read("/jail/old".into()),
+                    ProgramAction::Create("/absolute".into()),
+                    ProgramAction::Read("/srv".into()),
+                    ProgramAction::Create("/srv/new".into()),
+                    ProgramAction::Create("/srv/rel".into()),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                actions([
+                    path_syscall(1000, "chdir", cwd),
+                    pivot_root(1000, new_root, put_old),
+                    path_syscall(1000, "mkdir", "/absolute"),
+                    path_syscall(1000, "chroot", "."),
+                    path_syscall(1000, "mkdir", "/new"),
+                    path_syscall(1000, "mkdir", "rel"),
+                ]),
+                expected
+            );
+        }
     }
 
     #[test]
