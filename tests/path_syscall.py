@@ -263,6 +263,12 @@ match kind:
         # struct open_how: flags, mode, resolve
         how = struct.pack("QQQ", os.O_WRONLY | os.O_CREAT, 0o644, 0)
         check(libc.syscall(SYS_openat2, AT_FDCWD, p, how, ctypes.c_size_t(len(how))))
+    case "pidns-fork":
+        # Python spawns a shell as the first process of a new PID namespace, and only the shell sees its child
+        # by a PID of that namespace; the child makes a directory relative to its inherited working directory
+        os.chdir(path)
+        os.unshare(os.CLONE_NEWPID)
+        subprocess.run(["sh", "-c", "mkdir rel && rmdir rel"], check=True)
     case "readlink":
         check(libc.syscall(SYS_readlink, p, buf, len(buf)))
     case "readlink-file":

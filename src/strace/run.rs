@@ -52,6 +52,8 @@ impl Strace {
                 "--kill-on-exit",
                 "--relative-timestamps",
                 "--follow-forks",
+                // Request PID translations into the namespace used by strace's line prefixes
+                "--decode-pids=pidns",
                 // `detached` prints the start of a successful exec by a thread other than its process leader
                 "--status=successful,failed,detached",
                 "--strings-in-hex=all",

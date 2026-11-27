@@ -284,6 +284,30 @@ mod tests {
     }
 
     #[test]
+    fn pid_namespace_translation() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let handled = HashSet::from(["clone", "kill"]);
+        for (annotated, normalized) in [
+            (
+                "23348 0.000046 clone(child_stack=NULL, flags=SIGCHLD) = 2 /* 23349 in strace's PID NS */",
+                "23348 0.000046 clone(child_stack=NULL, flags=SIGCHLD) = 23349",
+            ),
+            (
+                "25440 0.000050 kill(-2 /* 25441 in strace's PID NS */, 0) = 0",
+                "25440 0.000050 kill(-25441, 0) = 0",
+            ),
+        ] {
+            let expected = parse_line(normalized, &handled).unwrap();
+            assert!(matches!(
+                expected,
+                ParseLineResult::Parsed(ParsedLine::Syscall(_))
+            ));
+            assert_eq!(parse_line(annotated, &handled).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn newfstatat() {
         let _ = simple_logger::SimpleLogger::new().init();
 

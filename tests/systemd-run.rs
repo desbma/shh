@@ -1975,6 +1975,13 @@ else:
     }
 
     #[test]
+    fn systemd_run_pidns_fork() {
+        // Make a relative directory from a child forked inside a new PID namespace
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        profile_and_run(&path_syscall_cmd("pidns-fork", dir.path()), false);
+    }
+
+    #[test]
     fn systemd_run_32bit_abi() {
         // 32-bit x86 programs making one syscall named differently from its x86_64 call: writes on the tmpfs of
         // the test environment, reads on a pre-existing file hidden by PrivateTmp=, in the /tmp tmpfs for an

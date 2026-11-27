@@ -848,10 +848,28 @@ fn parse_int_literal_oct(i: &str) -> IResult<&str, i64> {
     .inspect(|r| dbg_parser_success!(r))
 }
 
+/// Parse a decimal integer literal, taking a PID in strace's PID namespace when strace translates it
 #[function_name::named]
 fn parse_int_literal_dec(i: &str) -> IResult<&str, i64> {
     dbg_parser_entry!(i);
-    complete::i64(i)
+    map(
+        (
+            complete::i64,
+            opt(delimited(
+                tag(" /* "),
+                parse_pid,
+                tag(" in strace's PID NS */"),
+            )),
+        ),
+        |(v, t)| match t {
+            // A negative PID names a process group
+            Some(t) if v < 0 => -i64::from(t),
+            Some(t) => i64::from(t),
+            None => v,
+        },
+    )
+    .parse(i)
+    .inspect(|r| dbg_parser_success!(r))
 }
 
 #[function_name::named]
