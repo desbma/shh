@@ -836,6 +836,25 @@ impl OptionUpdater for InaccessiblePaths {
         Some(OptionValueEffect::EmptyMount(empty_paths))
     }
 
+    fn working_dir_effect(
+        &self,
+        cur_effect: &OptionValueEffect,
+        working_dir: &Path,
+    ) -> Option<OptionValueEffect> {
+        let mut empty_paths = match cur_effect {
+            OptionValueEffect::HiddenMount(MountedSubtree { base, exceptions }) => {
+                assert!(exceptions.is_empty());
+                EmptyPathDescription::base_ro(base)
+            }
+            OptionValueEffect::EmptyMount(empty_paths) => empty_paths.to_owned(),
+            _ => return None,
+        };
+        if working_dir != empty_paths.base {
+            empty_paths.exceptions_ro.push(working_dir.to_owned());
+        }
+        Some(OptionValueEffect::EmptyMount(empty_paths))
+    }
+
     fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
         match effect {
             OptionValueEffect::EmptyMount(EmptyPathDescription {

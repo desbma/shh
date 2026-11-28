@@ -1,6 +1,6 @@
 //! Resolver code that finds options compatible with program actions
 
-use std::borrow::Cow;
+use std::{borrow::Cow, path::Path};
 
 use itertools::Itertools as _;
 
@@ -41,6 +41,7 @@ fn merge_options(
 fn actions_compatible(
     eff: &OptionValueEffect,
     actions: &[ProgramAction],
+    working_dir: &Path,
     updater: Option<&dyn OptionUpdater>,
 ) -> ActionOptionEffectCompatibility {
     let mut subeffs: Vec<Cow<'_, OptionValueEffect>> = eff.iter().map(Cow::Borrowed).collect();
@@ -64,7 +65,23 @@ fn actions_compatible(
                 *subeff = Cow::Owned(new_subeff);
                 changed = true;
             }
-            // A change made for an action can break an action checked before it
+            // Checked after the actions, which can add the exceptions keeping the working directory
+            if !subeff.allows_working_dir(working_dir, actions) {
+                let Some(new_subeff) =
+                    updater.and_then(|updater| updater.working_dir_effect(subeff, working_dir))
+                else {
+                    log::debug!(
+                        "Option effect {subeff:?} is incompatible with working directory {working_dir:?}"
+                    );
+                    return ActionOptionEffectCompatibility::Incompatible;
+                };
+                log::debug!(
+                    "Option effect {subeff:?} is incompatible with working directory {working_dir:?}, changing effect to {new_subeff:?}"
+                );
+                *subeff = Cow::Owned(new_subeff);
+                changed = true;
+            }
+            // A change can break an action checked before it
             if !changed {
                 break;
             }
@@ -90,13 +107,14 @@ fn resolve_list(
     list: &ListOptionValue,
     effects: &[OptionValueEffect],
     actions: &[ProgramAction],
+    working_dir: &Path,
     updater: Option<&dyn OptionUpdater>,
 ) -> Option<Vec<OptionWithValue<&'static str>>> {
     debug_assert_eq!(list.values.len(), effects.len());
     let mut changed_options = Vec::new();
     let mut enabled_list_vals = Vec::new();
     for (list_val, list_val_eff) in list.values.iter().zip(effects) {
-        let compatible = actions_compatible(list_val_eff, actions, updater);
+        let compatible = actions_compatible(list_val_eff, actions, working_dir, updater);
         let enable_opt_val = match list.mode {
             ListMode::WhiteList => {
                 matches!(compatible, ActionOptionEffectCompatibility::Incompatible)
@@ -131,6 +149,7 @@ fn resolve_list(
 pub(crate) fn resolve(
     opts: &Vec<OptionDescription>,
     actions: &[ProgramAction],
+    working_dir: &Path,
     hardening_opts: &HardeningOptions,
 ) -> Vec<OptionWithValue<&'static str>> {
     let mut resolved_opts = Vec::new();
@@ -143,7 +162,7 @@ pub(crate) fn resolve(
                     value: opt_value_desc.value.clone(),
                 }),
                 OptionEffect::Simple(effect) => {
-                    match actions_compatible(effect, actions, opt.updater) {
+                    match actions_compatible(effect, actions, working_dir, opt.updater) {
                         ActionOptionEffectCompatibility::Compatible => {
                             resolved_opts.push(OptionWithValue {
                                 name: opt.name,
@@ -160,7 +179,8 @@ pub(crate) fn resolve(
                     let OptionValue::List(list) = &opt_value_desc.value else {
                         unreachable!()
                     };
-                    let Some(options) = resolve_list(opt.name, list, effects, actions, opt.updater)
+                    let Some(options) =
+                        resolve_list(opt.name, list, effects, actions, working_dir, opt.updater)
                     else {
                         continue;
                     };
@@ -185,7 +205,7 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use std::{
-        fs,
+        fs, iter,
         net::IpAddr,
         num::{NonZeroU16, NonZeroUsize},
         os::unix,
@@ -295,7 +315,7 @@ mod tests {
             ),
             (vec![ProgramAction::PivotRoot("/usr/lib/jail".into())], None),
         ] {
-            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+            let candidates: Vec<_> = resolve(&opts, &actions, Path::new("/"), &hardening_opts)
                 .iter()
                 .map(ToString::to_string)
                 .collect();
@@ -329,7 +349,7 @@ mod tests {
                 "strict",
             ),
         ] {
-            let candidates = resolve(&opts, &[action], &hardening_opts);
+            let candidates = resolve(&opts, &[action], Path::new("/"), &hardening_opts);
             assert_eq!(candidates.len(), 1);
             assert_eq!(candidates[0].to_string(), format!("ProtectSystem={value}"));
         }
@@ -392,7 +412,7 @@ mod tests {
                 None,
             ),
         ] {
-            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+            let candidates: Vec<_> = resolve(&opts, &actions, Path::new("/"), &hardening_opts)
                 .iter()
                 .map(ToString::to_string)
                 .collect();
@@ -413,32 +433,47 @@ mod tests {
             value: OptionValue::Boolean(true),
         }];
 
-        assert_eq!(resolve(&opts, &[], &hardening_opts), expected);
+        assert_eq!(
+            resolve(&opts, &[], Path::new("/"), &hardening_opts),
+            expected
+        );
         let actions = [ProgramAction::Create("/tmp/data".into())];
-        assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
+        assert_eq!(
+            resolve(&opts, &actions, Path::new("/"), &hardening_opts),
+            expected
+        );
         for path in ["/tmp", "/var/tmp"] {
             let actions = [ProgramAction::Write(path.into())];
-            assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
+            assert_eq!(
+                resolve(&opts, &actions, Path::new("/"), &hardening_opts),
+                expected
+            );
         }
         // The empty base lacks the content of a new root
         let actions = [ProgramAction::PivotRoot("/tmp".into())];
-        assert!(resolve(&opts, &actions, &hardening_opts).is_empty());
+        assert!(resolve(&opts, &actions, Path::new("/"), &hardening_opts).is_empty());
         // An absent entry is absent from the empty mount too, and so is a host directory a rename moves it to
         let actions = [ProgramAction::RemoveAbsentFrom("/tmp".into())];
-        assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
+        assert_eq!(
+            resolve(&opts, &actions, Path::new("/"), &hardening_opts),
+            expected
+        );
         let actions = [
             ProgramAction::RequireSameMount("/tmp".into(), "/tmp/dir".into()),
             ProgramAction::RemoveAbsentFrom("/tmp".into()),
         ];
-        assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
+        assert_eq!(
+            resolve(&opts, &actions, Path::new("/"), &hardening_opts),
+            expected
+        );
         let actions = [ProgramAction::RemoveAbsentFrom("/tmp/dir".into())];
-        assert!(resolve(&opts, &actions, &hardening_opts).is_empty());
+        assert!(resolve(&opts, &actions, Path::new("/"), &hardening_opts).is_empty());
         // A socket bound on the empty mount is out of reach of the host
         let actions = [
             ProgramAction::Create("/tmp/sock".into()),
             ProgramAction::BindUnixSocket("/tmp/sock".into()),
         ];
-        assert!(resolve(&opts, &actions, &hardening_opts).is_empty());
+        assert!(resolve(&opts, &actions, Path::new("/"), &hardening_opts).is_empty());
 
         for action in [
             ProgramAction::Read("/tmp/data".into()),
@@ -449,11 +484,22 @@ mod tests {
             ProgramAction::Remove("/tmp/data".into()),
             ProgramAction::PivotRoot("/tmp/data".into()),
         ] {
-            assert!(resolve(&opts, slice::from_ref(&action), &hardening_opts).is_empty());
+            assert!(
+                resolve(
+                    &opts,
+                    slice::from_ref(&action),
+                    Path::new("/"),
+                    &hardening_opts
+                )
+                .is_empty()
+            );
             let actions = [action.clone(), ProgramAction::Create("/tmp/data".into())];
-            assert!(resolve(&opts, &actions, &hardening_opts).is_empty());
+            assert!(resolve(&opts, &actions, Path::new("/"), &hardening_opts).is_empty());
             let actions = [ProgramAction::Create("/tmp/data".into()), action];
-            assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
+            assert_eq!(
+                resolve(&opts, &actions, Path::new("/"), &hardening_opts),
+                expected
+            );
         }
     }
 
@@ -493,16 +539,28 @@ mod tests {
                     ProgramAction::Create("/tmp/data".into()),
                     access,
                 ];
-                assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
+                assert_eq!(
+                    resolve(&opts, &actions, Path::new("/"), &hardening_opts),
+                    expected
+                );
                 // Another entry an earlier command created does not count
                 actions.insert(0, ProgramAction::Create("/tmp/other".into()));
                 actions.insert(0, ProgramAction::CommandStart);
-                assert_eq!(resolve(&opts, &actions, &hardening_opts), expected);
+                assert_eq!(
+                    resolve(&opts, &actions, Path::new("/"), &hardening_opts),
+                    expected
+                );
                 actions.insert(actions.len() - 1, ProgramAction::CommandStart);
-                assert_eq!(resolve(&opts, &actions, &hardening_opts), expected_across);
+                assert_eq!(
+                    resolve(&opts, &actions, Path::new("/"), &hardening_opts),
+                    expected_across
+                );
                 // A creation may open the entry of the earlier command
                 actions.insert(actions.len() - 1, ProgramAction::Create("/tmp/data".into()));
-                assert_eq!(resolve(&opts, &actions, &hardening_opts), expected_across);
+                assert_eq!(
+                    resolve(&opts, &actions, Path::new("/"), &hardening_opts),
+                    expected_across
+                );
             }
         }
     }
@@ -607,7 +665,7 @@ mod tests {
                 None,
             ),
         ] {
-            let candidates = resolve(&opts, &actions, &hardening_opts);
+            let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
             let candidate = candidates
                 .iter()
                 .find(|c| c.name == name)
@@ -625,9 +683,12 @@ mod tests {
             name: "PrivateNetwork",
             value: OptionValue::Boolean(true),
         }];
-        assert_eq!(resolve(&opts, &[], &hardening_opts), expected);
+        assert_eq!(
+            resolve(&opts, &[], Path::new("/"), &hardening_opts),
+            expected
+        );
         let actions = [ProgramAction::HostMountNamespace];
-        assert!(resolve(&opts, &actions, &hardening_opts).is_empty());
+        assert!(resolve(&opts, &actions, Path::new("/"), &hardening_opts).is_empty());
     }
 
     #[test]
@@ -639,12 +700,15 @@ mod tests {
             name: "MemoryDenyWriteExecute",
             value: OptionValue::Boolean(true),
         }];
-        assert_eq!(resolve(&opts, &[], &hardening_opts), expected);
+        assert_eq!(
+            resolve(&opts, &[], Path::new("/"), &hardening_opts),
+            expected
+        );
         for action in [
             ProgramAction::MakeMemoryExecutable,
             ProgramAction::WriteExecuteMemoryMapping,
         ] {
-            assert!(resolve(&opts, &[action], &hardening_opts).is_empty());
+            assert!(resolve(&opts, &[action], Path::new("/"), &hardening_opts).is_empty());
         }
     }
 
@@ -676,7 +740,10 @@ mod tests {
             ProgramAction::Write("/dev/shm/data".into()),
             ProgramAction::Remove("/dev/shm/data".into()),
         ] {
-            assert_eq!(resolve(&opts, &[action], &hardening_opts), expected);
+            assert_eq!(
+                resolve(&opts, &[action], Path::new("/"), &hardening_opts),
+                expected
+            );
         }
         // Writes on the read only /dev outside the host mounts kept below it, and accesses to removed paths
         for action in [
@@ -692,7 +759,7 @@ mod tests {
             ProgramAction::Read("/dev/kmsg".into()),
             ProgramAction::Create("/dev/data".into()),
         ] {
-            assert!(resolve(&opts, &[action], &hardening_opts).is_empty());
+            assert!(resolve(&opts, &[action], Path::new("/"), &hardening_opts).is_empty());
         }
     }
 
@@ -748,7 +815,7 @@ mod tests {
                 false,
             ),
         ] {
-            let candidates = resolve(&opts, &[action], &hardening_opts);
+            let candidates = resolve(&opts, &[action], Path::new("/"), &hardening_opts);
             assert_eq!(
                 candidates
                     .iter()
@@ -776,7 +843,7 @@ mod tests {
             ProgramAction::RequireSameMount("/proc".into(), "/proc/sys/kernel".into()),
             ProgramAction::RequireNoMountWithin("/proc/sys".into()),
         ] {
-            let candidates = resolve(&opts, &[action], &hardening_opts);
+            let candidates = resolve(&opts, &[action], Path::new("/"), &hardening_opts);
             assert_eq!(
                 candidates
                     .iter()
@@ -803,7 +870,12 @@ mod tests {
                 ProgramAction::Create,
                 ProgramAction::Remove,
             ] {
-                let candidates = resolve(&opts, &[access(path.into())], &hardening_opts);
+                let candidates = resolve(
+                    &opts,
+                    &[access(path.into())],
+                    Path::new("/"),
+                    &hardening_opts,
+                );
                 assert_eq!(
                     candidates
                         .iter()
@@ -839,7 +911,7 @@ mod tests {
                 "ProtectSystem=true",
             ),
         ] {
-            let candidates = resolve(&opts, &[action], &hardening_opts);
+            let candidates = resolve(&opts, &[action], Path::new("/"), &hardening_opts);
             assert_eq!(candidates.len(), 1);
             assert_eq!(candidates[0].to_string(), expected);
         }
@@ -858,7 +930,7 @@ mod tests {
             ],
             vec![ProgramAction::RemoveAbsentFrom("/var/dir".into())],
         ] {
-            let candidates = resolve(&opts, &actions, &hardening_opts);
+            let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
             assert_eq!(candidates.len(), 3);
             assert_eq!(candidates[0].to_string(), "ReadOnlyPaths=-/");
             assert_eq!(candidates[1].to_string(), "ReadWritePaths=-/var/dir");
@@ -878,7 +950,7 @@ mod tests {
             vec![ProgramAction::Write("/var/dir/data".into()), remove],
             vec![ProgramAction::RemoveAbsentFrom("/var/dir".into())],
         ] {
-            let candidates = resolve(&opts, &actions, &hardening_opts);
+            let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
             assert_eq!(candidates.len(), 3);
             assert_eq!(candidates[0].to_string(), "TemporaryFileSystem=/:ro");
             assert_eq!(candidates[1].to_string(), "BindPaths=-/var/dir");
@@ -905,7 +977,7 @@ mod tests {
             (vec![write.clone(), set_attributes.clone()], &writable),
             (vec![set_attributes, write], &writable),
         ] {
-            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+            let candidates: Vec<_> = resolve(&opts, &actions, Path::new("/"), &hardening_opts)
                 .iter()
                 .map(ToString::to_string)
                 .collect();
@@ -939,7 +1011,7 @@ mod tests {
             (vec![write.clone(), set_attributes.clone()], writable),
             (vec![set_attributes, write], writable),
         ] {
-            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+            let candidates: Vec<_> = resolve(&opts, &actions, Path::new("/"), &hardening_opts)
                 .iter()
                 .map(ToString::to_string)
                 .collect();
@@ -976,7 +1048,7 @@ mod tests {
             ),
         ] {
             let (opts, hardening_opts) = test_options_strict(&[name]);
-            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+            let candidates: Vec<_> = resolve(&opts, &actions, Path::new("/"), &hardening_opts)
                 .iter()
                 .map(ToString::to_string)
                 .collect();
@@ -1017,7 +1089,7 @@ mod tests {
             ),
         ] {
             let (opts, hardening_opts) = test_options_strict(&[name]);
-            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+            let candidates: Vec<_> = resolve(&opts, &actions, Path::new("/"), &hardening_opts)
                 .iter()
                 .map(ToString::to_string)
                 .collect();
@@ -1035,7 +1107,7 @@ mod tests {
         let link = temp_dir.path().join("link");
         unix::fs::symlink("/nonexistent", &link).unwrap();
         let actions = vec![ProgramAction::Write(link)];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
+        let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
         assert_eq!(candidates.len(), 3);
         assert_eq!(candidates[0].to_string(), "ReadOnlyPaths=-/");
         assert_eq!(
@@ -1134,7 +1206,7 @@ mod tests {
                 test_options_strict(names)
             };
             assert_eq!(
-                resolve(&opts, actions, &hardening_opts)
+                resolve(&opts, actions, Path::new("/"), &hardening_opts)
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>(),
@@ -1218,7 +1290,7 @@ mod tests {
                 test_options_strict(&[name])
             };
             assert_eq!(
-                resolve(&opts, &actions, &hardening_opts)
+                resolve(&opts, &actions, Path::new("/"), &hardening_opts)
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>(),
@@ -1227,20 +1299,80 @@ mod tests {
         }
     }
 
+    /// Check that options resolve to a read-only root tmpfs with the given mounts on it
+    fn assert_tmpfs_root(candidates: &[OptionWithValue<&'static str>], mounts: &[&str]) {
+        let expected: Vec<_> = iter::once("TemporaryFileSystem=/:ro")
+            .chain(mounts.iter().copied())
+            .chain(iter::once("PrivateMounts=true"))
+            .collect();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
     #[test]
-    #[expect(clippy::cognitive_complexity)]
     fn resolve_inaccessible_paths() {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let (opts, hardening_opts) = test_options_strict(&["InaccessiblePaths"]);
 
-        let actions = vec![];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].to_string(), "InaccessiblePaths=-/");
+        for (actions, mounts) in [
+            (vec![], [].as_slice()),
+            (
+                vec![ProgramAction::Read("/var/data".into())],
+                &["BindReadOnlyPaths=-/var/data"],
+            ),
+            (
+                vec![
+                    ProgramAction::Exec("/usr/bin/prog".into()),
+                    ProgramAction::Read("/var/data".into()),
+                ],
+                &["BindReadOnlyPaths=-/usr/bin/prog -/var/data"],
+            ),
+            (
+                vec![
+                    ProgramAction::Exec("/usr/bin/prog".into()),
+                    ProgramAction::Write("/var/data".into()),
+                ],
+                &["BindReadOnlyPaths=-/usr/bin/prog", "BindPaths=-/var/data"],
+            ),
+            (
+                vec![
+                    ProgramAction::Exec("/usr/bin/prog".into()),
+                    ProgramAction::Create("/var/data".into()),
+                    ProgramAction::Write("/var/data".into()),
+                ],
+                &["BindReadOnlyPaths=-/usr/bin/prog", "BindPaths=-/var"],
+            ),
+            (
+                vec![
+                    ProgramAction::Exec("/usr/bin/prog".into()),
+                    ProgramAction::Create("/var/dir/data".into()),
+                    ProgramAction::Write("/var/dir/data".into()),
+                ],
+                &["BindReadOnlyPaths=-/usr/bin/prog", "BindPaths=-/var/dir"],
+            ),
+            (
+                vec![
+                    ProgramAction::Exec("/usr/bin/prog".into()),
+                    ProgramAction::Read("/var/data".into()),
+                    ProgramAction::Write("/var/data".into()),
+                ],
+                &["BindReadOnlyPaths=-/usr/bin/prog", "BindPaths=-/var/data"],
+            ),
+        ] {
+            assert_tmpfs_root(
+                &resolve(&opts, &actions, Path::new("/"), &hardening_opts),
+                mounts,
+            );
+        }
 
         let actions = vec![ProgramAction::Read("/".into())];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
+        let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
         assert_eq!(
             candidates,
             [OptionWithValue {
@@ -1253,85 +1385,83 @@ mod tests {
         };
         assert!(!opt_list.values.contains(&"/proc".to_owned()));
         assert!(!opt_list.values.contains(&"/run".to_owned()));
+    }
 
-        let actions = vec![ProgramAction::Read("/var/data".into())];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 3);
-        assert_eq!(candidates[0].to_string(), "TemporaryFileSystem=/:ro");
-        assert_eq!(candidates[1].to_string(), "BindReadOnlyPaths=-/var/data");
-        assert_eq!(candidates[2].to_string(), "PrivateMounts=true");
+    #[test]
+    fn resolve_working_directory() {
+        let _ = simple_logger::SimpleLogger::new().init();
 
-        let actions = vec![
-            ProgramAction::Exec("/usr/bin/prog".into()),
-            ProgramAction::Read("/var/data".into()),
-        ];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 3);
-        assert_eq!(candidates[0].to_string(), "TemporaryFileSystem=/:ro");
+        // The base of an empty mount exists, unlike the paths below it, and kernel API file systems are refused
+        let (opts, hardening_opts) = test_options_standard(&["ProtectHome", "PrivateTmp"]);
+        for (dir, expected) in [
+            ("/", ["ProtectHome=true", "PrivateTmp=true"].as_slice()),
+            ("/var/lib/app", &["ProtectHome=true", "PrivateTmp=true"]),
+            ("/tmp", &["ProtectHome=true", "PrivateTmp=true"]),
+            ("/home", &["ProtectHome=tmpfs", "PrivateTmp=true"]),
+            ("/home/user", &["ProtectHome=read-only", "PrivateTmp=true"]),
+            ("/tmp/app", &["ProtectHome=true"]),
+            ("/dev/shm", &[]),
+            ("/proc", &[]),
+            ("/sys", &[]),
+            ("/device", &["ProtectHome=true", "PrivateTmp=true"]),
+        ] {
+            let candidates: Vec<_> = resolve(&opts, &[], Path::new(dir), &hardening_opts)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(candidates, expected);
+        }
+
+        // An exception mounted at or below the directory keeps it, unless no action shows its host entry exists
+        let (opts, hardening_opts) = test_options_strict(&["InaccessiblePaths"]);
+        for (dirs, actions, mounts) in [
+            (["/"].as_slice(), vec![], [].as_slice()),
+            (
+                &["/var/lib/app"],
+                vec![],
+                &["BindReadOnlyPaths=-/var/lib/app"],
+            ),
+            (
+                &["/var/lib/app", "/var/lib", "/var/lib/app/conf/sub"],
+                vec![ProgramAction::Read("/var/lib/app/conf".into())],
+                &["BindReadOnlyPaths=-/var/lib/app/conf"],
+            ),
+            (
+                &["/var/lib/app"],
+                vec![ProgramAction::RemoveAbsentFrom("/var/lib/app/cache".into())],
+                &[
+                    "BindReadOnlyPaths=-/var/lib/app",
+                    "BindPaths=-/var/lib/app/cache",
+                ],
+            ),
+            (
+                &["/var/lib/app"],
+                vec![ProgramAction::Create("/var/lib/app/data/new".into())],
+                &["BindPaths=-/var/lib/app/data"],
+            ),
+        ] {
+            for dir in dirs {
+                assert_tmpfs_root(
+                    &resolve(&opts, &actions, Path::new(dir), &hardening_opts),
+                    mounts,
+                );
+            }
+        }
+        assert!(resolve(&opts, &[], Path::new("/dev/shm"), &hardening_opts).is_empty());
+        // A directory directly under the root leaves the value hiding it for an empty mount
+        let actions = [ProgramAction::Read("/".into())];
+        let candidates = resolve(&opts, &actions, Path::new("/usr"), &hardening_opts);
+        let OptionValue::List(opt_list) = &candidates[0].value else {
+            panic!();
+        };
+        assert!(!opt_list.values.contains(&"/usr".to_owned()));
         assert_eq!(
-            candidates[1].to_string(),
-            "BindReadOnlyPaths=-/usr/bin/prog -/var/data"
+            candidates[1..]
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["TemporaryFileSystem=/usr:ro", "PrivateMounts=true"]
         );
-        assert_eq!(candidates[2].to_string(), "PrivateMounts=true");
-
-        let actions = vec![
-            ProgramAction::Exec("/usr/bin/prog".into()),
-            ProgramAction::Write("/var/data".into()),
-        ];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 4);
-        assert_eq!(candidates[0].to_string(), "TemporaryFileSystem=/:ro");
-        assert_eq!(
-            candidates[1].to_string(),
-            "BindReadOnlyPaths=-/usr/bin/prog"
-        );
-        assert_eq!(candidates[2].to_string(), "BindPaths=-/var/data");
-        assert_eq!(candidates[3].to_string(), "PrivateMounts=true");
-
-        let actions = vec![
-            ProgramAction::Exec("/usr/bin/prog".into()),
-            ProgramAction::Create("/var/data".into()),
-            ProgramAction::Write("/var/data".into()),
-        ];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 4);
-        assert_eq!(candidates[0].to_string(), "TemporaryFileSystem=/:ro");
-        assert_eq!(
-            candidates[1].to_string(),
-            "BindReadOnlyPaths=-/usr/bin/prog"
-        );
-        assert_eq!(candidates[2].to_string(), "BindPaths=-/var");
-        assert_eq!(candidates[3].to_string(), "PrivateMounts=true");
-
-        let actions = vec![
-            ProgramAction::Exec("/usr/bin/prog".into()),
-            ProgramAction::Create("/var/dir/data".into()),
-            ProgramAction::Write("/var/dir/data".into()),
-        ];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 4);
-        assert_eq!(candidates[0].to_string(), "TemporaryFileSystem=/:ro");
-        assert_eq!(
-            candidates[1].to_string(),
-            "BindReadOnlyPaths=-/usr/bin/prog"
-        );
-        assert_eq!(candidates[2].to_string(), "BindPaths=-/var/dir");
-        assert_eq!(candidates[3].to_string(), "PrivateMounts=true");
-
-        let actions = vec![
-            ProgramAction::Exec("/usr/bin/prog".into()),
-            ProgramAction::Read("/var/data".into()),
-            ProgramAction::Write("/var/data".into()),
-        ];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
-        assert_eq!(candidates.len(), 4);
-        assert_eq!(candidates[0].to_string(), "TemporaryFileSystem=/:ro");
-        assert_eq!(
-            candidates[1].to_string(),
-            "BindReadOnlyPaths=-/usr/bin/prog"
-        );
-        assert_eq!(candidates[2].to_string(), "BindPaths=-/var/data");
-        assert_eq!(candidates[3].to_string(), "PrivateMounts=true");
     }
 
     /// Resolve the named options with a merge threshold of 2, and return them except the host dependent
@@ -1342,7 +1472,7 @@ mod tests {
             merge_paths_threshold: NonZeroUsize::new(2).unwrap(),
             ..hardening_opts
         };
-        resolve(&opts, actions, &hardening_opts)
+        resolve(&opts, actions, Path::new("/"), &hardening_opts)
             .iter()
             .filter(|o| o.name != "InaccessiblePaths")
             .map(ToString::to_string)
@@ -2135,7 +2265,7 @@ mod tests {
                 }
                 .into(),
             )];
-            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+            let candidates: Vec<_> = resolve(&opts, &actions, Path::new("/"), &hardening_opts)
                 .iter()
                 .map(ToString::to_string)
                 .collect();
@@ -2177,7 +2307,7 @@ mod tests {
                     [vec![other_rules], firewalling_rules].concat(),
                 ),
             ] {
-                let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+                let candidates: Vec<_> = resolve(&opts, &actions, Path::new("/"), &hardening_opts)
                     .iter()
                     .map(ToString::to_string)
                     .collect();
@@ -2214,7 +2344,7 @@ mod tests {
                 }
                 .into(),
             )];
-            let candidates: Vec<_> = resolve(&opts, &actions, &hardening_opts)
+            let candidates: Vec<_> = resolve(&opts, &actions, Path::new("/"), &hardening_opts)
                 .iter()
                 .map(ToString::to_string)
                 .collect();
@@ -2229,7 +2359,7 @@ mod tests {
         let (opts, hardening_opts) = test_options_standard(&["ProtectKernelTunables"]);
 
         let actions = vec![ProgramAction::Write("/proc/mtrr".into())];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
+        let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
         assert!(candidates.is_empty());
     }
 
@@ -2240,7 +2370,7 @@ mod tests {
         let (opts, hardening_opts) = test_options_standard(&["CapabilityBoundingSet"]);
 
         let actions = vec![ProgramAction::Syscalls(["ptrace".into()].into())];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
+        let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
         assert_eq!(candidates.len(), 1);
         assert!(!candidates[0].to_string().contains("CAP_SYS_PTRACE"));
     }
@@ -2259,7 +2389,7 @@ mod tests {
                 false,
             ),
         ] {
-            let candidates = resolve(&opts, &[action], &hardening_opts);
+            let candidates = resolve(&opts, &[action], Path::new("/"), &hardening_opts);
             assert_eq!(candidates.len(), 1);
             assert_eq!(
                 candidates[0].to_string().contains("CAP_KILL"),
@@ -2280,7 +2410,7 @@ mod tests {
             (ProgramAction::AcceptKeyboardSignal, false),
             (ProgramAction::Syscalls(["vhangup".into()].into()), false),
         ] {
-            let candidates = resolve(&opts, &[action], &hardening_opts);
+            let candidates = resolve(&opts, &[action], Path::new("/"), &hardening_opts);
             assert_eq!(candidates.len(), 1);
             assert_eq!(
                 candidates[0].to_string().contains("CAP_SYS_TTY_CONFIG"),
@@ -2307,7 +2437,7 @@ mod tests {
             ),
             (ProgramAction::Create(path.into()), true),
         ] {
-            let candidates = resolve(&opts, &[action], &hardening_opts);
+            let candidates = resolve(&opts, &[action], Path::new("/"), &hardening_opts);
             assert_eq!(candidates.len(), 1);
             assert_eq!(
                 candidates[0].to_string().contains("CAP_BLOCK_SUSPEND"),
@@ -2326,7 +2456,7 @@ mod tests {
             (ProgramAction::Read("/dev/kmsg".into()), false),
             (ProgramAction::WriteSpecial("/dev/kmsg".into()), true),
         ] {
-            let candidates = resolve(&opts, &[action], &hardening_opts);
+            let candidates = resolve(&opts, &[action], Path::new("/"), &hardening_opts);
             assert_eq!(candidates.len(), 1);
             assert_eq!(
                 candidates[0].to_string().contains("CAP_SYSLOG"),
@@ -2352,7 +2482,7 @@ mod tests {
                 }
                 .into(),
             )];
-            let candidates = resolve(&opts, &actions, &hardening_opts);
+            let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
             assert_eq!(candidates.len(), 1);
             assert_eq!(
                 candidates[0].to_string(),
@@ -2377,7 +2507,7 @@ mod tests {
             }
             .into(),
         )];
-        let candidates = resolve(&opts, &actions, &hardening_opts);
+        let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
         assert_eq!(candidates.len(), 1);
         assert!(!candidates[0].to_string().contains("CAP_NET_RAW"));
     }

@@ -166,10 +166,8 @@ fn main() -> anyhow::Result<()> {
             });
 
             // Initialize state
-            let state = summarize::ProgramState::new(
-                env::current_dir().context("Failed to read current directory")?,
-                sysctl_state.ipv6_bindv6only,
-            );
+            let working_dir = env::current_dir().context("Failed to read current directory")?;
+            let state = summarize::ProgramState::new(&working_dir, sysctl_state.ipv6_bindv6only);
 
             // Summarize actions
             let handled = summarize::handled_syscall_names();
@@ -188,7 +186,8 @@ fn main() -> anyhow::Result<()> {
                 postcard::to_io(&actions, &mut file).context("Failed to serialize profile")?;
             } else {
                 // Resolve
-                let resolved_opts = systemd::resolve(&sd_opts, &actions, &hardening_opts);
+                let resolved_opts =
+                    systemd::resolve(&sd_opts, &actions, &working_dir, &hardening_opts);
 
                 // Report
                 systemd::report_options(resolved_opts);
@@ -229,7 +228,8 @@ fn main() -> anyhow::Result<()> {
             log::debug!("{actions:?}");
 
             // Resolve
-            let resolved_opts = systemd::resolve(&sd_opts, &actions, &hardening_opts);
+            let working_dir = env::current_dir().context("Failed to read current directory")?;
+            let resolved_opts = systemd::resolve(&sd_opts, &actions, &working_dir, &hardening_opts);
 
             // Report
             systemd::report_options(resolved_opts);

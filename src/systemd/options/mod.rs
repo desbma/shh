@@ -35,6 +35,8 @@ const PROTECT_SYSTEM_PATHS: [&str; 7] =
 const PROTECT_SYSTEM_FULL_PATH: &str = "/etc";
 /// Paths `ProtectHome=` mounts
 const PROTECT_HOME_PATHS: [&str; 3] = ["/home", "/root", "/run/user"];
+/// Mount points of the kernel API file systems
+const API_VFS_PATHS: [&str; 3] = ["/dev", "/proc", "/sys"];
 
 /// Iterate over the paths `ProtectSystem=` and `ProtectHome=` can put a read-only entry on
 // systemd, 262 included, loses an exec attribute set on one of them when a parent is read-only too:
@@ -46,7 +48,7 @@ fn protect_read_only_paths() -> impl Iterator<Item = &'static str> {
         .chain(PROTECT_HOME_PATHS)
 }
 
-/// Callbacks to dynamically update an option to make it compatible with an action
+/// Callbacks to dynamically update an option to make it compatible with the profiled commands
 pub(crate) trait OptionUpdater: fmt::Debug {
     /// Widen a single effect into one compatible with an action, or return `None` if impossible
     fn effect(
@@ -55,6 +57,15 @@ pub(crate) trait OptionUpdater: fmt::Debug {
         action: &ProgramAction,
         prev_actions: &[ProgramAction],
     ) -> Option<OptionValueEffect>;
+
+    /// Widen a single effect into one letting a command start in a working directory, or return `None` if impossible
+    fn working_dir_effect(
+        &self,
+        _cur_effect: &OptionValueEffect,
+        _working_dir: &Path,
+    ) -> Option<OptionValueEffect> {
+        None
+    }
 
     /// Generate the options of a single effect
     fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>>;
@@ -640,6 +651,27 @@ impl OptionValueEffect {
         }
     }
 
+    /// Check if a single (non-`Multiple`) effect lets a command start in a working directory, given all actions
+    pub(crate) fn allows_working_dir(&self, working_dir: &Path, actions: &[ProgramAction]) -> bool {
+        match self {
+            // systemd refuses a working directory on a kernel API file system when the service has a mount namespace
+            OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace) => {
+                !API_VFS_PATHS.iter().any(|p| working_dir.starts_with(p))
+            }
+            OptionValueEffect::HiddenMount(hidden_paths) => !hidden_paths.matches(working_dir),
+            // The base exists, and an exception mounts the host entry an access shows exists
+            OptionValueEffect::EmptyMount(empty_paths) => {
+                *working_dir == empty_paths.base
+                    || !empty_paths.covers_for_read(working_dir)
+                    || empty_paths.exceptions().any(|e| {
+                        e.starts_with(working_dir)
+                            && actions.iter().any(|a| shows_entry_within(a, e))
+                    })
+            }
+            _ => true,
+        }
+    }
+
     /// Get an iterator over effects
     pub(crate) fn iter(&self) -> slice::Iter<'_, Self> {
         match self {
@@ -818,8 +850,14 @@ fn accessed_path(action: &ProgramAction) -> Option<&Path> {
     }
 }
 
-/// Check whether a created path holds an exception at or below it, with no access at or below it earlier in the
-/// creating command, a failing removal aside
+/// Check whether an action shows a host entry exists at or below a path
+fn shows_entry_within(action: &ProgramAction, path: &Path) -> bool {
+    !matches!(action, ProgramAction::RemoveAbsentFrom(_))
+        && accessed_path(action).is_some_and(|p| p.starts_with(path))
+}
+
+/// Check whether a created path holds an exception at or below it, with no earlier action of the creating command
+/// showing an entry at or below it
 fn creates_entry_holding_exception<'a>(
     mut exceptions: impl Iterator<Item = &'a PathBuf>,
     created: &Path,
@@ -831,9 +869,7 @@ fn creates_entry_holding_exception<'a>(
             .iter()
             .rev()
             .take_while(|a| !matches!(a, ProgramAction::CommandStart))
-            .filter(|a| !matches!(a, ProgramAction::RemoveAbsentFrom(_)))
-            .filter_map(accessed_path)
-            .any(|p| p.starts_with(created))
+            .any(|a| shows_entry_within(a, created))
 }
 
 /// Find the deepest common ancestor of two paths
