@@ -115,6 +115,48 @@ if libc.syscall(SYS_openat2, AT_FDCWD, path.encode(), how, ctypes.c_size_t(len(h
     raise OSError(err, os.strerror(err), path)
 ";
 
+    /// Python script mounting an ext4 device read-only with `mount` or the new mount API, then unmounting it
+    const MOUNT_DEVICE_SCRIPT: &str = "
+import ctypes, os, sys
+
+# Values from <fcntl.h>, <linux/mount.h>, <sys/mount.h> and x86_64 <sys/syscall.h>
+AT_FDCWD = -100
+FSCONFIG_CMD_CREATE = 6
+FSCONFIG_SET_FLAG = 0
+FSCONFIG_SET_STRING = 1
+MNT_DETACH = 2
+MOVE_MOUNT_F_EMPTY_PATH = 4
+MS_RDONLY = 1
+SYS_fsconfig = 431
+SYS_fsmount = 432
+SYS_fsopen = 430
+SYS_move_mount = 429
+
+api, device, target = sys.argv[1:]
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def check(ret):
+    if ret < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), device)
+    return ret
+
+
+if api == 'mount':
+    check(libc.mount(device.encode(), target.encode(), b'ext4', MS_RDONLY, None))
+elif api == 'fsconfig':
+    fs_fd = check(libc.syscall(SYS_fsopen, b'ext4', 0))
+    check(libc.syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, b'source', device.encode(), 0))
+    check(libc.syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_FLAG, b'ro', None, 0))
+    check(libc.syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE, None, None, 0))
+    mnt_fd = check(libc.syscall(SYS_fsmount, fs_fd, 0, 0))
+    check(libc.syscall(SYS_move_mount, mnt_fd, b'', AT_FDCWD, target.encode(), MOVE_MOUNT_F_EMPTY_PATH))
+else:
+    raise ValueError(api)
+check(libc.umount2(target.encode(), MNT_DETACH))
+";
+
     /// Build the command making a syscall of a given kind on a path
     fn path_syscall_cmd<'a>(kind: &'a str, path: &'a Path) -> [&'a str; 5] {
         [
@@ -1938,6 +1980,41 @@ else:
             &[vec!["-w", "--systemd-options", "InaccessiblePaths"]],
             false,
         );
+    }
+
+    #[test]
+    fn systemd_run_mount_device() {
+        // Mount a filesystem image attached to a loop device, which only the mount calls name, through a symlink
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        let image = dir.path().join("image");
+        let target = dir.path().join("mnt");
+        fs::create_dir(&target).unwrap();
+        Command::new("mkfs.ext4")
+            .arg("-q")
+            .arg(&image)
+            .arg("16M")
+            .unwrap();
+        let losetup = Command::new("losetup")
+            .args(["--find", "--show"])
+            .arg(&image)
+            .unwrap();
+        let device = str::from_utf8(&losetup.stdout).unwrap().trim_end();
+        // A symlink to the device by the longest source path fsconfig accepts, 255 bytes
+        let name_len = 255 - dir.path().as_os_str().len() - 1;
+        let alias = dir.path().join("d".repeat(name_len));
+        unix::fs::symlink(device, &alias).unwrap();
+        for api in ["mount", "fsconfig"] {
+            let cmd = [
+                "python3",
+                "-c",
+                MOUNT_DEVICE_SCRIPT,
+                api,
+                alias.to_str().unwrap(),
+                target.to_str().unwrap(),
+            ];
+            profile_and_run(&cmd, false);
+        }
+        Command::new("losetup").args(["--detach", device]).unwrap();
     }
 
     #[test]

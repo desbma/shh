@@ -57,6 +57,8 @@ impl Strace {
                 // `detached` prints the start of a successful exec by a thread other than its process leader
                 "--status=successful,failed,detached",
                 "--strings-in-hex=all",
+                // Capture full `FSCONFIG_SET_STRING` values (kernel limit: 256 bytes including the NUL)
+                "--string-limit=256",
                 // Despite this, some structs are still truncated
                 "-e",
                 "abbrev=none",

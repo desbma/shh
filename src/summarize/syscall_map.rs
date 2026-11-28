@@ -4,12 +4,12 @@ use super::{
     action::ProgramAction,
     handlers::{
         AccessHandler, ChdirHandler, DupHandler, DupQualifier, EpollCtlHandler, ExecHandler,
-        FanotifyMarkHandler, FdSetAttributesHandler, FollowSymlink, IoctlHandler, KillHandler,
-        LinkHandler, MemfdCreateHandler, MknodHandler, MmapHandler, MountHandler, NetworkHandler,
-        OpenHandler, PathHandler, PathPairHandler, PidfdSendSignalHandler, PivotRootHandler,
-        QuotactlHandler, RemoveHandler, RenameHandler, SetSchedulerHandler, SetsockoptHandler,
-        ShmAtHandler, ShmCtlHandler, SockaddrArg, SocketHandler, SpawnHandler, StatFdHandler,
-        SyscallHandler, TimerHandler, UnshareHandler, write_path_action,
+        FanotifyMarkHandler, FdSetAttributesHandler, FollowSymlink, FsconfigHandler, IoctlHandler,
+        KillHandler, LinkHandler, MemfdCreateHandler, MknodHandler, MmapHandler, MountHandler,
+        NetworkHandler, OpenHandler, PathHandler, PathPairHandler, PidfdSendSignalHandler,
+        PivotRootHandler, QuotactlHandler, RemoveHandler, RenameHandler, SetSchedulerHandler,
+        SetsockoptHandler, ShmAtHandler, ShmCtlHandler, SockaddrArg, SocketHandler, SpawnHandler,
+        StatFdHandler, SyscallHandler, TimerHandler, UnshareHandler, write_path_action,
     },
 };
 
@@ -115,6 +115,11 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
     },
     "fork" => &SpawnHandler { clone_args: None },
     "fremovexattr" | "fsetxattr" => &FdSetAttributesHandler { fd: 0 },
+    "fsconfig" => &FsconfigHandler {
+        cmd: 1,
+        key: 2,
+        source: PathHandler::following(3, ProgramAction::Read),
+    },
     "fspick" => &PathHandler {
         relfd: Some(0),
         path: 1,

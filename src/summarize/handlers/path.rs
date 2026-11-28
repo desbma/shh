@@ -8,7 +8,10 @@ use super::{
     write_action,
 };
 use crate::{
-    strace::{Expression, IntegerExpression, IntegerExpressionValue, NamedSymbol, Syscall},
+    strace::{
+        BufferExpression, Expression, IntegerExpression, IntegerExpressionValue, NamedSymbol,
+        Syscall,
+    },
     summarize::{ProgramState, action::ProgramAction},
 };
 
@@ -111,6 +114,23 @@ impl PathHandler {
         }
         actions.push((self.action)(path.clone()));
         Ok(Some(path))
+    }
+
+    /// Push the actions the syscall takes on its path, if that path exists
+    fn handle_existing_path(
+        &self,
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        state: &ProgramState,
+    ) -> Result<(), HandlerError> {
+        let mut path_actions = Vec::new();
+        if self
+            .handle_path(sc, &mut path_actions, state)?
+            .is_some_and(|path| path.exists())
+        {
+            actions.append(&mut path_actions);
+        }
+        Ok(())
     }
 }
 
@@ -217,15 +237,46 @@ impl SyscallHandler for MountHandler {
             actions.push(ProgramAction::HostMountNamespace);
         }
         self.target.handle(sc, actions, state)?;
-        // Only bind and move look up the source; precedence is remount, bind, propagation change, then move
-        let remount = mount_flags.is_flag_set("MS_REMOUNT");
+        // Precedence is remount, bind, propagation change, move, then new mount
+        let bind = mount_flags.is_flag_set("MS_BIND");
         let propagation =
             mount_flags.is_any_flag_set(&["MS_SHARED", "MS_PRIVATE", "MS_SLAVE", "MS_UNBINDABLE"]);
-        if !remount
-            && (mount_flags.is_flag_set("MS_BIND")
-                || (!propagation && mount_flags.is_flag_set("MS_MOVE")))
+        if mount_flags.is_flag_set("MS_REMOUNT") || (propagation && !bind) {
+            return Ok(());
+        }
+        if bind || mount_flags.is_flag_set("MS_MOVE") {
+            self.source.handle(sc, actions, state)
+        } else {
+            // Depending on its filesystem type, a new mount looks its source up or takes it as a label: an existing path
+            // counts as looked up
+            self.source.handle_existing_path(sc, actions, state)
+        }
+    }
+}
+
+/// Handler for `fsconfig` syscall
+pub(crate) struct FsconfigHandler {
+    pub cmd: usize,
+    pub key: usize,
+    /// Value of the source parameter
+    pub source: PathHandler,
+}
+
+impl SyscallHandler for FsconfigHandler {
+    fn handle(
+        &self,
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        state: &mut ProgramState,
+    ) -> Result<(), HandlerError> {
+        let cmd = integer_arg(self.cmd.extract(sc)?)?;
+        let key = self.key.extract(sc)?;
+        if cmd.is_flag_set("FSCONFIG_SET_STRING")
+            && matches!(key, Expression::Buffer(BufferExpression { value, .. }) if value == b"source")
         {
-            self.source.handle(sc, actions, state)?;
+            // Depending on its filesystem type, the mount the context creates looks its source up or takes it as a
+            // label: an existing path counts as looked up
+            self.source.handle_existing_path(sc, actions, state)?;
         }
         Ok(())
     }
@@ -327,7 +378,7 @@ mod tests {
             let sc = make_syscall(
                 "mount",
                 vec![
-                    buf_expr(b"source"),
+                    named_symbol("NULL"),
                     buf_expr(b"/mnt"),
                     buf_expr(b"tmpfs"),
                     flags,
@@ -1404,12 +1455,14 @@ mod tests {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let temp_dir = tempfile::tempdir().unwrap();
-        let [src, dst, src_link, dst_link] =
-            ["src", "dst", "src_link", "dst_link"].map(|name| temp_dir.path().join(name));
+        let [src, dst, src_link, dst_link, dangling_link] =
+            ["src", "dst", "src_link", "dst_link", "dangling_link"]
+                .map(|name| temp_dir.path().join(name));
         fs::create_dir(&src).unwrap();
         fs::create_dir(&dst).unwrap();
         unix::fs::symlink(&src, &src_link).unwrap();
         unix::fs::symlink(&dst, &dst_link).unwrap();
+        unix::fs::symlink(temp_dir.path().join("absent"), &dangling_link).unwrap();
         let src_arg = buf_expr(src_link.as_os_str().as_bytes());
         let dst_arg = buf_expr(dst_link.as_os_str().as_bytes());
         let move_mount = |from: Expression, flags: Expression| {
@@ -1428,6 +1481,15 @@ mod tests {
                 named_symbol("NULL"),
                 flags,
                 named_symbol("NULL"),
+            ]
+        };
+        let fsconfig = |cmd: &str, key: Expression, value: Expression| {
+            vec![
+                int_literal(3),
+                named_symbol(cmd),
+                key,
+                value,
+                int_literal(0),
             ]
         };
         let qcmd =
@@ -1464,7 +1526,7 @@ mod tests {
                 ],
                 vec![&src, &dst],
             ),
-            // The source of a bind or a move, but not of a remount, a propagation change or a new mount
+            // The source of a bind, a move or a new mount, but not of a remount or a propagation change
             (
                 "mount",
                 mount(src_arg.clone(), binary_or_flags(&["MS_BIND", "MS_REC"])),
@@ -1499,8 +1561,58 @@ mod tests {
             ),
             (
                 "mount",
+                mount(src_arg.clone(), named_symbol("MS_RDONLY")),
+                vec![&dst_link, &dst, &src_link, &src],
+            ),
+            // A new mount source naming no path is a label
+            (
+                "mount",
                 mount(buf_expr(b"tmpfs"), int_literal(0)),
                 vec![&dst_link, &dst],
+            ),
+            // The source parameter of a filesystem context, when it names a path
+            (
+                "fsconfig",
+                fsconfig("FSCONFIG_SET_STRING", buf_expr(b"source"), src_arg.clone()),
+                vec![&src_link, &src],
+            ),
+            (
+                "fsconfig",
+                fsconfig(
+                    "FSCONFIG_SET_STRING",
+                    buf_expr(b"source"),
+                    buf_expr(b"tmpfs"),
+                ),
+                vec![],
+            ),
+            // An absent source, symlink included
+            (
+                "fsconfig",
+                fsconfig(
+                    "FSCONFIG_SET_STRING",
+                    buf_expr(b"source"),
+                    buf_expr(dangling_link.as_os_str().as_bytes()),
+                ),
+                vec![],
+            ),
+            (
+                "fsconfig",
+                fsconfig("FSCONFIG_SET_STRING", buf_expr(b"label"), src_arg.clone()),
+                vec![],
+            ),
+            (
+                "fsconfig",
+                fsconfig("FSCONFIG_SET_FLAG", buf_expr(b"ro"), named_symbol("NULL")),
+                vec![],
+            ),
+            (
+                "fsconfig",
+                fsconfig(
+                    "FSCONFIG_CMD_CREATE",
+                    named_symbol("NULL"),
+                    named_symbol("NULL"),
+                ),
+                vec![],
             ),
             // The device, and the quota file of Q_QUOTAON
             (
@@ -1534,8 +1646,13 @@ mod tests {
                 .map(|path| ProgramAction::Read(path.clone()))
                 .collect();
             expected.push(ProgramAction::Syscalls([name.into()].into()));
+            // Relative labels resolve inside the temporary directory, where nothing has their name
             assert_eq!(
-                summarize([Ok(syscall(name, args))], program_state()).unwrap(),
+                summarize(
+                    [Ok(syscall(name, args))],
+                    ProgramState::new(temp_dir.path(), false)
+                )
+                .unwrap(),
                 expected
             );
         }
