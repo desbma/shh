@@ -1,6 +1,13 @@
 //! Path syscall handlers
 
-use std::{os::unix::ffi::OsStrExt as _, path::PathBuf};
+use std::{
+    ffi::OsString,
+    iter,
+    os::unix::ffi::{OsStrExt as _, OsStringExt as _},
+    path::{Path, PathBuf},
+};
+
+use itertools::Itertools as _;
 
 use super::{
     ExtractArg as _, HandlerError, SyscallHandler, integer_arg, path_arg,
@@ -9,10 +16,10 @@ use super::{
 };
 use crate::{
     strace::{
-        BufferExpression, Expression, IntegerExpression, IntegerExpressionValue, NamedSymbol,
-        Syscall,
+        BufferExpression, BufferType, Expression, IntegerExpression, IntegerExpressionValue,
+        NamedSymbol, Syscall,
     },
-    summarize::{ProgramState, action::ProgramAction},
+    summarize::{ProcessDirs, ProgramState, action::ProgramAction},
 };
 
 /// Whether a path syscall acts on the target of the path's last component when it is a symlink
@@ -74,9 +81,9 @@ impl PathHandler {
                 if relfd.and_then(Expression::metadata).is_none() {
                     return Ok(None);
                 }
-                PathBuf::new()
+                Path::new("")
             }
-            other => path_arg(other)?.to_owned(),
+            other => path_arg(other)?,
         };
         let path_bytes = path.as_os_str().as_bytes();
         let trailing_slash = path_bytes.ends_with(b"/");
@@ -97,7 +104,7 @@ impl PathHandler {
         let traverse = !path_bytes.is_empty();
 
         let dirs = state.dirs.get(sc.pid);
-        let Some(mut path) = resolve_path(&path, relfd, &dirs) else {
+        let Some(mut path) = resolve_path(path, relfd, &dirs) else {
             return Ok(None);
         };
         if traverse {
@@ -114,23 +121,6 @@ impl PathHandler {
         }
         actions.push((self.action)(path.clone()));
         Ok(Some(path))
-    }
-
-    /// Push the actions the syscall takes on its path, if that path exists
-    fn handle_existing_path(
-        &self,
-        sc: &Syscall,
-        actions: &mut Vec<ProgramAction>,
-        state: &ProgramState,
-    ) -> Result<(), HandlerError> {
-        let mut path_actions = Vec::new();
-        if self
-            .handle_path(sc, &mut path_actions, state)?
-            .is_some_and(|path| path.exists())
-        {
-            actions.append(&mut path_actions);
-        }
-        Ok(())
     }
 }
 
@@ -218,11 +208,96 @@ impl SyscallHandler for FanotifyMarkHandler {
     }
 }
 
+/// Split bytes on a separator not escaped by a backslash
+fn split_unescaped(bytes: &[u8], separator: u8) -> impl Iterator<Item = &[u8]> {
+    let mut escaped = false;
+    bytes.split(move |&b| {
+        let split = !escaped && b == separator;
+        escaped = !escaped && b == b'\\';
+        split
+    })
+}
+
+/// Remove the backslashes escaping bytes
+fn unescape(bytes: &[u8]) -> Vec<u8> {
+    let mut bytes = bytes.iter().copied();
+    iter::from_fn(|| match bytes.next()? {
+        b'\\' => bytes.next(),
+        b => Some(b),
+    })
+    .collect()
+}
+
+/// Get the paths a mount option value may name: itself, unescaped, and each unescaped part between unescaped colons
+fn option_value_paths(value: &[u8]) -> impl Iterator<Item = PathBuf> {
+    [value.to_vec(), unescape(value)]
+        .into_iter()
+        .chain(split_unescaped(value, b':').map(unescape))
+        .filter(|bytes| !bytes.is_empty())
+        .map(|bytes| PathBuf::from(OsString::from_vec(bytes)))
+        .unique()
+}
+
+/// Push the reads of a path a mount may look up, following symlinks, if that path exists
+fn read_existing_mount_path(path: &Path, dirs: &ProcessDirs, actions: &mut Vec<ProgramAction>) {
+    let Some(mut resolved) = resolve_path(path, None, dirs) else {
+        return;
+    };
+    let mut reads = Vec::new();
+    // An empty path designates the working directory, already resolved
+    if !path.as_os_str().is_empty() {
+        traverse_path(&mut resolved, &dirs.root, true, &mut reads);
+    }
+    if resolved.exists() {
+        actions.append(&mut reads);
+        actions.push(ProgramAction::Read(resolved));
+    }
+}
+
 /// Handler for mount syscall
 pub(crate) struct MountHandler {
     pub source: PathHandler,
     pub target: PathHandler,
     pub flags: usize,
+    pub data: usize,
+}
+
+impl MountHandler {
+    /// Push the actions the syscall takes on the existing paths the values of its data may name
+    fn handle_data(
+        &self,
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        state: &ProgramState,
+    ) -> Result<(), HandlerError> {
+        let (data, truncated) = match self.data.extract(sc)? {
+            Expression::Integer(IntegerExpression {
+                value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(s)),
+                ..
+            }) if s == "NULL" => return Ok(()),
+            Expression::Buffer(BufferExpression {
+                value,
+                type_: BufferType::Unknown,
+                truncated,
+            }) => (value, *truncated),
+            other => return Err(err_expr_type!(other)),
+        };
+        if truncated {
+            log::warn!(
+                "Data of the mount on {target:?} is cut in the trace after {len} bytes, paths it names past the cut are not recorded",
+                target = path_arg(self.target.path.extract(sc)?)?,
+                len = data.len()
+            );
+        }
+        // Options are separated by commas, and those taking a value hold it after an `=`; depending on the filesystem
+        // and the option, a value names paths to look up or not: an existing path counts as looked up
+        let dirs = state.dirs.get(sc.pid);
+        split_unescaped(data, b',')
+            .filter_map(|option| option.splitn(2, |&b| b == b'=').nth(1))
+            .flat_map(option_value_paths)
+            .for_each(|path| read_existing_mount_path(&path, &dirs, actions));
+        Ok(())
+    }
 }
 
 impl SyscallHandler for MountHandler {
@@ -239,27 +314,40 @@ impl SyscallHandler for MountHandler {
         self.target.handle(sc, actions, state)?;
         // Precedence is remount, bind, propagation change, move, then new mount
         let bind = mount_flags.is_flag_set("MS_BIND");
+        if mount_flags.is_flag_set("MS_REMOUNT") {
+            // A remount parses its data, unless it only changes the flags of a bind mount
+            return if bind {
+                Ok(())
+            } else {
+                self.handle_data(sc, actions, state)
+            };
+        }
         let propagation =
             mount_flags.is_any_flag_set(&["MS_SHARED", "MS_PRIVATE", "MS_SLAVE", "MS_UNBINDABLE"]);
-        if mount_flags.is_flag_set("MS_REMOUNT") || (propagation && !bind) {
+        if propagation && !bind {
             return Ok(());
         }
         if bind || mount_flags.is_flag_set("MS_MOVE") {
-            self.source.handle(sc, actions, state)
-        } else {
-            // Depending on its filesystem type, a new mount looks its source up or takes it as a label: an existing path
-            // counts as looked up
-            self.source.handle_existing_path(sc, actions, state)
+            return self.source.handle(sc, actions, state);
         }
+        // Depending on its filesystem type, a new mount looks its source up or takes it as a label: an existing path
+        // counts as looked up
+        match self.source.path.extract(sc)? {
+            Expression::Integer(IntegerExpression {
+                value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(s)),
+                ..
+            }) if s == "NULL" => (),
+            source => read_existing_mount_path(path_arg(source)?, &state.dirs.get(sc.pid), actions),
+        }
+        self.handle_data(sc, actions, state)
     }
 }
 
 /// Handler for `fsconfig` syscall
 pub(crate) struct FsconfigHandler {
     pub cmd: usize,
-    pub key: usize,
-    /// Value of the source parameter
-    pub source: PathHandler,
+    /// Value of a parameter, relative to the auxiliary descriptor for a path
+    pub value: PathHandler,
 }
 
 impl SyscallHandler for FsconfigHandler {
@@ -270,13 +358,15 @@ impl SyscallHandler for FsconfigHandler {
         state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
         let cmd = integer_arg(self.cmd.extract(sc)?)?;
-        let key = self.key.extract(sc)?;
-        if cmd.is_flag_set("FSCONFIG_SET_STRING")
-            && matches!(key, Expression::Buffer(BufferExpression { value, .. }) if value == b"source")
-        {
-            // Depending on its filesystem type, the mount the context creates looks its source up or takes it as a
-            // label: an existing path counts as looked up
-            self.source.handle_existing_path(sc, actions, state)?;
+        if cmd.is_flag_set("FSCONFIG_SET_STRING") {
+            // Depending on the filesystem and the key, a string value names paths to look up or not: an existing path
+            // counts as looked up
+            let value = path_arg(self.value.path.extract(sc)?)?;
+            let dirs = state.dirs.get(sc.pid);
+            option_value_paths(value.as_os_str().as_bytes())
+                .for_each(|path| read_existing_mount_path(&path, &dirs, actions));
+        } else if cmd.is_any_flag_set(&["FSCONFIG_SET_PATH", "FSCONFIG_SET_PATH_EMPTY"]) {
+            self.value.handle(sc, actions, state)?;
         }
         Ok(())
     }
@@ -325,7 +415,7 @@ mod tests {
     use super::*;
     use crate::summarize::{
         handlers::tests::{
-            actions, binary_or_flags, buf_expr, fd_expr, int_literal, macro_expr,
+            actions, at_fdcwd_expr, binary_or_flags, buf_expr, fd_expr, int_literal, macro_expr,
             make_failed_syscall, make_syscall, named_symbol, summarize_syscall, syscall,
         },
         program_state, summarize,
@@ -382,6 +472,7 @@ mod tests {
                     buf_expr(b"/mnt"),
                     buf_expr(b"tmpfs"),
                     flags,
+                    named_symbol("NULL"),
                 ],
                 0,
             );
@@ -1598,7 +1689,7 @@ mod tests {
             (
                 "fsconfig",
                 fsconfig("FSCONFIG_SET_STRING", buf_expr(b"label"), src_arg.clone()),
-                vec![],
+                vec![&src_link, &src],
             ),
             (
                 "fsconfig",
@@ -1655,6 +1746,185 @@ mod tests {
                 .unwrap(),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn mount_option_values_read_paths() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let tmp = temp_dir.path().to_str().unwrap();
+        let [dst, lower1, lower2, lower_link, colon, escaped, journal] = [
+            "dst",
+            "lower1",
+            "lower2",
+            "lower_link",
+            "a:b",
+            "c:d,e",
+            "lower1/journal",
+        ]
+        .map(|name| temp_dir.path().join(name));
+        for dir in [&dst, &lower1, &lower2, &colon, &escaped] {
+            fs::create_dir(dir).unwrap();
+        }
+        unix::fs::symlink(&lower2, &lower_link).unwrap();
+        let assert_reads = |name: &str, args: Vec<Expression>, reads: Vec<&PathBuf>| {
+            let mut expected: Vec<_> = reads
+                .into_iter()
+                .map(|path| ProgramAction::Read(path.clone()))
+                .collect();
+            expected.push(ProgramAction::Syscalls([name.into()].into()));
+            assert_eq!(
+                summarize(
+                    [Ok(syscall(name, args))],
+                    ProgramState::new(temp_dir.path(), false)
+                )
+                .unwrap(),
+                expected
+            );
+        };
+        let mount = |flags: Expression, data: Expression| {
+            vec![
+                buf_expr(b"overlay"),
+                buf_expr(dst.as_os_str().as_bytes()),
+                buf_expr(b"overlay"),
+                flags,
+                data,
+            ]
+        };
+        let fsconfig = |cmd: &str, key: &[u8], value: Expression, aux: Expression| {
+            vec![int_literal(3), named_symbol(cmd), buf_expr(key), value, aux]
+        };
+        for (data, reads) in [
+            // Each existing layer of a list, symlinks followed
+            (
+                format!("lowerdir={tmp}/lower1:{tmp}/lower_link"),
+                vec![&dst, &lower1, &lower_link, &lower2],
+            ),
+            // Relative values resolve against the working directory
+            (
+                "upperdir=lower1,workdir=lower2".to_owned(),
+                vec![&dst, &lower1, &lower2],
+            ),
+            // A missing path, and a flag naming an existing one
+            (format!("lowerdir={tmp}/absent,lower1"), vec![&dst]),
+            // A name holding `:`, whole or escaped, and holding an escaped `,`
+            (format!("upperdir={tmp}/a:b"), vec![&dst, &colon]),
+            (format!(r"upperdir={tmp}/c\:d\,e"), vec![&dst, &escaped]),
+            (format!(r"upperdir={tmp}/c:d\,e"), vec![&dst, &escaped]),
+            (
+                format!(r"lowerdir={tmp}/lower1:{tmp}/c\:d\,e"),
+                vec![&dst, &lower1, &escaped],
+            ),
+        ] {
+            assert_reads(
+                "mount",
+                mount(int_literal(0), buf_expr(data.as_bytes())),
+                reads,
+            );
+        }
+        // A string value, whatever its key, commas included
+        for (key, value, reads) in [
+            ("lowerdir+", "lower_link", vec![&lower_link, &lower2]),
+            ("source", "lower1", vec![&lower1]),
+            ("upperdir", "c:d,e", vec![&escaped]),
+        ] {
+            let value = format!("{tmp}/{value}");
+            assert_reads(
+                "fsconfig",
+                fsconfig(
+                    "FSCONFIG_SET_STRING",
+                    key.as_bytes(),
+                    buf_expr(value.as_bytes()),
+                    int_literal(0),
+                ),
+                reads,
+            );
+        }
+        let device =
+            |flags: Expression| mount(flags, buf_expr(format!("device={tmp}/lower1").as_bytes()));
+        for (name, args, reads) in [
+            // A remount parses its data, unless it only changes the flags of a bind mount
+            (
+                "mount",
+                device(named_symbol("MS_REMOUNT")),
+                vec![&dst, &lower1],
+            ),
+            (
+                "mount",
+                device(binary_or_flags(&["MS_REMOUNT", "MS_BIND"])),
+                vec![&dst],
+            ),
+            // The data of a bind is not read
+            (
+                "mount",
+                vec![
+                    buf_expr(lower1.as_os_str().as_bytes()),
+                    buf_expr(dst.as_os_str().as_bytes()),
+                    named_symbol("NULL"),
+                    named_symbol("MS_BIND"),
+                    int_literal(0x7ffd_5a3c_1e40),
+                ],
+                vec![&dst, &lower1],
+            ),
+            // The visible values of cut data
+            (
+                "mount",
+                mount(
+                    int_literal(0),
+                    Expression::Buffer(BufferExpression {
+                        value: format!("lowerdir={tmp}/lower1:{tmp}/low").into_bytes(),
+                        type_: BufferType::Unknown,
+                        truncated: true,
+                    }),
+                ),
+                vec![&dst, &lower1],
+            ),
+            // A path value, relative to its descriptor, whether it exists or not
+            (
+                "fsconfig",
+                fsconfig(
+                    "FSCONFIG_SET_PATH",
+                    b"journal_path",
+                    buf_expr(b"journal"),
+                    fd_expr(4, &lower1),
+                ),
+                vec![&journal],
+            ),
+            (
+                "fsconfig",
+                fsconfig(
+                    "FSCONFIG_SET_PATH",
+                    b"journal_path",
+                    buf_expr(b"lower_link"),
+                    at_fdcwd_expr(tmp),
+                ),
+                vec![&lower_link, &lower2],
+            ),
+            (
+                "fsconfig",
+                fsconfig(
+                    "FSCONFIG_SET_PATH_EMPTY",
+                    b"journal_path",
+                    buf_expr(b""),
+                    fd_expr(4, &lower1),
+                ),
+                vec![&lower1],
+            ),
+            // A descriptor value names a file opened earlier
+            (
+                "fsconfig",
+                fsconfig(
+                    "FSCONFIG_SET_FD",
+                    b"upperdir",
+                    named_symbol("NULL"),
+                    fd_expr(4, &lower1),
+                ),
+                vec![],
+            ),
+        ] {
+            assert_reads(name, args, reads);
         }
     }
 

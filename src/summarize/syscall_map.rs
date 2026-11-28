@@ -117,8 +117,12 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
     "fremovexattr" | "fsetxattr" => &FdSetAttributesHandler { fd: 0 },
     "fsconfig" => &FsconfigHandler {
         cmd: 1,
-        key: 2,
-        source: PathHandler::following(3, ProgramAction::Read),
+        value: PathHandler {
+            relfd: Some(4),
+            path: 3,
+            follow: FollowSymlink::Always,
+            action: ProgramAction::Read,
+        },
     },
     "fspick" => &PathHandler {
         relfd: Some(0),
@@ -249,6 +253,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         source: PathHandler::following(0, ProgramAction::Read),
         target: PathHandler::following(1, ProgramAction::Read),
         flags: 3,
+        data: 4,
     },
     "mount_setattr" => &PathHandler {
         relfd: Some(0),

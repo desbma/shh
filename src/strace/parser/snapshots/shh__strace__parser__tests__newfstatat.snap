@@ -23,6 +23,7 @@ Parsed(Syscall(Syscall(
         104,
       ],
       type_: Unknown,
+      truncated: false,
     )),
     Struct({
       "st_atime": Integer(IntegerExpression(

@@ -155,7 +155,6 @@ impl SyscallHandler for LinkHandler {
     }
 }
 
-#[expect(clippy::unreadable_literal)]
 #[cfg(test)]
 mod tests {
     use std::{
@@ -165,14 +164,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        strace::{
-            BufferExpression, BufferType, Expression, IntegerExpression, IntegerExpressionValue,
-            NamedSymbol, TraceItem,
-        },
+        strace::Expression,
         summarize::{
             handlers::tests::{
-                actions, buf_expr, fd_expr, int_literal, make_failed_syscall, make_syscall,
-                named_symbol, summarize_syscall, syscall,
+                actions, at_fdcwd_expr, buf_expr, fd_expr, int_literal, make_failed_syscall,
+                make_syscall, named_symbol, summarize_syscall, syscall,
             },
             program_state, summarize,
         },
@@ -251,49 +247,21 @@ mod tests {
     fn relative_rename() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        let state = program_state();
-
         let temp_dir_src = tempfile::tempdir().unwrap();
         let temp_dir_dst = tempfile::tempdir().unwrap();
-        let syscalls = [Ok(TraceItem::Complete(Box::new(Syscall {
-            pid: 1068781,
-            rel_ts: 0.000083,
-            name: "renameat".into(),
-            args: vec![
-                Expression::Integer(IntegerExpression {
-                    value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(
-                        "AT_FDCWD".to_owned(),
-                    )),
-                    metadata: Some(temp_dir_src.path().as_os_str().as_bytes().to_vec()),
-                }),
-                Expression::Buffer(BufferExpression {
-                    value: "a".as_bytes().to_vec(),
-                    type_: BufferType::Unknown,
-                }),
-                Expression::Integer(IntegerExpression {
-                    value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(
-                        "AT_FDCWD".to_owned(),
-                    )),
-                    metadata: Some(temp_dir_dst.path().as_os_str().as_bytes().to_vec()),
-                }),
-                Expression::Buffer(BufferExpression {
-                    value: "b".as_bytes().to_vec(),
-                    type_: BufferType::Unknown,
-                }),
-                Expression::Integer(IntegerExpression {
-                    value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(
-                        "RENAME_NOREPLACE".to_owned(),
-                    )),
-                    metadata: None,
-                }),
+        let sc = make_syscall(
+            "renameat",
+            vec![
+                at_fdcwd_expr(temp_dir_src.path()),
+                buf_expr(b"a"),
+                at_fdcwd_expr(temp_dir_dst.path()),
+                buf_expr(b"b"),
+                named_symbol("RENAME_NOREPLACE"),
             ],
-            ret_val: Some(IntegerExpression {
-                value: IntegerExpressionValue::Literal(0),
-                metadata: None,
-            }),
-        })))];
+            0,
+        );
         assert_eq!(
-            summarize(syscalls, state).unwrap(),
+            summarize_syscall(sc),
             vec![
                 ProgramAction::RequireSameMount(
                     temp_dir_src.path().to_owned(),

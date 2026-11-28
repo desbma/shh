@@ -227,6 +227,7 @@ fn handle_sockaddr(
         && let Some(Expression::Buffer(BufferExpression {
             value: b,
             type_: BufferType::Unknown,
+            ..
         })) = addr_struct.get("sun_path")
         && let dirs = state.dirs.get(sc.pid)
         && let Some(mut path) = resolve_path(Path::new(OsStr::from_bytes(b)), None, &dirs)
@@ -418,6 +419,7 @@ mod tests {
                         Expression::Buffer(BufferExpression {
                             value: b"/run/test/sock".to_vec(),
                             type_: BufferType::AbstractPath,
+                            truncated: false,
                         }),
                     ),
                 ])),

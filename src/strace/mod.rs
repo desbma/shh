@@ -71,6 +71,8 @@ impl IntegerExpression {
 pub(crate) struct BufferExpression {
     pub value: Vec<u8>,
     pub type_: BufferType,
+    /// Bytes past the printed ones were left out
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

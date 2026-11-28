@@ -115,6 +115,7 @@ Parsed(Syscall(Syscall(
                       0,
                     ],
                     type_: Unknown,
+                    truncated: false,
                   ))),
                 ],
                 truncated: false,

@@ -18,6 +18,7 @@ Parsed(Syscall(Syscall(
         97,
       ],
       type_: Unknown,
+      truncated: false,
     )),
     Integer(IntegerExpression(
       value: NamedSymbol(Unambiguous("O_RDONLY")),

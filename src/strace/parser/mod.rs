@@ -525,6 +525,7 @@ mod tests {
                 args: vec![Expression::Buffer(BufferExpression {
                     value: b"/a".to_vec(),
                     type_: BufferType::Unknown,
+                    truncated: false,
                 })],
                 ret_val: failure(error),
             }))

@@ -50,6 +50,7 @@ Parsed(Syscall(Syscall(
                 49,
               ],
               type_: Unknown,
+              truncated: false,
             )),
           ],
         ),

@@ -20,6 +20,7 @@ Parsed(Syscall(Syscall(
         44,
       ],
       type_: Unknown,
+      truncated: false,
     )),
     Integer(IntegerExpression(
       value: Literal(8),

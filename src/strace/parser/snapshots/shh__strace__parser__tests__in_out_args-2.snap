@@ -25,6 +25,7 @@ Parsed(Syscall(Syscall(
           101,
         ],
         type_: AbstractPath,
+        truncated: false,
       )),
     }),
     Integer(IntegerExpression(

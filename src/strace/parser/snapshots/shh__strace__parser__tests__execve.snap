@@ -12,6 +12,7 @@ Parsed(Syscall(Syscall(
         18,
       ],
       type_: Unknown,
+      truncated: false,
     )),
     Collection(
       complement: false,
@@ -21,6 +22,7 @@ Parsed(Syscall(Syscall(
             52,
           ],
           type_: Unknown,
+          truncated: false,
         ))),
       ],
       truncated: false,
@@ -33,6 +35,7 @@ Parsed(Syscall(Syscall(
             86,
           ],
           type_: Unknown,
+          truncated: false,
         ))),
       ],
       truncated: false,

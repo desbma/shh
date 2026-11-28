@@ -11,7 +11,7 @@ use nom::{
         self, alpha1, alphanumeric1, char, digit1, hex_digit1, none_of, oct_digit1, space1,
     },
     combinator::{map, map_opt, map_res, opt, peek, recognize, rest, value, verify},
-    multi::{count, many_till, many0, many0_count, separated_list0, separated_list1},
+    multi::{count, many0, many0_count, separated_list0, separated_list1},
     number::complete::double,
     sequence::{delimited, pair, preceded, separated_pair, terminated},
 };
@@ -908,23 +908,19 @@ fn parse_int_literal_char(i: &str) -> IResult<&str, i64> {
 fn parse_buffer(i: &str) -> IResult<&str, BufferExpression> {
     dbg_parser_entry!(i);
     map(
-        terminated(
-            pair(
-                opt(char('@')),
-                preceded(
-                    char('"'),
-                    map(many_till(parse_buffer_byte, char('"')), |r| r.0),
-                ),
-            ),
+        (
+            opt(char('@')),
+            delimited(char('"'), many0(parse_buffer_byte), char('"')),
             opt(tag("...")),
         ),
-        |(a, r)| BufferExpression {
+        |(a, r, ellipsis)| BufferExpression {
             value: r,
             type_: if a.is_some() {
                 BufferType::AbstractPath
             } else {
                 BufferType::Unknown
             },
+            truncated: ellipsis.is_some(),
         },
     )
     .parse(i)

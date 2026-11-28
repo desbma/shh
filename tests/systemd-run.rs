@@ -115,47 +115,9 @@ if libc.syscall(SYS_openat2, AT_FDCWD, path.encode(), how, ctypes.c_size_t(len(h
     raise OSError(err, os.strerror(err), path)
 ";
 
-    /// Python script mounting an ext4 device read-only with `mount` or the new mount API, then unmounting it
-    const MOUNT_DEVICE_SCRIPT: &str = "
-import ctypes, os, sys
-
-# Values from <fcntl.h>, <linux/mount.h>, <sys/mount.h> and x86_64 <sys/syscall.h>
-AT_FDCWD = -100
-FSCONFIG_CMD_CREATE = 6
-FSCONFIG_SET_FLAG = 0
-FSCONFIG_SET_STRING = 1
-MNT_DETACH = 2
-MOVE_MOUNT_F_EMPTY_PATH = 4
-MS_RDONLY = 1
-SYS_fsconfig = 431
-SYS_fsmount = 432
-SYS_fsopen = 430
-SYS_move_mount = 429
-
-api, device, target = sys.argv[1:]
-libc = ctypes.CDLL(None, use_errno=True)
-
-
-def check(ret):
-    if ret < 0:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err), device)
-    return ret
-
-
-if api == 'mount':
-    check(libc.mount(device.encode(), target.encode(), b'ext4', MS_RDONLY, None))
-elif api == 'fsconfig':
-    fs_fd = check(libc.syscall(SYS_fsopen, b'ext4', 0))
-    check(libc.syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, b'source', device.encode(), 0))
-    check(libc.syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_FLAG, b'ro', None, 0))
-    check(libc.syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE, None, None, 0))
-    mnt_fd = check(libc.syscall(SYS_fsmount, fs_fd, 0, 0))
-    check(libc.syscall(SYS_move_mount, mnt_fd, b'', AT_FDCWD, target.encode(), MOVE_MOUNT_F_EMPTY_PATH))
-else:
-    raise ValueError(api)
-check(libc.umount2(target.encode(), MNT_DETACH))
-";
+    /// Python script creating directories, mounting a filesystem with options through `mount` or the new mount API,
+    /// listing and unmounting it, then removing the directories
+    const MOUNT_FS_SCRIPT: &str = include_str!("mount_fs.py");
 
     /// Build the command making a syscall of a given kind on a path
     fn path_syscall_cmd<'a>(kind: &'a str, path: &'a Path) -> [&'a str; 5] {
@@ -2007,14 +1969,76 @@ else:
             let cmd = [
                 "python3",
                 "-c",
-                MOUNT_DEVICE_SCRIPT,
+                MOUNT_FS_SCRIPT,
                 api,
+                "ext4",
                 alias.to_str().unwrap(),
+                "ro",
                 target.to_str().unwrap(),
             ];
             profile_and_run(&cmd, false);
         }
         Command::new("losetup").args(["--detach", device]).unwrap();
+    }
+
+    #[test]
+    fn systemd_run_mount_overlay() {
+        // Mount overlays whose layers only the mount calls name, one of them in /tmp
+        let var_dir = tempfile::tempdir_in("/var/lib").unwrap();
+        let tmp_dir = tempfile::tempdir_in("/tmp").unwrap();
+        // Upper and work directories need a filesystem supporting them, the command creates them
+        let upper_dir = tempfile::tempdir_in("/mnt/tmp").unwrap();
+        let [target, lower, long_lower, tmp_lower, upper, work] = [
+            var_dir.path().join("mnt"),
+            var_dir.path().join("lower"),
+            // Puts the next layer past byte 256 of the mount data
+            var_dir.path().join("l".repeat(250)),
+            tmp_dir.path().join("lower"),
+            upper_dir.path().join("upper"),
+            upper_dir.path().join("work"),
+        ];
+        for dir in [&target, &lower, &long_lower, &tmp_lower] {
+            fs::create_dir(dir).unwrap();
+        }
+        let [target, lower, long_lower, tmp_lower, upper, work] =
+            [&target, &lower, &long_lower, &tmp_lower, &upper, &work].map(|p| p.to_str().unwrap());
+        let upper_opts = format!("upperdir={upper},workdir={work}");
+        for (api, options, dirs) in [
+            ("mount", format!("lowerdir={lower}:{tmp_lower}"), vec![]),
+            (
+                "fsconfig",
+                format!("lowerdir+={lower},lowerdir+={tmp_lower}"),
+                vec![],
+            ),
+            (
+                "mount",
+                format!("lowerdir={tmp_lower},{upper_opts}"),
+                vec![upper, work],
+            ),
+            (
+                "fsconfig",
+                format!("lowerdir+={tmp_lower},{upper_opts}"),
+                vec![upper, work],
+            ),
+            (
+                "mount",
+                format!("lowerdir={long_lower}:{tmp_lower}"),
+                vec![],
+            ),
+        ] {
+            let mut cmd = vec![
+                "python3",
+                "-c",
+                MOUNT_FS_SCRIPT,
+                api,
+                "overlay",
+                "overlay",
+                &options,
+                target,
+            ];
+            cmd.extend(dirs);
+            profile_and_run(&cmd, false);
+        }
     }
 
     #[test]

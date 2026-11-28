@@ -17,6 +17,7 @@ Parsed(Syscall(Syscall(
         239,
       ],
       type_: Unknown,
+      truncated: true,
     )),
     Integer(IntegerExpression(
       value: Literal(832),

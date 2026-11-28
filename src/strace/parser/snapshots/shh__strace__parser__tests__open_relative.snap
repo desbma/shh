@@ -36,6 +36,7 @@ Parsed(Syscall(Syscall(
         46,
       ],
       type_: Unknown,
+      truncated: false,
     )),
     Integer(IntegerExpression(
       value: BinaryOr([

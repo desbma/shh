@@ -172,6 +172,7 @@ fn path_arg(path: &Expression) -> Result<&Path, HandlerError> {
         Expression::Buffer(BufferExpression {
             value: b,
             type_: BufferType::Unknown,
+            truncated: false,
         }) => Path::new(OsStr::from_bytes(b))
     ))
 }
@@ -248,6 +249,7 @@ pub(crate) mod tests {
         Expression::Buffer(BufferExpression {
             value: content.to_vec(),
             type_: BufferType::Unknown,
+            truncated: false,
         })
     }
 
@@ -275,6 +277,16 @@ pub(crate) mod tests {
         Expression::Integer(IntegerExpression {
             value: IntegerExpressionValue::Literal(fd),
             metadata: Some(metadata.as_ref().as_bytes().to_vec()),
+        })
+    }
+
+    // Helper to create an `AT_FDCWD` expression with the working directory as metadata
+    pub(crate) fn at_fdcwd_expr(cwd: impl AsRef<OsStr>) -> Expression {
+        Expression::Integer(IntegerExpression {
+            value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(
+                "AT_FDCWD".to_owned(),
+            )),
+            metadata: Some(cwd.as_ref().as_bytes().to_vec()),
         })
     }
 

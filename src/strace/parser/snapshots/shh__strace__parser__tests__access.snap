@@ -30,6 +30,7 @@ Parsed(Syscall(Syscall(
         100,
       ],
       type_: Unknown,
+      truncated: false,
     )),
     Integer(IntegerExpression(
       value: NamedSymbol(Unambiguous("R_OK")),

@@ -69,6 +69,7 @@ Parsed(Syscall(Syscall(
           47,
         ],
         type_: AbstractPath,
+        truncated: false,
       )),
     }),
     Integer(IntegerExpression(
