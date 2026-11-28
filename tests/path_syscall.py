@@ -4,6 +4,7 @@ import ctypes
 import errno
 import os
 import select
+import shutil
 import struct
 import subprocess
 import sys
@@ -78,6 +79,17 @@ def check(ret: int, allowed_errno: int | None = None) -> int:
     if ret < 0 and err != allowed_errno:
         raise OSError(err, os.strerror(err), path)
     return ret
+
+
+def pivot_into_path() -> None:
+    """Pivot into the path bound onto itself in a new mount namespace, and change directory to the new root."""
+    os.unshare(os.CLONE_NEWNS)
+    check(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None))
+    check(libc.mount(p, p, None, MS_BIND, None))
+    os.chdir(path)
+    check(libc.syscall(SYS_pivot_root, b".", b"."))
+    check(libc.umount2(b".", MNT_DETACH))
+    os.chdir("/")
 
 
 match kind:
@@ -289,15 +301,16 @@ match kind:
     case "pivot-root":
         # The process pivots into the directory bound onto itself, then makes a directory and executes a program
         # inside it by absolute paths
-        os.unshare(os.CLONE_NEWNS)
-        check(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None))
-        check(libc.mount(p, p, None, MS_BIND, None))
-        os.chdir(path)
-        check(libc.syscall(SYS_pivot_root, b".", b"."))
-        check(libc.umount2(b".", MNT_DETACH))
-        os.chdir("/")
+        pivot_into_path()
         os.mkdir("/sub/new")
         os.rmdir("/sub/new")
+        os.execv("/true", ["/true"])
+    case "pivot-root-created":
+        # The process makes the directory, copies into it the program `true` of its parent directory, pivots into it
+        # bound onto itself, then executes the program
+        os.mkdir(path)
+        shutil.copy(os.path.join(os.path.dirname(path), "true"), path)
+        pivot_into_path()
         os.execv("/true", ["/true"])
     case "pivot-root-chroot":
         # The process pivots into the directory bound onto itself with the host's /usr bound inside, takes its

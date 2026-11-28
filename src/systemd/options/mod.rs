@@ -524,6 +524,21 @@ impl OptionValueEffect {
             ProgramAction::RequireNoMountWithin(path) => {
                 return !self.mount_points().iter().any(|m| m.starts_with(path));
             }
+            ProgramAction::Create(path) => {
+                let conflicts = match self {
+                    OptionValueEffect::ReadOnlyMount(paths)
+                    | OptionValueEffect::NoExecMount(paths) => {
+                        creates_entry_holding_exception(paths.exceptions.iter(), path, prev_actions)
+                    }
+                    OptionValueEffect::EmptyMount(paths) => {
+                        creates_entry_holding_exception(paths.exceptions(), path, prev_actions)
+                    }
+                    _ => false,
+                };
+                if conflicts {
+                    return false;
+                }
+            }
             _ => (),
         }
         match self {
@@ -532,15 +547,8 @@ impl OptionValueEffect {
                 // A special file stays writable on a read-only mount
                 ProgramAction::Write(path_action)
                 | ProgramAction::SetAttributes(path_action)
-                | ProgramAction::PivotRoot(path_action) => !ro_paths.matches(path_action),
-                ProgramAction::Create(path_action) => {
-                    !ro_paths.matches(path_action)
-                        && !creates_entry_holding_exception(
-                            ro_paths.exceptions.iter(),
-                            path_action,
-                            prev_actions,
-                        )
-                }
+                | ProgramAction::PivotRoot(path_action)
+                | ProgramAction::Create(path_action) => !ro_paths.matches(path_action),
                 // Removal also writes to the parent directory
                 ProgramAction::Remove(path_action) => {
                     !ro_paths.matches(path_action)
@@ -605,16 +613,11 @@ impl OptionValueEffect {
                         .parent()
                         .is_none_or(|pap| !empty_paths.covers_for_write(pap)),
                     ProgramAction::Create(path_action) => {
-                        (!empty_paths.covers_for_write(path_action)
+                        !empty_paths.covers_for_write(path_action)
                             || (!empty_paths.base_ro
                                 && path_action
                                     .parent()
-                                    .is_some_and(|pap| pap == empty_paths.base || created(pap))))
-                            && !creates_entry_holding_exception(
-                                empty_paths.exceptions(),
-                                path_action,
-                                prev_actions,
-                            )
+                                    .is_some_and(|pap| pap == empty_paths.base || created(pap)))
                     }
                     _ => true,
                 }

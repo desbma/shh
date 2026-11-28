@@ -513,6 +513,11 @@ else:
             .unwrap();
     }
 
+    /// Compile a static program exiting successfully
+    fn compile_static_true(output: &Path) {
+        compile_c("int main(void) { return 0; }", &["-static"], output);
+    }
+
     /// Create an entry of a type: `file`, `dir`, `fifo`, or `symlink` to `/dev/null`
     fn create_entry(type_: &str, path: &Path) {
         match type_ {
@@ -2067,11 +2072,7 @@ else:
         // pivoting into it
         let jail = tempfile::tempdir_in("/var/lib").unwrap();
         fs::create_dir(jail.path().join("sub")).unwrap();
-        compile_c(
-            "int main(void) { return 0; }",
-            &["-static"],
-            &jail.path().join("true"),
-        );
+        compile_static_true(&jail.path().join("true"));
         profile_and_run_with_opts(
             &path_syscall_cmd("pivot-root", jail.path()),
             &shh_run_opts_no_exec_paths(),
@@ -2097,6 +2098,42 @@ else:
             &shh_run_opts_no_exec_paths(),
             false,
         );
+    }
+
+    #[test]
+    fn systemd_run_pivot_root_created() {
+        // Make a directory holding a program, pivot into it bound onto itself, then execute the program
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        compile_static_true(&dir.path().join("true"));
+        let jail = dir.path().join("jail");
+        profile_and_run_with_cleanup(
+            &path_syscall_cmd("pivot-root-created", &jail),
+            &shh_run_opts_no_exec_paths(),
+            || remove_entry(&jail),
+        );
+    }
+
+    #[test]
+    fn systemd_run_exec_created() {
+        // Execute a file copied into a directory, and a file of a directory made then renamed
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        let dir_path = dir.path().to_str().unwrap();
+        for (script, created) in [
+            (format!("cp /bin/true {dir_path}/t && {dir_path}/t"), "t"),
+            (
+                format!(
+                    "mkdir -p {dir_path}/s/bin && cp /bin/true {dir_path}/s/bin/t && mv {dir_path}/s {dir_path}/f && {dir_path}/f/bin/t"
+                ),
+                "f",
+            ),
+        ] {
+            let created = dir.path().join(created);
+            profile_and_run_with_cleanup(
+                &["sh", "-c", &script],
+                &shh_run_opts_no_exec_paths(),
+                || remove_entry(&created),
+            );
+        }
     }
 
     #[test]
@@ -2304,6 +2341,30 @@ else:
                     fs::remove_file(&file).unwrap();
                 }
             }
+        }
+    }
+
+    #[test]
+    fn systemd_run_exec_created_by_post_command() {
+        // Create a program in an `ExecStartPost=` command while the main command waits for it, then executes it
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        let file = dir.path().join("t");
+        let file_path = file.to_str().unwrap();
+        // Sleep once before the loop, which the profile skips since the file exists then
+        let script = format!("sleep 0.1; until {file_path} 2>/dev/null; do sleep 0.1; done");
+        let cmd = ["timeout", "5", "/bin/sh", "-c", &script];
+        // The redirection records a creation of the file even when it exists
+        let post_script = format!("cat /bin/true > {file_path} && chmod +x {file_path}");
+        let post_cmd = ["/bin/sh", "-c", &post_script];
+        let shh_opts_sets = shh_run_opts_no_exec_paths();
+        // The main command is profiled alone, on the file the post command creates when they run together
+        fs::copy("/bin/true", &file).unwrap();
+        let all_sd_opts = generate_service_options(&[&cmd, &post_cmd], &shh_opts_sets);
+        fs::remove_file(&file).unwrap();
+        for mut sd_opts in all_sd_opts {
+            sd_opts.push(format!(r#"ExecStartPost=/bin/sh -c "{post_script}""#));
+            let _ = systemd_run(&cmd, &sd_opts, false);
+            fs::remove_file(&file).unwrap();
         }
     }
 

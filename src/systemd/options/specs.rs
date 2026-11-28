@@ -949,7 +949,8 @@ impl OptionUpdater for NoExecPaths {
             ProgramAction::Exec(action_path) | ProgramAction::PivotRoot(action_path) => {
                 action_path.to_owned()
             }
-            ProgramAction::RequireNoMountWithin(action_path) => action_path.parent()?.to_owned(),
+            ProgramAction::Create(action_path)
+            | ProgramAction::RequireNoMountWithin(action_path) => action_path.parent()?.to_owned(),
             ProgramAction::RequireSameMount(path1, path2) => common_ancestor(path1, path2)?,
             _ => return None,
         };

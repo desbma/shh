@@ -2006,6 +2006,103 @@ mod tests {
     }
 
     #[test]
+    fn resolve_no_exec_paths_entry_holding_exception_created() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let app = "/var/lib/app";
+        let file = "/var/lib/app/t";
+        let start = || ProgramAction::CommandStart;
+        let create = || ProgramAction::Create(file.into());
+        let exec = || ProgramAction::Exec(file.into());
+        let read = || ProgramAction::Read(file.into());
+
+        for (actions, executable) in [
+            // An executed entry exists at service start only if its creating command, whichever it is, accessed it before
+            (vec![create(), exec()], Some(app)),
+            // A renamed directory
+            (
+                vec![
+                    ProgramAction::Create("/var/lib/app/s".into()),
+                    ProgramAction::Create("/var/lib/app/s/bin".into()),
+                    ProgramAction::Create("/var/lib/app/s/bin/t".into()),
+                    ProgramAction::Read("/var/lib/app/s".into()),
+                    ProgramAction::Remove("/var/lib/app/s".into()),
+                    ProgramAction::Create("/var/lib/app/f".into()),
+                    ProgramAction::RequireNoMountWithin("/var/lib/app/s".into()),
+                    ProgramAction::RequireSameMount("/var/lib/app/f".into(), "/var/lib/app".into()),
+                    ProgramAction::Exec("/var/lib/app/f/bin/t".into()),
+                ],
+                Some(app),
+            ),
+            // Directories made with their existing ancestors, failing on those
+            (
+                vec![
+                    ProgramAction::Read("/var".into()),
+                    ProgramAction::Create("/var".into()),
+                    ProgramAction::Read("/var/lib".into()),
+                    ProgramAction::Create("/var/lib".into()),
+                    ProgramAction::Create("/var/lib/app".into()),
+                    create(),
+                    exec(),
+                ],
+                Some("/var/lib"),
+            ),
+            (
+                vec![
+                    ProgramAction::Create("/usr/t".into()),
+                    ProgramAction::Exec("/usr/t".into()),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    ProgramAction::Create("/var/lib/jail".into()),
+                    ProgramAction::PivotRoot("/var/lib/jail".into()),
+                ],
+                Some("/var/lib"),
+            ),
+            (vec![start(), exec(), start(), create()], Some(app)),
+            (
+                vec![
+                    start(),
+                    ProgramAction::Exec("/var/lib/app/d/t".into()),
+                    start(),
+                    ProgramAction::Create("/var/lib/app/d".into()),
+                    ProgramAction::Create("/var/lib/app/d/t".into()),
+                ],
+                Some(app),
+            ),
+            (vec![start(), create(), start(), exec()], Some(app)),
+            // A failing removal from a directory does not show it exists
+            (
+                vec![
+                    ProgramAction::RemoveAbsentFrom("/var/lib/app/d".into()),
+                    ProgramAction::Create("/var/lib/app/d".into()),
+                    ProgramAction::Create("/var/lib/app/d/t".into()),
+                    ProgramAction::Exec("/var/lib/app/d/t".into()),
+                ],
+                Some(app),
+            ),
+            (vec![read(), create(), exec()], Some(file)),
+            (vec![exec(), create()], Some(file)),
+            (vec![start(), exec(), start(), read(), create()], Some(file)),
+            (
+                vec![exec(), ProgramAction::Create("/var/lib/app/u".into())],
+                Some(file),
+            ),
+        ] {
+            let expected = executable.map_or_else(Vec::new, |executable| {
+                vec![
+                    "NoExecPaths=-/".to_owned(),
+                    format!("ExecPaths=-{executable}"),
+                    "PrivateMounts=true".to_owned(),
+                ]
+            });
+            assert_eq!(resolve_merged_paths(&["NoExecPaths"], &actions), expected);
+        }
+    }
+
+    #[test]
     fn resolve_ip_address_deny_bind() {
         let _ = simple_logger::SimpleLogger::new().init();
 
