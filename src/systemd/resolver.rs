@@ -1525,6 +1525,54 @@ mod tests {
     }
 
     #[test]
+    fn resolve_merge_paths_exec_exceptions_protected() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let actions = [
+            ProgramAction::Exec("/usr/bin/a".into()),
+            ProgramAction::Exec("/usr/lib/b".into()),
+            ProgramAction::Exec("/usr/libexec/c".into()),
+        ];
+        assert_eq!(
+            resolve_merged_paths(&["NoExecPaths"], &actions),
+            [
+                "NoExecPaths=-/",
+                "ExecPaths=-/usr/bin/a -/usr/lib/b -/usr/libexec/c",
+                "PrivateMounts=true",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_exec_exception_protected_same_mount() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        for path in [
+            "/usr",
+            "/boot",
+            "/efi",
+            "/lib",
+            "/lib64",
+            "/bin",
+            "/sbin",
+            "/etc",
+            "/home",
+            "/root",
+            "/run/user",
+        ] {
+            let path = Path::new(path);
+            let actions = [
+                ProgramAction::Exec(path.join("lib/x")),
+                ProgramAction::RequireSameMount(path.into(), path.join("lib/x")),
+            ];
+            assert_eq!(
+                resolve_merged_paths(&["NoExecPaths"], &actions),
+                Vec::<String>::new()
+            );
+        }
+    }
+
+    #[test]
     fn resolve_merge_paths_same_mount() {
         let _ = simple_logger::SimpleLogger::new().init();
 

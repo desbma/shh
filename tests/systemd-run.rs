@@ -1979,19 +1979,19 @@ else:
             let target = fs::read_link(Path::new("/").join(link)).unwrap();
             unix::fs::symlink(target, jail.path().join(link)).unwrap();
         }
-        // Without the thresholds merging the executed paths into /usr, an ExecPaths= exception systemd 257 drops
-        // under ProtectSystem=full and ReadOnlyPaths=/
-        let mut shh_opts_sets = shh_run_opts_no_exec_paths();
-        shh_opts_sets.retain(|shh_opts| {
-            !shh_opts
-                .windows(2)
-                .any(|w| matches!(w, ["--merge-paths-threshold", "1" | "2"]))
-        });
         profile_and_run_with_opts(
             &path_syscall_cmd("pivot-root-chroot", jail.path()),
-            &shh_opts_sets,
+            &shh_run_opts_no_exec_paths(),
             false,
         );
+    }
+
+    #[test]
+    fn systemd_run_list_usr_mkdir() {
+        // List /usr, which then gets no mount of its own, and make a directory below /var/lib, which gives
+        // ProtectSystem=full
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        profile_and_run(&path_syscall_cmd("list-usr-mkdir", dir.path()), false);
     }
 
     #[test]

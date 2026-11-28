@@ -28,6 +28,24 @@ mod specs;
 
 pub(crate) use path_merge::merge_option_paths;
 
+/// Paths `ProtectSystem=yes` puts a read-only entry on
+const PROTECT_SYSTEM_PATHS: [&str; 7] =
+    ["/usr", "/boot", "/efi", "/lib", "/lib64", "/bin", "/sbin"];
+/// Path `ProtectSystem=full` adds to them
+const PROTECT_SYSTEM_FULL_PATH: &str = "/etc";
+/// Paths `ProtectHome=` mounts
+const PROTECT_HOME_PATHS: [&str; 3] = ["/home", "/root", "/run/user"];
+
+/// Iterate over the paths `ProtectSystem=` and `ProtectHome=` can put a read-only entry on
+// systemd, 262 included, loses an exec attribute set on one of them when a parent is read-only too:
+// https://github.com/systemd/systemd/issues/45134
+fn protect_read_only_paths() -> impl Iterator<Item = &'static str> {
+    PROTECT_SYSTEM_PATHS
+        .into_iter()
+        .chain([PROTECT_SYSTEM_FULL_PATH])
+        .chain(PROTECT_HOME_PATHS)
+}
+
 /// Callbacks to dynamically update an option to make it compatible with an action
 pub(crate) trait OptionUpdater: fmt::Debug {
     /// Widen a single effect into one compatible with an action, or return `None` if impossible

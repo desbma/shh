@@ -8,7 +8,7 @@ use std::{
 
 use itertools::Itertools as _;
 
-use super::{OptionValue, OptionWithValue, PathMount};
+use super::{OptionValue, OptionWithValue, PathMount, protect_read_only_paths};
 use crate::summarize::ProgramAction;
 
 /// Limits of a merge of paths into their common ancestors
@@ -149,6 +149,7 @@ pub(crate) fn merge_option_paths(
     // so writable paths are merged first, never into the ancestors of a read-only path with a writable path below,
     // then read-only paths, never between a writable path and its closest merged writable ancestor.
     // No merge result may separate paths that need the same mount.
+    // Other paths are never merged into a path `ProtectSystem=` or `ProtectHome=` can put a read-only entry on.
     // Note: this can still simplify paths to a point where that negates another option of the same mount kind, for
     // example:
     // TemporaryFileSystem=/dev:ro
@@ -187,7 +188,11 @@ pub(crate) fn merge_option_paths(
         .chain(split_paths.iter().cloned())
         .collect();
     merge_mount_paths(opts, PathMount::ReadOnly, threshold, &ro_forbidden);
-    merge_mount_paths(opts, PathMount::Other, threshold, &split_paths);
+    let other_forbidden = split_paths
+        .into_iter()
+        .chain(protect_read_only_paths().map(PathBuf::from))
+        .collect();
+    merge_mount_paths(opts, PathMount::Other, threshold, &other_forbidden);
 }
 
 #[cfg(test)]

@@ -234,6 +234,11 @@ match kind:
         check(libc.syscall(SYS_listxattrat, AT_FDCWD, p, 0, buf, size))
     case "llistxattr":
         check(libc.syscall(SYS_llistxattr, p, buf, size))
+    case "list-usr-mkdir":
+        # The process lists /usr, then makes a directory inside the path
+        os.listdir("/usr")
+        os.mkdir(path + "/new")
+        os.rmdir(path + "/new")
     case "name_to_handle_at":
         # struct file_handle of MAX_HANDLE_SZ bytes
         struct.pack_into("I", buf, 0, MAX_HANDLE_SZ)

@@ -22,9 +22,11 @@ use crate::{
         options::{
             DeniableAction, DenySyscalls, EmptyPathDescription, ListMode, MountedSubtree,
             NetworkDenial, OptionContext, OptionEffect, OptionUpdater, OptionValue,
-            OptionValueDescription, OptionValueEffect, OptionWithValue, PathDescription, PathMount,
+            OptionValueDescription, OptionValueEffect, OptionWithValue, PROTECT_HOME_PATHS,
+            PROTECT_SYSTEM_FULL_PATH, PROTECT_SYSTEM_PATHS, PathDescription, PathMount,
             SYSCALL_CLASSES, SetSpecifier, action_path_exception, common_ancestor,
             creates_entry_holding_exception, path_merge::drop_descendant_paths,
+            protect_read_only_paths,
         },
     },
 };
@@ -65,10 +67,7 @@ struct ProtectSystem;
 
 impl OptionSpec for ProtectSystem {
     fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
-        let yes_paths = [
-            "/usr/", "/boot/", "/efi/", "/lib/", "/lib64/", "/bin/", "/sbin/",
-        ]
-        .map(|p| ctx.mount_path(p));
+        let yes_paths = PROTECT_SYSTEM_PATHS.map(|p| ctx.mount_path(p));
         // A path below another one gets no mount of its own
         let mut protect_system_yes_nowrite: Vec<_> = drop_descendant_paths(&yes_paths)
             .into_iter()
@@ -79,7 +78,7 @@ impl OptionSpec for ProtectSystem {
         ));
         let mut protect_system_full_nowrite = protect_system_yes_nowrite.clone();
         protect_system_full_nowrite.push(OptionValueEffect::ReadOnlyMount(MountedSubtree::base(
-            ctx.mount_path("/etc/"),
+            ctx.mount_path(PROTECT_SYSTEM_FULL_PATH),
         )));
         OptionDescription {
             name: "ProtectSystem",
@@ -102,17 +101,11 @@ impl OptionSpec for ProtectSystem {
                         // Kernel API file systems and home directories stay writable, each on its own mount
                         OptionValueEffect::ReadOnlyMount(MountedSubtree {
                             base: "/".into(),
-                            exceptions: [
-                                "/dev/",
-                                "/proc/",
-                                "/sys/",
-                                "/home/",
-                                "/root/",
-                                "/run/user/",
-                            ]
-                            .into_iter()
-                            .map(|p| ctx.mount_path(p))
-                            .collect(),
+                            exceptions: ["/dev/", "/proc/", "/sys/"]
+                                .into_iter()
+                                .chain(PROTECT_HOME_PATHS)
+                                .map(|p| ctx.mount_path(p))
+                                .collect(),
                         }),
                         OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
                     ])),
@@ -132,7 +125,7 @@ impl OptionSpec for ProtectHome {
     }
 
     fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
-        let home_paths = ["/home/", "/root/", "/run/user/"].map(|p| ctx.mount_path(p));
+        let home_paths = PROTECT_HOME_PATHS.map(|p| ctx.mount_path(p));
         OptionDescription {
             name: "ProtectHome",
             possible_values: vec![
@@ -961,9 +954,15 @@ impl OptionUpdater for NoExecPaths {
             _ => return None,
         };
         match cur_effect {
-            OptionValueEffect::NoExecMount(paths) if action_path != Path::new("/") => Some(
-                OptionValueEffect::NoExecMount(paths.with_exception(action_path)),
-            ),
+            OptionValueEffect::NoExecMount(paths)
+                if iter::once("/")
+                    .chain(protect_read_only_paths())
+                    .all(|p| action_path != Path::new(p)) =>
+            {
+                Some(OptionValueEffect::NoExecMount(
+                    paths.with_exception(action_path),
+                ))
+            }
             _ => None,
         }
     }
