@@ -53,21 +53,14 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         path: 1,
     },
     "faccessat" => &AccessHandler {
-        path: PathHandler {
-            relfd: Some(0),
-            path: 1,
-            follow: FollowSymlink::Always,
-            action: ProgramAction::Read,
-        },
+        path: PathHandler::at(FollowSymlink::Always, ProgramAction::Read),
         mode: 2,
     },
     "faccessat2" => &AccessHandler {
-        path: PathHandler {
-            relfd: Some(0),
-            path: 1,
-            follow: FollowSymlink::UnlessNoFollowFlag(3, "AT_SYMLINK_NOFOLLOW"),
-            action: ProgramAction::Read,
-        },
+        path: PathHandler::at(
+            FollowSymlink::UnlessNoFollowFlag(3, "AT_SYMLINK_NOFOLLOW"),
+            ProgramAction::Read,
+        ),
         mode: 2,
     },
     "fanotify_mark" => &FanotifyMarkHandler {
@@ -81,38 +74,25 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
     },
     "fchdir" => &ChdirHandler::WorkingFd(0),
     "fchmod" => &FdSetAttributesHandler { fd: 0 },
-    "fchmodat" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::Always,
-        action: ProgramAction::SetAttributes,
-    },
-    "fchmodat2" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::UnlessNoFollowFlag(3, "AT_SYMLINK_NOFOLLOW"),
-        action: ProgramAction::SetAttributes,
-    },
+    "fchmodat" => &PathHandler::at(FollowSymlink::Always, ProgramAction::SetAttributes),
+    "fchmodat2" => &PathHandler::at(
+        FollowSymlink::UnlessNoFollowFlag(3, "AT_SYMLINK_NOFOLLOW"),
+        ProgramAction::SetAttributes,
+    ),
     "fchown" | "fchown32" => &FdSetAttributesHandler { fd: 0 },
-    "fchownat" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::UnlessNoFollowFlag(4, "AT_SYMLINK_NOFOLLOW"),
-        action: ProgramAction::SetAttributes,
-    },
+    "fchownat" => &PathHandler::at(
+        FollowSymlink::UnlessNoFollowFlag(4, "AT_SYMLINK_NOFOLLOW"),
+        ProgramAction::SetAttributes,
+    ),
     "fcntl" | "fcntl64" => &DupHandler { fd: 0, qualifier: Some(DupQualifier::FcntlCmd(1)) },
-    "file_getattr" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::UnlessNoFollowFlag(4, "AT_SYMLINK_NOFOLLOW"),
-        action: ProgramAction::Read,
-    },
-    "file_setattr" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::UnlessNoFollowFlag(4, "AT_SYMLINK_NOFOLLOW"),
-        action: ProgramAction::SetAttributes,
-    },
+    "file_getattr" => &PathHandler::at(
+        FollowSymlink::UnlessNoFollowFlag(4, "AT_SYMLINK_NOFOLLOW"),
+        ProgramAction::Read,
+    ),
+    "file_setattr" => &PathHandler::at(
+        FollowSymlink::UnlessNoFollowFlag(4, "AT_SYMLINK_NOFOLLOW"),
+        ProgramAction::SetAttributes,
+    ),
     "fork" => &SpawnHandler { clone_args: None },
     "fremovexattr" | "fsetxattr" => &FdSetAttributesHandler { fd: 0 },
     "fsconfig" => &FsconfigHandler {
@@ -124,27 +104,18 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
             action: ProgramAction::Read,
         },
     },
-    "fspick" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::UnlessNoFollowFlag(2, "FSPICK_SYMLINK_NOFOLLOW"),
-        action: ProgramAction::Read,
-    },
+    "fspick" => &PathHandler::at(
+        FollowSymlink::UnlessNoFollowFlag(2, "FSPICK_SYMLINK_NOFOLLOW"),
+        ProgramAction::Read,
+    ),
     "fstat" | "fstat64" | "oldfstat" => &StatFdHandler { fd: 0 },
-    "futimesat" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::Always,
-        action: ProgramAction::SetAttributes,
-    },
+    "futimesat" => &PathHandler::at(FollowSymlink::Always, ProgramAction::SetAttributes),
     "getdents" | "readdir" => &StatFdHandler { fd: 0 },
     "getxattr" => &PathHandler::following(0, ProgramAction::Read),
-    "getxattrat" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
-        action: ProgramAction::Read,
-    },
+    "getxattrat" => &PathHandler::at(
+        FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
+        ProgramAction::Read,
+    ),
     "inotify_add_watch" => &PathHandler {
         relfd: None,
         path: 1,
@@ -153,25 +124,10 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
     },
     "ioctl" => &IoctlHandler { fd: 0, request: 1 },
     "kill" => &KillHandler { pid: 0, sig: 1 },
-    "lchown" | "lchown32" => &PathHandler {
-        relfd: None,
-        path: 0,
-        follow: FollowSymlink::OnTrailingSlash,
-        action: ProgramAction::SetAttributes,
-    },
-    "lgetxattr" => &PathHandler {
-        relfd: None,
-        path: 0,
-        follow: FollowSymlink::OnTrailingSlash,
-        action: ProgramAction::Read,
-    },
+    "lchown" | "lchown32" => &PathHandler::on_trailing_slash(ProgramAction::SetAttributes),
+    "lgetxattr" => &PathHandler::on_trailing_slash(ProgramAction::Read),
     "link" => &LinkHandler {
-        old: PathHandler {
-            relfd: None,
-            path: 0,
-            follow: FollowSymlink::OnTrailingSlash,
-            action: ProgramAction::Read,
-        },
+        old: PathHandler::on_trailing_slash(ProgramAction::Read),
         new: PathHandler {
             relfd: None,
             path: 1,
@@ -180,12 +136,10 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         },
     },
     "linkat" => &LinkHandler {
-        old: PathHandler {
-            relfd: Some(0),
-            path: 1,
-            follow: FollowSymlink::IfFollowFlag(4, "AT_SYMLINK_FOLLOW"),
-            action: ProgramAction::Read,
-        },
+        old: PathHandler::at(
+            FollowSymlink::IfFollowFlag(4, "AT_SYMLINK_FOLLOW"),
+            ProgramAction::Read,
+        ),
         new: PathHandler {
             relfd: Some(2),
             path: 3,
@@ -194,25 +148,13 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         },
     },
     "listxattr" => &PathHandler::following(0, ProgramAction::Read),
-    "listxattrat" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
-        action: ProgramAction::Read,
-    },
-    "llistxattr" => &PathHandler {
-        relfd: None,
-        path: 0,
-        follow: FollowSymlink::OnTrailingSlash,
-        action: ProgramAction::Read,
-    },
-    "lremovexattr" | "lsetxattr" => &PathHandler {
-        relfd: None,
-        path: 0,
-        follow: FollowSymlink::OnTrailingSlash,
-        action: ProgramAction::SetAttributes,
-    },
-    "lstat" | "lstat64" | "oldlstat" => &PathHandler::following(0, ProgramAction::Read),
+    "listxattrat" => &PathHandler::at(
+        FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
+        ProgramAction::Read,
+    ),
+    "llistxattr" => &PathHandler::on_trailing_slash(ProgramAction::Read),
+    "lremovexattr" | "lsetxattr" => &PathHandler::on_trailing_slash(ProgramAction::SetAttributes),
+    "lstat" | "lstat64" | "oldlstat" => &PathHandler::on_trailing_slash(ProgramAction::Read),
     "memfd_create" => &MemfdCreateHandler { flags: 1 },
     "mkdir" => &PathHandler {
         relfd: None,
@@ -220,12 +162,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         follow: FollowSymlink::Never,
         action: ProgramAction::Create,
     },
-    "mkdirat" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::Never,
-        action: ProgramAction::Create,
-    },
+    "mkdirat" => &PathHandler::at(FollowSymlink::Never, ProgramAction::Create),
     "mknod" => &MknodHandler {
         path: PathHandler {
             relfd: None,
@@ -236,12 +173,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         mode: 1,
     },
     "mknodat" => &MknodHandler {
-        path: PathHandler {
-            relfd: Some(0),
-            path: 1,
-            follow: FollowSymlink::Never,
-            action: ProgramAction::Create,
-        },
+        path: PathHandler::at(FollowSymlink::Never, ProgramAction::Create),
         mode: 2,
     },
     "mmap" | "mmap2" => &MmapHandler {
@@ -255,20 +187,16 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         flags: 3,
         data: 4,
     },
-    "mount_setattr" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
-        action: ProgramAction::Read,
-    },
+    "mount_setattr" => &PathHandler::at(
+        FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
+        ProgramAction::Read,
+    ),
     "move_mount" => &PathPairHandler {
         paths: [
-            PathHandler {
-                relfd: Some(0),
-                path: 1,
-                follow: FollowSymlink::IfFollowFlag(4, "MOVE_MOUNT_F_SYMLINKS"),
-                action: ProgramAction::Read,
-            },
+            PathHandler::at(
+                FollowSymlink::IfFollowFlag(4, "MOVE_MOUNT_F_SYMLINKS"),
+                ProgramAction::Read,
+            ),
             PathHandler {
                 relfd: Some(2),
                 path: 3,
@@ -282,29 +210,23 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         flags: None,
         fd: None,
     },
-    "name_to_handle_at" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::IfFollowFlag(4, "AT_SYMLINK_FOLLOW"),
-        action: ProgramAction::Read,
-    },
-    "newfstatat" | "fstatat64" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::Always,
-        action: ProgramAction::Read,
-    },
+    "name_to_handle_at" => &PathHandler::at(
+        FollowSymlink::IfFollowFlag(4, "AT_SYMLINK_FOLLOW"),
+        ProgramAction::Read,
+    ),
+    "newfstatat" | "fstatat64" => &PathHandler::at(
+        FollowSymlink::UnlessNoFollowFlag(3, "AT_SYMLINK_NOFOLLOW"),
+        ProgramAction::Read,
+    ),
     "open" => &OpenHandler {
         relfd: None,
         path: 0,
         flags: Some(1),
     },
-    "open_tree" | "open_tree_attr" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
-        action: ProgramAction::Read,
-    },
+    "open_tree" | "open_tree_attr" => &PathHandler::at(
+        FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
+        ProgramAction::Read,
+    ),
     "openat" | "openat2" => &OpenHandler {
         relfd: Some(0),
         path: 1,
@@ -328,30 +250,18 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         quota_file: PathHandler::following(3, ProgramAction::Read),
     },
     "read" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::None },
-    "readlink" => &PathHandler {
-        relfd: None,
-        path: 0,
-        follow: FollowSymlink::OnTrailingSlash,
-        action: ProgramAction::Read,
-    },
-    "readlinkat" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::OnTrailingSlash,
-        action: ProgramAction::Read,
-    },
+    "readlink" => &PathHandler::on_trailing_slash(ProgramAction::Read),
+    "readlinkat" => &PathHandler::at(FollowSymlink::OnTrailingSlash, ProgramAction::Read),
     "readv" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::None },
     "recv" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::None },
     "recvfrom" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::Sockaddr(4) },
     "recvmmsg" | "recvmmsg_time64" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::MmsgHdrs(1) },
     "recvmsg" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::MsgHdr(1) },
     "removexattr" => &PathHandler::following(0, ProgramAction::SetAttributes),
-    "removexattrat" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
-        action: ProgramAction::SetAttributes,
-    },
+    "removexattrat" => &PathHandler::at(
+        FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
+        ProgramAction::SetAttributes,
+    ),
     "rename" => &RenameHandler {
         relfd_src: None,
         path_src: 0,
@@ -395,24 +305,20 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         optval: 3,
     },
     "setxattr" => &PathHandler::following(0, ProgramAction::SetAttributes),
-    "setxattrat" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
-        action: ProgramAction::SetAttributes,
-    },
+    "setxattrat" => &PathHandler::at(
+        FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
+        ProgramAction::SetAttributes,
+    ),
     "shmat" => &ShmAtHandler { flags: 2 },
     "shmctl" => &ShmCtlHandler { op: 1 },
     "socket" => &SocketHandler { af: 0, flags: 1 },
     "splice" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::None },
     "stat" | "stat64" | "oldstat" => &PathHandler::following(0, ProgramAction::Read),
     "statfs" | "statfs64" => &PathHandler::following(0, ProgramAction::Read),
-    "statx" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
-        action: ProgramAction::Read,
-    },
+    "statx" => &PathHandler::at(
+        FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
+        ProgramAction::Read,
+    ),
     "swapoff" | "swapon" => &PathHandler::following(0, write_path_action),
     "symlink" => &PathHandler {
         relfd: None,
@@ -447,21 +353,14 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         },
     },
     "unlinkat" => &RemoveHandler {
-        path: PathHandler {
-            relfd: Some(0),
-            path: 1,
-            follow: FollowSymlink::Never,
-            action: ProgramAction::Remove,
-        },
+        path: PathHandler::at(FollowSymlink::Never, ProgramAction::Remove),
     },
     "unshare" => &UnshareHandler { flags: 0 },
     "utime" => &PathHandler::following(0, ProgramAction::SetAttributes),
-    "utimensat" | "utimensat_time64" => &PathHandler {
-        relfd: Some(0),
-        path: 1,
-        follow: FollowSymlink::UnlessNoFollowFlag(3, "AT_SYMLINK_NOFOLLOW"),
-        action: ProgramAction::SetAttributes,
-    },
+    "utimensat" | "utimensat_time64" => &PathHandler::at(
+        FollowSymlink::UnlessNoFollowFlag(3, "AT_SYMLINK_NOFOLLOW"),
+        ProgramAction::SetAttributes,
+    ),
     "utimes" => &PathHandler::following(0, ProgramAction::SetAttributes),
     "vfork" => &SpawnHandler { clone_args: None },
 };

@@ -14,6 +14,7 @@ EVENT_TIMEOUT_S = 5
 # <sys/inotify.h> and <sys/mount.h>
 AT_FDCWD = -100
 AT_HANDLE_FID = 0x200
+AT_SYMLINK_NOFOLLOW = 0x100
 FAN_CLASS_NOTIF = 0
 FAN_MARK_ADD = 1
 FAN_MARK_MOUNT = 0x10
@@ -50,7 +51,9 @@ SYS_lgetxattr = 192
 SYS_listxattr = 194
 SYS_listxattrat = 465
 SYS_llistxattr = 195
+SYS_lstat = 6
 SYS_name_to_handle_at = 303
+SYS_newfstatat = 262
 SYS_open_tree = 428
 SYS_openat2 = 437
 SYS_pivot_root = 155
@@ -239,6 +242,8 @@ match kind:
         os.listdir("/usr")
         os.mkdir(path + "/new")
         os.rmdir(path + "/new")
+    case "lstat":
+        check(libc.syscall(SYS_lstat, p, buf))
     case "name_to_handle_at":
         # struct file_handle of MAX_HANDLE_SZ bytes
         struct.pack_into("I", buf, 0, MAX_HANDLE_SZ)
@@ -266,6 +271,8 @@ match kind:
             ),
             errno.EOVERFLOW,
         )
+    case "newfstatat-nofollow":
+        check(libc.syscall(SYS_newfstatat, AT_FDCWD, p, buf, AT_SYMLINK_NOFOLLOW))
     case "open_tree":
         # Without OPEN_TREE_CLONE, which needs CAP_SYS_ADMIN
         check(libc.syscall(SYS_open_tree, AT_FDCWD, p, os.O_CLOEXEC))

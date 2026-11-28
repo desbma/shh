@@ -61,6 +61,27 @@ impl PathHandler {
         }
     }
 
+    /// Build a handler for a directory descriptor first argument and a path second argument
+    pub(crate) const fn at(follow: FollowSymlink, action: fn(PathBuf) -> ProgramAction) -> Self {
+        Self {
+            relfd: Some(0),
+            path: 1,
+            follow,
+            action,
+        }
+    }
+
+    /// Build a handler for a path first argument without a directory descriptor, following a symlink only through
+    /// a trailing slash
+    pub(crate) const fn on_trailing_slash(action: fn(PathBuf) -> ProgramAction) -> Self {
+        Self {
+            relfd: None,
+            path: 0,
+            follow: FollowSymlink::OnTrailingSlash,
+            action,
+        }
+    }
+
     /// Push the actions the syscall takes on its path, and return that path
     pub(super) fn handle_path(
         &self,
@@ -515,7 +536,16 @@ mod tests {
 
     #[test]
     fn newfstatat_handler() {
-        let sc = make_syscall("newfstatat", vec![int_literal(3), buf_expr(b"file")], 0);
+        let sc = make_syscall(
+            "newfstatat",
+            vec![
+                int_literal(3),
+                buf_expr(b"file"),
+                Expression::Struct(HashMap::new()),
+                int_literal(0),
+            ],
+            0,
+        );
         assert_eq!(actions([sc]), vec![ProgramAction::Read("/file".into())]);
     }
 
@@ -1073,17 +1103,6 @@ mod tests {
                 "listxattr",
                 vec![buf_expr(link_bytes), buf_expr(b""), int_literal(4096)],
             ),
-            (
-                "fstatat64",
-                vec![
-                    fd_expr(3, temp_dir.path()),
-                    buf_expr(b"link"),
-                    stat_buf.clone(),
-                    int_literal(0),
-                ],
-            ),
-            ("lstat64", vec![buf_expr(link_bytes), stat_buf.clone()]),
-            ("oldlstat", vec![buf_expr(link_bytes), stat_buf.clone()]),
             ("oldstat", vec![buf_expr(link_bytes), stat_buf.clone()]),
             ("stat64", vec![buf_expr(link_bytes), stat_buf.clone()]),
             ("statfs", vec![buf_expr(link_bytes), statfs_buf.clone()]),
@@ -1112,6 +1131,7 @@ mod tests {
         let link = temp_dir.path().join("link");
         fs::create_dir(&target).unwrap();
         unix::fs::symlink(&target, &link).unwrap();
+        let stat_buf = Expression::Struct(HashMap::from([("st_size".to_owned(), int_literal(0))]));
         // A trailing slash follows the link
         for (suffix, path_actions) in [
             (&b""[..], vec![ProgramAction::Read(link.clone())]),
@@ -1138,6 +1158,9 @@ mod tests {
                     "llistxattr",
                     vec![buf_expr(&link_bytes), buf_expr(b""), int_literal(4096)],
                 ),
+                ("lstat", vec![buf_expr(&link_bytes), stat_buf.clone()]),
+                ("lstat64", vec![buf_expr(&link_bytes), stat_buf.clone()]),
+                ("oldlstat", vec![buf_expr(&link_bytes), stat_buf.clone()]),
                 (
                     "readlink",
                     vec![
@@ -1184,6 +1207,7 @@ mod tests {
         File::create(&target).unwrap();
         unix::fs::symlink(&target, &link).unwrap();
         let dir_fd = fd_expr(3, temp_dir.path());
+        let stat_buf = Expression::Struct(HashMap::from([("st_size".to_owned(), int_literal(0))]));
         for (follow, path_actions) in [
             (false, vec![ProgramAction::Read(link.clone())]),
             (
@@ -1243,6 +1267,15 @@ mod tests {
                         dir_fd.clone(),
                         buf_expr(b"link"),
                         flags_with(&["FSPICK_CLOEXEC"], "FSPICK_SYMLINK_NOFOLLOW", !follow),
+                    ],
+                ),
+                (
+                    "fstatat64",
+                    vec![
+                        dir_fd.clone(),
+                        buf_expr(b"link"),
+                        stat_buf.clone(),
+                        flags_with(&[], "AT_SYMLINK_NOFOLLOW", !follow),
                     ],
                 ),
                 (
@@ -1306,6 +1339,15 @@ mod tests {
                             truncated: false,
                         },
                         flags_with(&["AT_HANDLE_FID"], "AT_SYMLINK_FOLLOW", follow),
+                    ],
+                ),
+                (
+                    "newfstatat",
+                    vec![
+                        dir_fd.clone(),
+                        buf_expr(b"link"),
+                        stat_buf.clone(),
+                        flags_with(&[], "AT_SYMLINK_NOFOLLOW", !follow),
                     ],
                 ),
                 (

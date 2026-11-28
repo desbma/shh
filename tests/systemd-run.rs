@@ -1928,6 +1928,18 @@ else:
     }
 
     #[test]
+    fn systemd_run_lstat_symlink() {
+        // Query a symlink in /var/lib without following it to its target in /tmp, which PrivateTmp= hides
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        let target = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+        let link = dir.path().join("link");
+        unix::fs::symlink(target.path(), &link).unwrap();
+        for kind in ["lstat", "newfstatat-nofollow"] {
+            profile_and_run_requiring(&path_syscall_cmd(kind, &link), "PrivateTmp=disconnected");
+        }
+    }
+
+    #[test]
     fn systemd_run_lookup_dir() {
         // Look a directory up with a single syscall that does not open it for I/O
         let dir = tempfile::tempdir_in("/var/lib").unwrap();
