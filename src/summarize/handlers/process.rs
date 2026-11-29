@@ -4,7 +4,8 @@ use std::{
     any::{type_name, type_name_of_val},
     borrow::ToOwned,
     fs::{self, File},
-    io::{BufRead as _, BufReader, Read},
+    io::{self, BufRead as _, BufReader, Read},
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
 
@@ -13,8 +14,8 @@ use goblin::elf;
 use itertools::Itertools as _;
 use nix::{
     libc::{
-        PIDFD_SIGNAL_PROCESS_GROUP, SCHED_BATCH, SCHED_FIFO, SCHED_IDLE, SCHED_OTHER,
-        SCHED_RESET_ON_FORK, SCHED_RR, c_int, pid_t, uid_t,
+        PIDFD_SIGNAL_PROCESS_GROUP, S_ISGID, S_ISUID, S_IXGRP, SCHED_BATCH, SCHED_FIFO, SCHED_IDLE,
+        SCHED_OTHER, SCHED_RESET_ON_FORK, SCHED_RR, c_int, pid_t, uid_t,
     },
     unistd,
 };
@@ -195,11 +196,26 @@ impl SyscallHandler for ExecHandler {
 
         let dirs = state.dirs.get(sc.pid);
         let mut next_path = resolve_path(path_arg(path_expr)?, relfd, &dirs);
+        // The process gets its credentials from the first file of the chain that is not a script
+        let mut privileges_checked = !sc.is_successful();
         while let Some(mut cur_path) = next_path {
             traverse_path(&mut cur_path, &dirs.root, true, actions);
             actions.push(ProgramAction::Exec(cur_path.clone()));
-            next_path = read_elf_interpreter(&cur_path)
-                .or_else(|| read_shebang_interpreter(&cur_path))
+            let shebang_interpreter = read_shebang_interpreter(&cur_path);
+            if !privileges_checked && shebang_interpreter.is_none() {
+                privileges_checked = true;
+                let grants = grants_privileges(&cur_path).unwrap_or_else(|err| {
+                    log::warn!(
+                        "Failed to check whether executing {cur_path:?} grants privileges, assuming it does: {err}"
+                    );
+                    true
+                });
+                if grants {
+                    actions.push(ProgramAction::ExecGrantingPrivileges);
+                }
+            }
+            next_path = shebang_interpreter
+                .or_else(|| read_elf_interpreter(&cur_path))
                 .and_then(|interpreter| resolve_path(&interpreter, None, &dirs));
         }
         Ok(())
@@ -368,6 +384,19 @@ fn scheduling_policy_value(value: &IntegerExpressionValue) -> Result<c_int, Hand
     }
 }
 
+/// Check whether executing a file sets the user or group ID of the process, or grants it file capabilities
+fn grants_privileges(path: &Path) -> io::Result<bool> {
+    let mode = fs::metadata(path)?.mode();
+    if mode & S_ISUID != 0 || (mode & S_ISGID != 0 && mode & S_IXGRP != 0) {
+        return Ok(true);
+    }
+    match rustix::fs::getxattr_query(path, "security.capability") {
+        Ok(_) => Ok(true),
+        Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Parse ELF and return interpreter path if we can
 fn read_elf_interpreter(path: &Path) -> Option<PathBuf> {
     // TODO Find a way to parse only the first few pages
@@ -434,7 +463,7 @@ mod tests {
         collections::HashMap,
         ffi::OsStr,
         iter,
-        os::unix::{self, ffi::OsStrExt as _},
+        os::unix::{self, ffi::OsStrExt as _, fs::PermissionsExt as _},
     };
 
     use super::*;
@@ -444,7 +473,7 @@ mod tests {
             MAX_HELD_ITEMS,
             handlers::tests::{
                 actions, binary_or_flags, buf_expr, call_item, fd_expr, int_literal, item_actions,
-                make_syscall, named_symbol, summarize_syscall,
+                make_failed_syscall, make_syscall, named_symbol, summarize_syscall,
             },
             program_state,
             syscall_map::SYSCALL_MAP,
@@ -648,6 +677,7 @@ x86_Thread_features_locked:
         // An absolute symlink target restarts from the root, and `..` stops at it
         let jail = tempfile::tempdir().unwrap();
         unix::fs::symlink("/target", jail.path().join("link")).unwrap();
+        fs::write(jail.path().join("target"), "").unwrap();
         assert_eq!(
             actions([
                 path_syscall(1000, "chroot", jail.path().as_os_str().as_bytes()),
@@ -759,6 +789,8 @@ x86_Thread_features_locked:
     fn chroot_resolves_interpreters() {
         let jail = tempfile::tempdir().unwrap();
         fs::write(jail.path().join("script"), "#!/bin/sh\n").unwrap();
+        fs::create_dir(jail.path().join("bin")).unwrap();
+        fs::write(jail.path().join("bin/sh"), "").unwrap();
         assert_eq!(
             actions([
                 path_syscall(1000, "chroot", jail.path().as_os_str().as_bytes()),
@@ -770,6 +802,79 @@ x86_Thread_features_locked:
                 ProgramAction::Exec(jail.path().join("bin/sh")),
             ]
         );
+    }
+
+    /// Create a file with a mode, holding a shebang line if an interpreter is given
+    fn mode_file(path: &Path, mode: u32, interpreter: Option<&Path>) {
+        let content = interpreter.map_or_else(String::new, |i| format!("#!{}\n", i.display()));
+        fs::write(path, content).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn exec_granting_privileges() {
+        let dir = tempfile::tempdir().unwrap();
+        for (mode, errno, grants) in [
+            (0o4755, None, true),
+            (0o2755, None, true),
+            (0o2745, None, false),
+            (0o755, None, false),
+            (0o4755, Some("EAGAIN"), false),
+        ] {
+            let path = dir.path().join(format!("{mode:o}"));
+            mode_file(&path, mode, None);
+            let path_arg = path.as_os_str().as_bytes();
+            let sc = match errno {
+                Some(errno) => make_failed_syscall("execve", vec![buf_expr(path_arg)], errno),
+                None => path_syscall(1000, "execve", path_arg),
+            };
+            let exec = ProgramAction::Exec(path.clone());
+            assert_eq!(
+                actions([sc]),
+                if grants {
+                    vec![exec, ProgramAction::ExecGrantingPrivileges]
+                } else {
+                    vec![exec]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn exec_granting_privileges_missing_file() {
+        let path = tempfile::tempdir().unwrap().path().join("missing");
+        assert_eq!(
+            actions([path_syscall(1000, "execve", path.as_os_str().as_bytes())]),
+            vec![
+                ProgramAction::Exec(path),
+                ProgramAction::ExecGrantingPrivileges
+            ]
+        );
+    }
+
+    #[test]
+    fn exec_granting_privileges_script() {
+        // The privileges come from the interpreter a script names, not from the script
+        let dir = tempfile::tempdir().unwrap();
+        let interpreter = dir.path().join("interpreter");
+        let script = dir.path().join("script");
+        for (script_mode, interpreter_mode, grants) in
+            [(0o4755, 0o755, false), (0o755, 0o4755, true)]
+        {
+            mode_file(&interpreter, interpreter_mode, None);
+            mode_file(&script, script_mode, Some(&interpreter));
+            let mut expected = vec![
+                ProgramAction::Exec(script.clone()),
+                ProgramAction::Exec(interpreter.clone()),
+            ];
+            if grants {
+                expected.push(ProgramAction::ExecGrantingPrivileges);
+            }
+            assert_eq!(
+                actions([path_syscall(1000, "execve", script.as_os_str().as_bytes())]),
+                expected
+            );
+        }
     }
 
     #[test]

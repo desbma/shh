@@ -1,6 +1,6 @@
 //! Command line interface
 
-use std::{num::NonZeroUsize, path::PathBuf};
+use std::{ffi::OsString, num::NonZeroUsize, path::PathBuf};
 
 use clap::Parser;
 
@@ -28,6 +28,14 @@ pub(crate) enum HardeningMode {
     /// Will harden further and prevent circumventing restrictions of some options, but may increase the risk of
     /// breaking services. It is highly recommended to manually review the generated options.
     Aggressive,
+}
+
+/// Capability granted to the profiling processes, and removed from the profiled command
+#[derive(Debug, Clone, Copy, strum::Display, strum::EnumString, strum::VariantArray)]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum TracerCapability {
+    SysPtrace,
+    DacReadSearch,
 }
 
 #[derive(Debug, clap::Parser)]
@@ -114,7 +122,7 @@ pub(crate) enum Action {
     Run {
         /// The command line to run
         #[arg(num_args = 1.., required = true)]
-        command: Vec<String>,
+        command: Vec<OsString>,
         #[command(flatten)]
         instance: ServiceInstance,
         /// EXPERIMENTAL
@@ -130,6 +138,20 @@ pub(crate) enum Action {
         /// Only use for debugging: this will slow down processing, and may generate a huge file.
         #[arg(short = 'l', long, default_value = None)]
         strace_log_path: Option<PathBuf>,
+        /// Start the command without these capabilities in its inheritable and ambient sets
+        #[arg(long, hide = true, value_delimiter = ',')]
+        drop_caps: Vec<TracerCapability>,
+    },
+    /// Replace this process with a command, without some capabilities in its inheritable and ambient sets
+    #[command(hide = true)]
+    Exec {
+        /// Capabilities to remove
+        #[arg(long, value_delimiter = ',', required = true)]
+        drop_caps: Vec<TracerCapability>,
+        /// The program to run
+        program: OsString,
+        /// The program arguments
+        args: Vec<OsString>,
     },
     /// Merge profile data from previous runs to generate systemd options
     MergeProfileData {
@@ -263,6 +285,21 @@ mod tests {
     fn gen_shell_completions_rejects_no_args() {
         let result = Args::try_parse_from([env!("CARGO_BIN_NAME"), "gen-shell-complete"]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn exec_parses_tracer_capabilities() {
+        for (caps, valid) in [("sys_ptrace,dac_read_search", true), ("sys_admin", false)] {
+            let result = Args::try_parse_from([
+                env!("CARGO_BIN_NAME"),
+                "exec",
+                "--drop-caps",
+                caps,
+                "--",
+                "true",
+            ]);
+            assert_eq!(result.is_ok(), valid);
+        }
     }
 
     #[test]

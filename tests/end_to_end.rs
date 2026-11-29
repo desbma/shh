@@ -302,4 +302,84 @@ mod tests {
             .unwrap();
         assert!(status.success());
     }
+
+    #[test]
+    fn profile_fragment_tracer_capabilities() {
+        // The profiling grants strace the capabilities the service lacks, and starts the command without them
+        let service_name = "shh-caps-test";
+        let unit_path = format!("/run/systemd/system/{service_name}.service");
+        let profiling_fragment_dir = format!("/run/systemd/system/{service_name}.service.d");
+        let daemon_reload = || {
+            assert!(
+                Command::new("systemctl")
+                    .arg("daemon-reload")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        for (properties, capability_lines, drop_caps) in [
+            (
+                "",
+                vec!["AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH"],
+                Some("sys_ptrace,dac_read_search"),
+            ),
+            (
+                "AmbientCapabilities=CAP_SYS_PTRACE",
+                vec!["AmbientCapabilities=CAP_DAC_READ_SEARCH"],
+                Some("dac_read_search"),
+            ),
+            (
+                "AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH",
+                vec![],
+                None,
+            ),
+            (
+                "CapabilityBoundingSet=~CAP_SYS_PTRACE",
+                vec![
+                    "AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH",
+                    "CapabilityBoundingSet=CAP_SYS_PTRACE",
+                ],
+                Some("sys_ptrace,dac_read_search"),
+            ),
+        ] {
+            fs::write(
+                &unit_path,
+                format!("[Service]\n{properties}\nExecStart=/bin/sleep infinity\n"),
+            )
+            .unwrap();
+            daemon_reload();
+            assert!(
+                Command::new(shh_bin())
+                    .args(["service", "start-profile", service_name, "--no-restart"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+
+            let fragment =
+                fs::read_to_string(format!("{profiling_fragment_dir}/zz_shh-profile.conf"))
+                    .unwrap();
+            let fragment_capability_lines: Vec<_> = fragment
+                .lines()
+                .filter(|l| {
+                    l.starts_with("AmbientCapabilities=") || l.starts_with("CapabilityBoundingSet=")
+                })
+                .collect();
+            assert_eq!(fragment_capability_lines, capability_lines);
+            let exec_start = fragment
+                .lines()
+                .find(|l| l.starts_with("ExecStart=/"))
+                .unwrap();
+            assert_eq!(
+                exec_start
+                    .split_once(" --drop-caps ")
+                    .and_then(|(_, args)| args.split(' ').next()),
+                drop_caps
+            );
+            fs::remove_dir_all(&profiling_fragment_dir).unwrap();
+        }
+        fs::remove_file(&unit_path).unwrap();
+        daemon_reload();
+    }
 }

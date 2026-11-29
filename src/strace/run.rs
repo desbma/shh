@@ -3,6 +3,7 @@
 use std::{
     collections::HashSet,
     env,
+    ffi::OsString,
     fs::File,
     io::{self, BufReader},
     os::unix::process::CommandExt as _,
@@ -27,7 +28,7 @@ pub(crate) struct Strace {
 impl Strace {
     /// Start tracing a command, decoding the addresses of its sockets if `decode_sockets` is set
     pub(crate) fn run(
-        command: &[&str],
+        command: &[OsString],
         log_path: Option<PathBuf>,
         decode_sockets: bool,
     ) -> anyhow::Result<Self> {
@@ -44,7 +45,6 @@ impl Strace {
         .context("Failed to create strace named pipe")?;
 
         // Start process
-        // TODO setuid/setgid execution will be broken unless strace runs as root
         let child = Command::new(STRACE_BIN)
             .process_group(0) // set dedicated process group for easy signal handling, without affecting the shh process
             .args([

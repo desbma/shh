@@ -966,6 +966,7 @@ dependencies = [
  "rand",
  "regex",
  "ron",
+ "rustix",
  "serde",
  "shlex",
  "signal-hook",

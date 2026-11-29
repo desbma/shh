@@ -11,13 +11,16 @@ mod tests {
 
     use insta::assert_snapshot;
 
+    /// Path of the tested `shh` binary
+    fn shh_bin() -> String {
+        env::var("CARGO_BIN_EXE_shh").unwrap_or_else(|_| env!("CARGO_BIN_EXE_shh").to_owned())
+    }
+
     fn shh_run_options(to_run: &[&str]) -> String {
         const START_OPTION_OUTPUT_SNIPPET_PREFIX: &str =
             "-------- Start of suggested service options ";
         const END_OPTION_OUTPUT_SNIPPET_PREFIX: &str = "-------- End of suggested service options ";
-        let bin =
-            env::var("CARGO_BIN_EXE_shh").unwrap_or_else(|_| env!("CARGO_BIN_EXE_shh").to_owned());
-        let mut cmd = Command::new(bin);
+        let mut cmd = Command::new(shh_bin());
         let output = cmd
             .args(["run", "--"])
             .args(to_run)
@@ -57,6 +60,22 @@ mod tests {
     #[test]
     fn run_true() {
         assert_snapshot!(shh_run_options(&["true"]));
+    }
+
+    #[test]
+    fn run_missing_command() {
+        for run_args in [&[][..], &["--drop-caps", "sys_ptrace"]] {
+            let status = Command::new(shh_bin())
+                .arg("run")
+                .args(run_args)
+                .args(["--", "/nonexistent"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!status.success());
+        }
     }
 
     #[test]

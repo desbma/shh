@@ -13,6 +13,8 @@ use std::{
     str::FromStr,
 };
 
+use itertools::Itertools as _;
+
 use crate::{
     cl::HardeningOptions,
     summarize::{
@@ -455,6 +457,7 @@ pub(crate) enum DeniableAction {
     CompatSyscall,
     ControlClock,
     ControlVirtualConsole,
+    ExecGrantingPrivileges,
     HostMountNamespace,
     HugePageMemoryMapping,
     KillOther,
@@ -487,6 +490,7 @@ impl DeniableAction {
             Self::CompatSyscall => matches!(action, ProgramAction::CompatSyscall),
             Self::ControlClock => matches!(action, ProgramAction::ControlClock),
             Self::ControlVirtualConsole => matches!(action, ProgramAction::ControlVirtualConsole),
+            Self::ExecGrantingPrivileges => matches!(action, ProgramAction::ExecGrantingPrivileges),
             Self::HostMountNamespace => matches!(action, ProgramAction::HostMountNamespace),
             Self::HugePageMemoryMapping => {
                 matches!(action, ProgramAction::HugePageMemoryMapping)
@@ -928,13 +932,32 @@ fn action_path_exception(action_path: PathBuf) -> PathBuf {
     }
 }
 
+/// Privileges of the process generating options
+pub(crate) struct ProcessPrivileges {
+    /// Effective user ID is 0
+    pub root: bool,
+    pub no_new_privs: bool,
+    /// `CAP_SYS_PTRACE` is in the ambient capability set
+    pub ambient_sys_ptrace: bool,
+}
+
+impl ProcessPrivileges {
+    /// Privileges of a root process
+    pub(crate) const ROOT: Self = Self {
+        root: true,
+        no_new_privs: false,
+        ambient_sys_ptrace: false,
+    };
+}
+
 /// Context passed to option builders to determine which options are enabled
-struct OptionContext<'a> {
+pub(crate) struct OptionContext<'a> {
     pub systemd_version: &'a SystemdVersion,
     pub kernel_version: &'a KernelVersion,
     pub sysctl_state: &'a sysctl::State,
     pub instance_kind: &'a systemd::InstanceKind,
     pub container: bool,
+    pub privileges: &'a ProcessPrivileges,
     /// Root directory the paths options mount are resolved in
     pub root: &'a Path,
     pub hardening_opts: &'a HardeningOptions,
@@ -975,30 +998,12 @@ impl OptionContext<'_> {
     }
 }
 
-pub(crate) fn build_options(
-    systemd_version: &SystemdVersion,
-    kernel_version: &KernelVersion,
-    sysctl_state: &sysctl::State,
-    instance_kind: &systemd::InstanceKind,
-    container: bool,
-    root: &Path,
-    hardening_opts: &HardeningOptions,
-) -> Vec<OptionDescription> {
-    let ctx = OptionContext {
-        systemd_version,
-        kernel_version,
-        sysctl_state,
-        instance_kind,
-        container,
-        root,
-        hardening_opts,
-    };
-
+pub(crate) fn build_options(ctx: &OptionContext<'_>) -> Vec<OptionDescription> {
     // Build options from the static registry
     let options: Vec<OptionDescription> = OPTION_SPECS
         .iter()
-        .filter(|spec| spec.enabled_if(&ctx))
-        .map(|spec| spec.build(&ctx))
+        .filter(|spec| spec.enabled_if(ctx))
+        .map(|spec| spec.build(ctx))
         .filter(|desc| {
             ctx.hardening_opts
                 .systemd_options
@@ -1007,6 +1012,10 @@ pub(crate) fn build_options(
         })
         .collect();
 
+    log::info!(
+        "Enabled support for systemd options: {}",
+        options.iter().join(", ")
+    );
     log::debug!("{options:#?}");
     options
 }

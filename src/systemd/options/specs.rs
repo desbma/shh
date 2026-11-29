@@ -50,6 +50,37 @@ fn cap_sys_time_effects() -> Vec<OptionValueEffect> {
     ]
 }
 
+/// Syscalls systemd 255 and later need to apply a syscall filter without setting `no_new_privs`
+const CAPABILITY_SYSCALLS: [&str; 3] = ["capget", "capset", "prctl"];
+
+/// Add the denial of execs granting privileges to the effect of a seccomp-based option value when systemd sets
+/// `no_new_privs` for it
+fn seccomp_effect(ctx: &OptionContext<'_>, effect: OptionValueEffect) -> OptionValueEffect {
+    let privileges = ctx.privileges;
+    let denies_capability_syscalls = effect.iter().any(|e| {
+        matches!(e, OptionValueEffect::DenySyscalls(denied)
+            if denied.syscalls().iter().any(|sc| CAPABILITY_SYSCALLS.contains(sc)))
+    });
+    // Without the capability, strace ran the profiled program without the privileges of its execs
+    if !ctx.is_system_instance()
+        || privileges.root
+        || privileges.no_new_privs
+        || (ctx.systemd_min_version(255, 0)
+            && privileges.ambient_sys_ptrace
+            && !denies_capability_syscalls)
+    {
+        return effect;
+    }
+    let mut effects = match effect {
+        OptionValueEffect::Multiple(effects) => effects,
+        effect => vec![effect],
+    };
+    effects.push(OptionValueEffect::DenyAction(
+        DeniableAction::ExecGrantingPrivileges,
+    ));
+    OptionValueEffect::Multiple(effects)
+}
+
 /// Systemd option specification
 pub(crate) trait OptionSpec: Sync {
     /// Builds the option description for this option
@@ -232,34 +263,32 @@ impl OptionSpec for PrivateDevices {
         ctx.can_use_namespaces()
     }
 
-    fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
+    fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
         let host_mounts =
             ["pts/", "shm/", "mqueue/", "hugepages/"].map(|p| PathBuf::from("/dev/").join(p));
-        OptionDescription::boolean(
-            "PrivateDevices",
-            OptionValueEffect::Multiple(vec![
-                // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L912
-                OptionValueEffect::HiddenMount(MountedSubtree {
-                    base: "/dev/".into(),
-                    exceptions: [
-                        "null", "zero", "full", "random", "urandom", "tty", "ptmx", "log",
-                    ]
-                    .iter()
-                    .map(|p| PathBuf::from("/dev/").join(p))
-                    .chain(host_mounts.clone())
-                    .collect(),
-                }),
-                // The new /dev is read only, unlike the host mounts kept below it
-                OptionValueEffect::ReadOnlyMount(MountedSubtree {
-                    base: "/dev/".into(),
-                    exceptions: host_mounts.into(),
-                }),
-                OptionValueEffect::DenySyscalls(DenySyscalls::Class("raw-io")),
-                OptionValueEffect::DenyAction(DeniableAction::MknodSpecial),
-                OptionValueEffect::NoExecMount(MountedSubtree::base("/dev")),
-                OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
-            ]),
-        )
+        let effect = OptionValueEffect::Multiple(vec![
+            // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L912
+            OptionValueEffect::HiddenMount(MountedSubtree {
+                base: "/dev/".into(),
+                exceptions: [
+                    "null", "zero", "full", "random", "urandom", "tty", "ptmx", "log",
+                ]
+                .iter()
+                .map(|p| PathBuf::from("/dev/").join(p))
+                .chain(host_mounts.clone())
+                .collect(),
+            }),
+            // The new /dev is read only, unlike the host mounts kept below it
+            OptionValueEffect::ReadOnlyMount(MountedSubtree {
+                base: "/dev/".into(),
+                exceptions: host_mounts.into(),
+            }),
+            OptionValueEffect::DenySyscalls(DenySyscalls::Class("raw-io")),
+            OptionValueEffect::DenyAction(DeniableAction::MknodSpecial),
+            OptionValueEffect::NoExecMount(MountedSubtree::base("/dev")),
+            OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+        ]);
+        OptionDescription::boolean("PrivateDevices", seccomp_effect(ctx, effect))
     }
 }
 
@@ -287,50 +316,39 @@ impl OptionSpec for ProtectKernelTunables {
         ctx.can_use_namespaces()
     }
 
-    fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription::boolean(
-            "ProtectKernelTunables",
-            OptionValueEffect::Multiple(
-                // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L113
-                [
-                    "acpi/",
-                    "apm",
-                    "asound/",
-                    "bus/",
-                    "fs/",
-                    "irq/",
-                    "latency_stats",
-                    "mtrr",
-                    "scsi/",
-                    "sys/",
-                    "sysrq-trigger",
-                    "timer_stats",
-                ]
-                .iter()
-                .map(|p| {
-                    OptionValueEffect::ReadOnlyMount(MountedSubtree {
-                        base: PathBuf::from("/proc/").join(p),
-                        exceptions: vec![],
-                    })
-                })
-                .chain(["kallsyms", "kcore"].iter().map(|p| {
-                    OptionValueEffect::HiddenMount(MountedSubtree {
-                        base: PathBuf::from("/proc/").join(p),
-                        exceptions: vec![],
-                    })
-                }))
-                .chain(
-                    // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L130
-                    iter::once(OptionValueEffect::ReadOnlyMount(MountedSubtree::base(
-                        "/sys",
-                    ))),
-                )
-                .chain(iter::once(OptionValueEffect::DenyAction(
-                    DeniableAction::HostMountNamespace,
-                )))
-                .collect(),
-            ),
-        )
+    fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
+        let proc_subtree = |p| MountedSubtree::base(Path::new("/proc").join(p));
+        let effect = OptionValueEffect::Multiple(
+            // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L113
+            [
+                "acpi/",
+                "apm",
+                "asound/",
+                "bus/",
+                "fs/",
+                "irq/",
+                "latency_stats",
+                "mtrr",
+                "scsi/",
+                "sys/",
+                "sysrq-trigger",
+                "timer_stats",
+            ]
+            .into_iter()
+            .map(|p| OptionValueEffect::ReadOnlyMount(proc_subtree(p)))
+            .chain(
+                ["kallsyms", "kcore"]
+                    .into_iter()
+                    .map(|p| OptionValueEffect::HiddenMount(proc_subtree(p))),
+            )
+            .chain([
+                // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L130
+                OptionValueEffect::ReadOnlyMount(MountedSubtree::base("/sys")),
+                OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+            ])
+            .collect(),
+        );
+        OptionDescription::boolean("ProtectKernelTunables", seccomp_effect(ctx, effect))
     }
 }
 
@@ -343,20 +361,16 @@ impl OptionSpec for ProtectKernelModules {
     }
 
     fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription::boolean(
-            "ProtectKernelModules",
-            OptionValueEffect::Multiple(vec![
-                // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L140
-                OptionValueEffect::HiddenMount(MountedSubtree::base(
-                    ctx.mount_path("/lib/modules/"),
-                )),
-                OptionValueEffect::HiddenMount(MountedSubtree::base(
-                    ctx.mount_path("/usr/lib/modules/"),
-                )),
-                OptionValueEffect::DenySyscalls(DenySyscalls::Class("module")),
-                OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
-            ]),
-        )
+        let effect = OptionValueEffect::Multiple(vec![
+            // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L140
+            OptionValueEffect::HiddenMount(MountedSubtree::base(ctx.mount_path("/lib/modules/"))),
+            OptionValueEffect::HiddenMount(MountedSubtree::base(
+                ctx.mount_path("/usr/lib/modules/"),
+            )),
+            OptionValueEffect::DenySyscalls(DenySyscalls::Class("module")),
+            OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+        ]);
+        OptionDescription::boolean("ProtectKernelModules", seccomp_effect(ctx, effect))
     }
 }
 
@@ -368,18 +382,16 @@ impl OptionSpec for ProtectKernelLogs {
         ctx.can_use_namespaces() && !ctx.container_unit()
     }
 
-    fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription::boolean(
-            "ProtectKernelLogs",
-            OptionValueEffect::Multiple(vec![
-                // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L148
-                OptionValueEffect::HiddenMount(MountedSubtree::base("/proc/kmsg")),
-                OptionValueEffect::HiddenMount(MountedSubtree::base("/dev/kmsg")),
-                OptionValueEffect::DenySyscalls(DenySyscalls::Single("syslog")),
-                // TODO figure out about this one, systemd doc says it doesn't but tests seem to say otherwise?
-                OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
-            ]),
-        )
+    fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
+        let effect = OptionValueEffect::Multiple(vec![
+            // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L148
+            OptionValueEffect::HiddenMount(MountedSubtree::base("/proc/kmsg")),
+            OptionValueEffect::HiddenMount(MountedSubtree::base("/dev/kmsg")),
+            OptionValueEffect::DenySyscalls(DenySyscalls::Single("syslog")),
+            // TODO figure out about this one, systemd doc says it doesn't but tests seem to say otherwise?
+            OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+        ]);
+        OptionDescription::boolean("ProtectKernelLogs", seccomp_effect(ctx, effect))
     }
 }
 
@@ -458,13 +470,16 @@ impl OptionSpec for ProcSubset {
 struct LockPersonality;
 
 impl OptionSpec for LockPersonality {
-    fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
+    fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
         OptionDescription::boolean(
             "LockPersonality",
-            // In practice, the option allows the call if the default personality is set, but we don't
-            // need to model that level of precision.
-            // The "deny" model prevents false positives
-            OptionValueEffect::DenySyscalls(DenySyscalls::Single("personality")),
+            seccomp_effect(
+                ctx,
+                // In practice, the option allows the call if the default personality is set, but we don't
+                // need to model that level of precision.
+                // The "deny" model prevents false positives
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("personality")),
+            ),
         )
     }
 }
@@ -473,21 +488,19 @@ impl OptionSpec for LockPersonality {
 struct RestrictRealtime;
 
 impl OptionSpec for RestrictRealtime {
-    fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription::boolean(
-            "RestrictRealtime",
-            OptionValueEffect::Multiple(vec![
-                OptionValueEffect::DenyAction(DeniableAction::SetScheduler {
-                    allowed_without_reset_on_fork: vec![
-                        SchedulingPolicy::Normal,
-                        SchedulingPolicy::Batch,
-                        SchedulingPolicy::Idle,
-                    ],
-                }),
-                // Refused whatever its arguments since systemd v260.6, v261.4 and v262.1
-                OptionValueEffect::DenySyscalls(DenySyscalls::Single("sched_setattr")),
-            ]),
-        )
+    fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
+        let effect = OptionValueEffect::Multiple(vec![
+            OptionValueEffect::DenyAction(DeniableAction::SetScheduler {
+                allowed_without_reset_on_fork: vec![
+                    SchedulingPolicy::Normal,
+                    SchedulingPolicy::Batch,
+                    SchedulingPolicy::Idle,
+                ],
+            }),
+            // Refused whatever its arguments since systemd v260.6, v261.4 and v262.1
+            OptionValueEffect::DenySyscalls(DenySyscalls::Single("sched_setattr")),
+        ]);
+        OptionDescription::boolean("RestrictRealtime", seccomp_effect(ctx, effect))
     }
 }
 
@@ -499,11 +512,14 @@ impl OptionSpec for ProtectClock {
         ctx.can_use_namespaces() && !ctx.container_unit()
     }
 
-    fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
+    fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
         let mut effects = cap_sys_time_effects();
         // See handling of CAP_WAKE_ALARM
         effects.push(OptionValueEffect::DenyAction(DeniableAction::SetAlarm));
-        OptionDescription::boolean("ProtectClock", OptionValueEffect::Multiple(effects))
+        OptionDescription::boolean(
+            "ProtectClock",
+            seccomp_effect(ctx, OptionValueEffect::Multiple(effects)),
+        )
     }
 }
 
@@ -512,14 +528,12 @@ impl OptionSpec for ProtectClock {
 struct MemoryDenyWriteExecute;
 
 impl OptionSpec for MemoryDenyWriteExecute {
-    fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription::boolean(
-            "MemoryDenyWriteExecute",
-            OptionValueEffect::Multiple(vec![
-                OptionValueEffect::DenyAction(DeniableAction::MakeMemoryExecutable),
-                OptionValueEffect::DenyAction(DeniableAction::WriteExecuteMemoryMapping),
-            ]),
-        )
+    fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
+        let effect = OptionValueEffect::Multiple(vec![
+            OptionValueEffect::DenyAction(DeniableAction::MakeMemoryExecutable),
+            OptionValueEffect::DenyAction(DeniableAction::WriteExecuteMemoryMapping),
+        ]);
+        OptionDescription::boolean("MemoryDenyWriteExecute", seccomp_effect(ctx, effect))
     }
 }
 
@@ -527,11 +541,14 @@ impl OptionSpec for MemoryDenyWriteExecute {
 struct SystemCallArchitectures;
 
 impl OptionSpec for SystemCallArchitectures {
-    fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
+    fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
         OptionDescription::single(
             "SystemCallArchitectures",
             OptionValue::String("native".to_owned()),
-            OptionValueEffect::DenyAction(DeniableAction::CompatSyscall),
+            seccomp_effect(
+                ctx,
+                OptionValueEffect::DenyAction(DeniableAction::CompatSyscall),
+            ),
         )
     }
 }
@@ -977,7 +994,7 @@ impl OptionUpdater for NoExecPaths {
 struct RestrictAddressFamilies;
 
 impl OptionSpec for RestrictAddressFamilies {
-    fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
+    fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
         OptionDescription {
             name: "RestrictAddressFamilies",
             possible_values: vec![OptionValueDescription {
@@ -996,16 +1013,18 @@ impl OptionSpec for RestrictAddressFamilies {
                         .iter()
                         .map(|af| {
                             let Ok(af) = af.parse();
-                            OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
-                                NetworkDenial {
-                                    af: SetSpecifier::One(af),
-                                    socket_type: SetSpecifier::All,
-                                    kind: SetSpecifier::All,
-                                    local_port: SetSpecifier::All,
-                                    address: SetSpecifier::All,
-                                }
-                                .into(),
-                            ))
+                            let effect =
+                                OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
+                                    NetworkDenial {
+                                        af: SetSpecifier::One(af),
+                                        socket_type: SetSpecifier::All,
+                                        kind: SetSpecifier::All,
+                                        local_port: SetSpecifier::All,
+                                        address: SetSpecifier::All,
+                                    }
+                                    .into(),
+                                ));
+                            seccomp_effect(ctx, effect)
                         })
                         .collect(),
                 ),
@@ -1513,7 +1532,9 @@ impl OptionSpec for SystemCallFilter {
                 desc: OptionEffect::Cumulative(
                     syscall_classes
                         .into_iter()
-                        .map(|class| OptionValueEffect::DenySyscalls(DenySyscalls::Class(class)))
+                        .map(DenySyscalls::Class)
+                        .map(OptionValueEffect::DenySyscalls)
+                        .map(|effect| seccomp_effect(ctx, effect))
                         .collect(),
                 ),
             }],
@@ -1529,10 +1550,6 @@ impl OptionSpec for SystemCallFilter {
 // Options model does not aim to accurately define the option's effects, it is often an oversimplification.
 // However the model should always tend to make options *more* (or equally as) restrictive than what they really are,
 // as to avoid suggesting options that might break execution.
-
-// TODO APPROXIMATION
-// Some options implicitly force NoNewPrivileges=true which has some effects in itself,
-// which we need to model
 
 // Address families for `RestrictAddressFamilies` and `CapabilityBoundingSet`, generated at build time
 include!(concat!(env!("OUT_DIR"), "/address_families.rs"));

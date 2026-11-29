@@ -4,8 +4,10 @@
 
 use std::{
     env,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io,
+    os::unix::process::CommandExt as _,
     path::Path,
     process::Command,
     sync::Arc,
@@ -15,6 +17,8 @@ use std::{
 
 use anyhow::Context as _;
 use clap::Parser as _;
+use itertools::Itertools as _;
+use nix::{sys::prctl, unistd};
 
 mod cl;
 mod strace;
@@ -30,32 +34,35 @@ const MIN_SYSTEMD_VERSION: systemd::SystemdVersion = systemd::SystemdVersion::ne
 /// Oldest supported strace version
 const MIN_STRACE_VERSION: strace::StraceVersion = strace::StraceVersion::new(6, 6);
 
-fn sd_options(
-    sd_version: &systemd::SystemdVersion,
-    kernel_version: &systemd::KernelVersion,
-    sysctl_state: &sysctl::State,
-    instance_kind: &systemd::InstanceKind,
-    container: bool,
-    hardening_opts: &cl::HardeningOptions,
-) -> Vec<systemd::OptionDescription> {
-    let sd_opts = systemd::build_options(
-        sd_version,
-        kernel_version,
-        sysctl_state,
-        instance_kind,
-        container,
-        Path::new("/"),
-        hardening_opts,
-    );
-    log::info!(
-        "Enabled support for systemd options: {}",
-        sd_opts
-            .iter()
-            .map(|o| format!("{o}")) // workaround clippy::str_to_string false positive
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    sd_opts
+/// Read the privileges of the current process
+fn process_privileges() -> anyhow::Result<systemd::ProcessPrivileges> {
+    Ok(systemd::ProcessPrivileges {
+        root: unistd::geteuid().is_root(),
+        no_new_privs: prctl::get_no_new_privs().context("Failed to read no_new_privs flag")?,
+        ambient_sys_ptrace: rustix::thread::capability_is_in_ambient_set(
+            rustix::thread::CapabilitySet::SYS_PTRACE,
+        )
+        .context("Failed to read ambient capability set")?,
+    })
+}
+
+/// Replace the current process with a program, after removing capabilities from its inheritable and ambient sets
+fn exec_without_caps(
+    caps: &[cl::TracerCapability],
+    program: &OsStr,
+    args: &[OsString],
+) -> anyhow::Result<()> {
+    let mut sets = rustix::thread::capabilities(None).context("Failed to read capability sets")?;
+    for cap in caps {
+        // Removing a capability from the inheritable set also removes it from the ambient set
+        sets.inheritable.remove(match cap {
+            cl::TracerCapability::SysPtrace => rustix::thread::CapabilitySet::SYS_PTRACE,
+            cl::TracerCapability::DacReadSearch => rustix::thread::CapabilitySet::DAC_READ_SEARCH,
+        });
+    }
+    rustix::thread::set_capabilities(None, sets).context("Failed to write capability sets")?;
+    Err(Command::new(program).args(args).exec())
+        .with_context(|| format!("Failed to execute {program:?}"))
 }
 
 fn edit_file(path: &Path) -> anyhow::Result<()> {
@@ -94,6 +101,16 @@ fn main() -> anyhow::Result<()> {
     // Parse cl args
     let args = cl::Args::parse();
 
+    // Started under strace, before any other process whose exec the trace would show
+    if let cl::Action::Exec {
+        drop_caps,
+        program,
+        args: program_args,
+    } = &args.action
+    {
+        return exec_without_caps(drop_caps, program, program_args);
+    }
+
     // Get versions
     let sd_version =
         systemd::SystemdVersion::local_system().context("Failed to get systemd version")?;
@@ -116,33 +133,42 @@ fn main() -> anyhow::Result<()> {
     // Handle CL args
     match args.action {
         cl::Action::Run {
-            command,
+            mut command,
             instance,
             container,
             hardening_opts,
             profile_data_path,
             strace_log_path,
+            drop_caps,
         } => {
             hardening_opts
                 .validate()
                 .context("Invalid command line options")?;
 
-            // Build supported systemd options
             let sysctl_state = sysctl::State::fetch()?;
-            let sd_opts = sd_options(
-                &sd_version,
-                &kernel_version,
-                &sysctl_state,
-                &instance.instance,
-                container,
-                &hardening_opts,
-            );
 
             // Run strace
-            let cmd = command.iter().map(|a| &**a).collect::<Vec<&str>>();
+            if !drop_caps.is_empty() {
+                let shh_bin =
+                    env::current_exe().context("Failed to get current executable path")?;
+                command.splice(
+                    ..0,
+                    [
+                        shh_bin.into_os_string(),
+                        "exec".into(),
+                        "--drop-caps".into(),
+                        drop_caps.iter().join(",").into(),
+                        "--".into(),
+                    ],
+                );
+            }
             let st = Arc::new(
-                strace::Strace::run(&cmd, strace_log_path, hardening_opts.network_firewalling)
-                    .context("Failed to setup strace profiling")?,
+                strace::Strace::run(
+                    &command,
+                    strace_log_path,
+                    hardening_opts.network_firewalling,
+                )
+                .context("Failed to setup strace profiling")?,
             );
 
             // Start signal handling thread
@@ -174,9 +200,20 @@ fn main() -> anyhow::Result<()> {
             let logs = st
                 .log_lines(handled)
                 .context("Failed to setup strace output reader")?;
-            let actions =
-                summarize::summarize(logs, state).context("Failed to summarize syscalls")?;
+            let actions = if drop_caps.is_empty() {
+                summarize::summarize(logs, state)
+            } else {
+                summarize::summarize(summarize::skip_launcher(logs), state)
+            }
+            .context("Failed to summarize syscalls")?;
             log::debug!("{actions:?}");
+            // A command that never started leaves no exec in the trace
+            anyhow::ensure!(
+                actions
+                    .iter()
+                    .any(|a| matches!(a, summarize::ProgramAction::Exec(_))),
+                "The profiled command never started"
+            );
 
             if let Some(profile_data_path) = profile_data_path {
                 // Dump profile data
@@ -186,6 +223,16 @@ fn main() -> anyhow::Result<()> {
                 postcard::to_io(&actions, &mut file).context("Failed to serialize profile")?;
             } else {
                 // Resolve
+                let sd_opts = systemd::build_options(&systemd::OptionContext {
+                    systemd_version: &sd_version,
+                    kernel_version: &kernel_version,
+                    sysctl_state: &sysctl_state,
+                    instance_kind: &instance.instance,
+                    container,
+                    privileges: &process_privileges()?,
+                    root: Path::new("/"),
+                    hardening_opts: &hardening_opts,
+                });
                 let resolved_opts =
                     systemd::resolve(&sd_opts, &actions, &working_dir, &hardening_opts);
 
@@ -204,15 +251,16 @@ fn main() -> anyhow::Result<()> {
                 .context("Invalid command line options")?;
 
             // Build supported systemd options
-            let sysctl_state = sysctl::State::fetch()?;
-            let sd_opts = sd_options(
-                &sd_version,
-                &kernel_version,
-                &sysctl_state,
-                &instance.instance,
+            let sd_opts = systemd::build_options(&systemd::OptionContext {
+                systemd_version: &sd_version,
+                kernel_version: &kernel_version,
+                sysctl_state: &sysctl::State::fetch()?,
+                instance_kind: &instance.instance,
                 container,
-                &hardening_opts,
-            );
+                privileges: &process_privileges()?,
+                root: Path::new("/"),
+                hardening_opts: &hardening_opts,
+            });
 
             // Load and merge profile data
             let mut actions: Vec<summarize::ProgramAction> = Vec::new();
@@ -353,15 +401,16 @@ fn main() -> anyhow::Result<()> {
         }
         cl::Action::ListSystemdOptions => {
             println!("# Supported systemd options\n");
-            let sysctl_state = sysctl::State::all();
-            let mut sd_opts = sd_options(
-                &sd_version,
-                &kernel_version,
-                &sysctl_state,
-                &systemd::InstanceKind::System,
-                false,
-                &cl::HardeningOptions::strict(),
-            );
+            let mut sd_opts = systemd::build_options(&systemd::OptionContext {
+                systemd_version: &sd_version,
+                kernel_version: &kernel_version,
+                sysctl_state: &sysctl::State::all(),
+                instance_kind: &systemd::InstanceKind::System,
+                container: false,
+                privileges: &systemd::ProcessPrivileges::ROOT,
+                root: Path::new("/"),
+                hardening_opts: &cl::HardeningOptions::strict(),
+            });
             sd_opts.sort_unstable_by_key(|o| o.name);
             {
                 let mut stdout = io::stdout().lock();
@@ -372,6 +421,7 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        cl::Action::Exec { .. } => unreachable!(),
         #[cfg(feature = "generate-extras")]
         cl::Action::GenManPages { dir } => {
             extras::generate_man_pages(&dir)?;

@@ -18,20 +18,20 @@ use crate::strace::{
 
 #[derive(thiserror::Error, Debug)]
 pub(crate) enum HandlerError {
-    #[error("Missing argument at index {index}")]
-    SyscalllArgIndexOutOfBounds { index: usize },
     #[error("Unexpected argument type: {arg:?}")]
     ExpressionTypeMismatch { arg: Expression },
+    #[error("Missing member {member:?} in struct {struct_:?}")]
+    MissingStructMember {
+        member: &'static str,
+        struct_: HashMap<String, Expression>,
+    },
+    #[error("Missing argument at index {index}")]
+    SyscalllArgIndexOutOfBounds { index: usize },
     #[error("Failed to interpret value {src:?} ({type_src}) as {type_dst}")]
     ValueInterpretationFailed {
         src: String,
         type_src: &'static str,
         type_dst: &'static str,
-    },
-    #[error("Missing member {member:?} in struct {struct_:?}")]
-    MissingStructMember {
-        member: &'static str,
-        struct_: HashMap<String, Expression>,
     },
 }
 

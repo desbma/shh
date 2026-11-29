@@ -16,10 +16,11 @@ use std::{
 use anyhow::Context as _;
 use itertools::Itertools as _;
 use rand::RngExt as _;
+use strum::VariantArray as _;
 
 use super::InstanceKind;
 use crate::{
-    cl::HardeningOptions,
+    cl::{HardeningOptions, TracerCapability},
     systemd::{
         JournalCursor, config::UnitConfig, journal::ProfilingLogError, options::OptionWithValue,
     },
@@ -198,7 +199,46 @@ impl Service {
         let mut fragment_file = BufWriter::new(File::create(&fragment_path)?);
         Self::write_fragment_header(&mut fragment_file)?;
         writeln!(fragment_file, "[Service]")?;
-        // writeln!(fragment_file, "AmbientCapabilities=CAP_SYS_PTRACE")?;
+        // strace gets the capabilities it needs that the service lacks, and the profiled commands start without them
+        let unit_name = |cap: &TracerCapability| format!("CAP_{}", cap.to_string().to_uppercase());
+        let lists_capability = |caps: &str, cap: &TracerCapability| {
+            caps.split(' ')
+                .any(|c| c.eq_ignore_ascii_case(&unit_name(cap)))
+        };
+        let added_caps: Vec<_> = if matches!(self.instance, InstanceKind::System) {
+            let ambient_caps = self.property("AmbientCapabilities")?;
+            TracerCapability::VARIANTS
+                .iter()
+                .filter(|cap| !lists_capability(&ambient_caps, cap))
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let launcher_arg = if added_caps.is_empty() {
+            String::new()
+        } else {
+            writeln!(
+                fragment_file,
+                "AmbientCapabilities={}",
+                added_caps.iter().map(unit_name).join(" ")
+            )?;
+            // The ambient set stays within the bounding set, which a line without `~` extends
+            let bounding_caps = self.property("CapabilityBoundingSet")?;
+            let unbounded_caps: Vec<_> = added_caps
+                .iter()
+                .filter(|cap| !lists_capability(&bounding_caps, cap))
+                .map(unit_name)
+                .collect();
+            if !unbounded_caps.is_empty() {
+                writeln!(
+                    fragment_file,
+                    "CapabilityBoundingSet={}",
+                    unbounded_caps.join(" ")
+                )?;
+            }
+            format!(" --drop-caps {}", added_caps.iter().join(","))
+        };
         let service_type = self.property("Type")?;
         if service_type.starts_with("notify") {
             // needed because strace becomes the main process
@@ -213,8 +253,9 @@ impl Service {
             .values("Service", "SystemCallFilter")
             .is_empty()
         {
-            // Allow ptracing, only if a syscall filter is already in place, otherwise it becomes a whitelist
-            writeln!(fragment_file, "SystemCallFilter=@debug")?;
+            // Allow ptracing and the capability calls of the launcher, only if a syscall filter is already in place,
+            // otherwise it becomes a whitelist
+            writeln!(fragment_file, "SystemCallFilter=@debug capget capset prctl")?;
         }
         if cfg!(debug_assertions) {
             // strace parsing may slow down enough to risk reaching some service timeouts,
@@ -284,12 +325,8 @@ impl Service {
                     #[expect(clippy::unwrap_used)]
                     writeln!(
                         fragment_file,
-                        "{}={} run {} -p {} -- {}",
-                        exec_start_opt,
-                        shh_bin,
-                        shh_common_args,
-                        profile_data_path.to_str().unwrap(),
-                        cmd
+                        "{exec_start_opt}={shh_bin} run {shh_common_args}{launcher_arg} -p {profile} -- {cmd}",
+                        profile = profile_data_path.to_str().unwrap(),
                     )?;
                     profile_data_paths.push(profile_data_path);
                 }

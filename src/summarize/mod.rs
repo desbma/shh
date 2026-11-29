@@ -230,6 +230,23 @@ fn should_retain_ret_val(rv: &IntegerExpression) -> bool {
             .is_some_and(|m| RETAINED_ERRNOS.iter().any(|e| m.starts_with(e)))
 }
 
+/// Drop the items of the launcher process starting the program, which come before the second successful `execve`
+pub(crate) fn skip_launcher<I>(items: I) -> impl Iterator<Item = anyhow::Result<TraceItem>>
+where
+    I: IntoIterator<Item = anyhow::Result<TraceItem>>,
+{
+    let mut execs = 0;
+    items.into_iter().skip_while(move |item| {
+        let Ok(item) = item else {
+            return false;
+        };
+        if matches!(item, TraceItem::Complete(sc) if sc.name == "execve" && sc.is_successful()) {
+            execs += 1;
+        }
+        execs < 2
+    })
+}
+
 pub(crate) fn summarize<I>(
     items: I,
     mut program_state: ProgramState,
@@ -288,8 +305,12 @@ pub(crate) fn program_state() -> ProgramState {
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, os::unix::ffi::OsStrExt as _};
+
     use super::*;
-    use crate::summarize::handlers::tests::{make_failed_syscall, make_syscall};
+    use crate::summarize::handlers::tests::{
+        buf_expr, call_item, make_failed_syscall, make_syscall,
+    };
 
     #[test]
     fn exit_frees_process_state() {
@@ -360,6 +381,52 @@ mod tests {
         assert_eq!(
             cases.map(|(name, errno, _)| (name, errno, should_retain(&failed(name, errno)))),
             cases
+        );
+    }
+
+    #[test]
+    fn launcher_parse_error_kept() {
+        let items = [
+            Ok(call_item(make_syscall(
+                "execve",
+                vec![buf_expr(b"/launcher")],
+                0,
+            ))),
+            Err(anyhow::anyhow!("Unparsable line")),
+        ];
+        assert!(summarize(skip_launcher(items), program_state()).is_err());
+    }
+
+    #[test]
+    fn launcher_items_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let [program, other_program] = ["program", "other-program"].map(|name| {
+            let path = dir.path().join(name);
+            fs::write(&path, "").unwrap();
+            path
+        });
+        let exec = |path: &[u8]| call_item(make_syscall("execve", vec![buf_expr(path)], 0));
+        let mkdir = |path: &[u8]| call_item(make_syscall("mkdir", vec![buf_expr(path)], 0));
+        let items = [
+            exec(b"/launcher"),
+            mkdir(b"/launcher-dir"),
+            call_item(make_failed_syscall(
+                "execve",
+                vec![buf_expr(b"/missing")],
+                "ENOENT",
+            )),
+            exec(program.as_os_str().as_bytes()),
+            mkdir(b"/program-dir"),
+            exec(other_program.as_os_str().as_bytes()),
+        ];
+        assert_eq!(
+            summarize(skip_launcher(items.map(Ok)), program_state()).unwrap(),
+            [
+                ProgramAction::Exec(program),
+                ProgramAction::Create("/program-dir".into()),
+                ProgramAction::Exec(other_program),
+                ProgramAction::Syscalls(["execve".into(), "mkdir".into()].into()),
+            ]
         );
     }
 

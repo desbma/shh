@@ -271,15 +271,72 @@ check(libc.shmctl(shmid, IPC_RMID, None))
     ) -> impl Iterator<Item = Vec<String>> + use<'a> {
         let bin = shh_bin();
         let profile_dir = tempfile::tempdir().unwrap();
+        let shh_cmd = |subcommand: &str| {
+            let mut cmd = Command::new(&bin);
+            cmd.current_dir(working_dir).arg(subcommand);
+            cmd
+        };
+        generate_profiled_options(&shh_cmd, profile_dir.path(), cmds, shh_opts_sets)
+    }
+
+    /// Profile a command in a system service of the test user, into a directory it can write, and return, for every
+    /// `shh run` option set, the user and unit properties followed by the generated options, logging the set as its
+    /// options are taken
+    fn generate_test_user_options(
+        dir: &Path,
+        cmd: &[&str],
+        properties: &[&str],
+        profiling_properties: &[&str],
+        run_args: &[&str],
+    ) -> impl Iterator<Item = Vec<String>> + use<> {
+        let properties: Vec<_> = iter::once(format!("User={}", env::var("TEST_USER").unwrap()))
+            .chain(properties.iter().map(|p| (*p).to_owned()))
+            .collect();
+        let systemd_run_args: Vec<_> = ["-G", "-q"]
+            .into_iter()
+            .chain(
+                properties
+                    .iter()
+                    .map(String::as_str)
+                    .chain(profiling_properties.iter().copied())
+                    .flat_map(|p| ["-p", p]),
+            )
+            .collect();
+        let bin = dir.join("shh");
+        fs::copy(shh_bin(), &bin).unwrap();
+        let shh_cmd = |subcommand: &str| {
+            let run = subcommand == "run";
+            let mut systemd_run_cmd = Command::new("systemd-run");
+            systemd_run_cmd
+                .arg(if run { "--wait" } else { "-P" })
+                .args(&systemd_run_args)
+                .arg("--")
+                .arg(&bin)
+                .arg(subcommand)
+                .args(if run { run_args } else { &[] });
+            systemd_run_cmd
+        };
+        generate_profiled_options(&shh_cmd, dir, &[cmd], &ALL_SHH_RUN_OPTS)
+            .map(move |sd_opts| properties.iter().cloned().chain(sd_opts).collect())
+    }
+
+    /// Profile each command once with `shh run` into a directory, and generate systemd options from their merged
+    /// profiles with each `shh` option set, running `shh` subcommands through `shh_cmd`, logging the set as its
+    /// options are taken
+    fn generate_profiled_options<'a>(
+        shh_cmd: &dyn Fn(&str) -> Command,
+        profile_dir: &Path,
+        cmds: &[&[&str]],
+        shh_opts_sets: &'a [Vec<&'static str>],
+    ) -> impl Iterator<Item = Vec<String>> + use<'a> {
         let profiles: Vec<_> = cmds
             .iter()
             .enumerate()
             .map(|(i, cmd)| {
-                let profile = profile_dir.path().join(format!("profile{i}"));
+                let profile = profile_dir.join(format!("profile{i}"));
                 // Socket addresses are decoded with network firewalling, as when profiling a service
-                Command::new(&bin)
-                    .current_dir(working_dir)
-                    .args(["run", "-f", "-p"])
+                shh_cmd("run")
+                    .args(["-f", "-p"])
                     .arg(&profile)
                     .arg("--")
                     .args(*cmd)
@@ -296,9 +353,7 @@ check(libc.shmctl(shmid, IPC_RMID, None))
                     fs::copy(profile, &copy).unwrap();
                     copy
                 });
-                let output = Command::new(&bin)
-                    .current_dir(working_dir)
-                    .arg("merge-profile-data")
+                let output = shh_cmd("merge-profile-data")
                     .args(shh_opts)
                     .arg("--")
                     .args(profile_copies)
@@ -312,6 +367,19 @@ check(libc.shmctl(shmid, IPC_RMID, None))
             eprintln!("shh run option: {}", shh_opts.join(" "));
             sd_opts
         })
+    }
+
+    /// Unit property giving strace the capabilities `shh service start-profile` adds
+    const TRACER_CAPS_PROPERTY: &str = "AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH";
+
+    /// `shh run` arguments starting the command without the capabilities of `TRACER_CAPS_PROPERTY`
+    const DROP_TRACER_CAPS_ARGS: [&str; 2] = ["--drop-caps", "sys_ptrace,dac_read_search"];
+
+    /// Create a temporary directory any user can write, on a file system honoring set-id bits and file capabilities
+    fn shared_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir_in("/mnt/tmp").unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o777)).unwrap();
+        dir
     }
 
     /// Run systemd-run for given command, with options
@@ -2794,6 +2862,163 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
         ));
         for user in [false, true] {
             systemd_run(&cmd, &sd_opts, user);
+        }
+    }
+
+    #[test]
+    fn systemd_run_set_id_helper() {
+        // Programs gaining privileges from a set-group-ID bit and a file capability, in a service of the test user,
+        // profiled while strace holds the capabilities it needs and the program does not
+        let user = env::var("TEST_USER").unwrap();
+        let dir = shared_tempdir();
+        let secret = dir.path().join("secret");
+        fs::write(&secret, "secret").unwrap();
+        fs::set_permissions(&secret, Permissions::from_mode(0o600)).unwrap();
+        let cat = dir.path().join("cat");
+        fs::copy("/usr/bin/cat", &cat).unwrap();
+        Command::new("setcap")
+            .arg("cap_dac_read_search+ep")
+            .arg(&cat)
+            .unwrap();
+        let caps = dir.path().join("caps");
+        let caps_cmd = format!(
+            "grep ^CapPrm: /proc/self/status > {}",
+            caps.to_str().unwrap()
+        );
+        for (cmd, set_id) in [
+            (vec!["/usr/sbin/unix_chkpwd", &user, "chkexpiry"], true),
+            (vec![cat.to_str().unwrap(), secret.to_str().unwrap()], true),
+            (vec!["sh", "-c", &caps_cmd], false),
+        ] {
+            let all_sd_opts = generate_test_user_options(
+                dir.path(),
+                &cmd,
+                &[],
+                &[TRACER_CAPS_PROPERTY],
+                &DROP_TRACER_CAPS_ARGS,
+            );
+            if !set_id {
+                assert_eq!(
+                    fs::read_to_string(&caps).unwrap(),
+                    "CapPrm:\t0000000000000000\n"
+                );
+            }
+            for (shh_opts, sd_opts) in iter::zip(ALL_SHH_RUN_OPTS.iter(), all_sd_opts) {
+                if set_id && !shh_opts.contains(&"generic") {
+                    assert!(sd_opts.iter().any(|o| o == "PrivateDevices=true"));
+                    assert!(!sd_opts.iter().any(|o| o.contains("@privileged:EPERM")));
+                }
+                systemd_run(&cmd, &sd_opts, false);
+            }
+        }
+    }
+
+    #[test]
+    fn systemd_run_set_id_helper_descriptor_paths() {
+        // A set-user-ID program deleting an entry through a directory descriptor, in a service of the test user working
+        // elsewhere, profiled while strace holds the capabilities it needs and the program does not
+        let dir = shared_tempdir();
+        let find = dir.path().join("find");
+        fs::copy("/usr/bin/find", &find).unwrap();
+        fs::set_permissions(&find, Permissions::from_mode(0o4755)).unwrap();
+        let tree = tempfile::tempdir_in("/var/lib").unwrap();
+        let entry = tree.path().join("entry");
+        fs::write(&entry, "").unwrap();
+        let cmd = [
+            find.to_str().unwrap(),
+            tree.path().to_str().unwrap(),
+            "-mindepth",
+            "1",
+            "-delete",
+        ];
+        let working_dir = format!("WorkingDirectory={}", dir.path().to_str().unwrap());
+        for sd_opts in generate_test_user_options(
+            dir.path(),
+            &cmd,
+            &[&working_dir],
+            &[TRACER_CAPS_PROPERTY],
+            &DROP_TRACER_CAPS_ARGS,
+        ) {
+            fs::write(&entry, "").unwrap();
+            systemd_run(&cmd, &sd_opts, false);
+            assert!(!entry.exists());
+        }
+    }
+
+    #[test]
+    fn systemd_run_set_id_helper_bounding_set() {
+        // A set-group-ID program in a service of the test user whose bounding set lacks the capabilities strace needs,
+        // profiled with the bounding set extended as `shh service start-profile` does
+        let user = env::var("TEST_USER").unwrap();
+        let dir = shared_tempdir();
+        let cmd = ["/usr/sbin/unix_chkpwd", &user, "chkexpiry"];
+        let all_sd_opts = generate_test_user_options(
+            dir.path(),
+            &cmd,
+            &["CapabilityBoundingSet=~CAP_SYS_PTRACE CAP_DAC_READ_SEARCH"],
+            &[
+                "CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH",
+                TRACER_CAPS_PROPERTY,
+            ],
+            &DROP_TRACER_CAPS_ARGS,
+        );
+        for (shh_opts, sd_opts) in iter::zip(ALL_SHH_RUN_OPTS.iter(), all_sd_opts) {
+            if !shh_opts.contains(&"generic") {
+                assert!(sd_opts.iter().any(|o| o == "PrivateDevices=true"));
+            }
+            systemd_run(&cmd, &sd_opts, false);
+        }
+    }
+
+    #[test]
+    fn systemd_run_launcher_syscall_filter() {
+        // A service of the test user whose syscall filter denies `capset`, profiled with the filter relaxed as
+        // `shh service start-profile` does
+        let dir = shared_tempdir();
+        let cmd = ["true"];
+        for sd_opts in generate_test_user_options(
+            dir.path(),
+            &cmd,
+            &["SystemCallFilter=~@privileged"],
+            &[
+                "SystemCallFilter=@debug capget capset prctl",
+                TRACER_CAPS_PROPERTY,
+            ],
+            &DROP_TRACER_CAPS_ARGS,
+        ) {
+            systemd_run(&cmd, &sd_opts, false);
+        }
+    }
+
+    #[test]
+    fn systemd_run_file_capabilities_unreadable() {
+        // A service of the test user whose syscall filter prevents checking whether its executables grant file
+        // capabilities
+        let dir = shared_tempdir();
+        let cmd = ["true"];
+        let all_sd_opts = generate_test_user_options(
+            dir.path(),
+            &cmd,
+            &["SystemCallFilter=~getxattr:EPERM"],
+            &[],
+            &[],
+        );
+        for (shh_opts, sd_opts) in iter::zip(ALL_SHH_RUN_OPTS.iter(), all_sd_opts) {
+            if !shh_opts.contains(&"generic") {
+                assert!(!sd_opts.iter().any(|o| o.contains("@privileged:EPERM")));
+            }
+            systemd_run(&cmd, &sd_opts, false);
+        }
+    }
+
+    #[test]
+    fn systemd_run_set_id_helper_untraced() {
+        // A set-group-ID program in a service of the test user, profiled while strace lacks CAP_SYS_PTRACE
+        let user = env::var("TEST_USER").unwrap();
+        let dir = shared_tempdir();
+        let cmd = ["/usr/sbin/unix_chkpwd", &user, "chkexpiry"];
+        for sd_opts in generate_test_user_options(dir.path(), &cmd, &[], &[], &[]) {
+            systemd_run(&cmd, &sd_opts, false);
         }
     }
 }

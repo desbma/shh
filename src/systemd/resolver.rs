@@ -101,7 +101,7 @@ fn actions_compatible(
     }
 }
 
-/// Build a filtered list option and its replacements unless filtering leaves a blacklist empty
+/// Build a filtered list option and its replacements, unless filtering leaves a blacklist empty or a whitelist full
 fn resolve_list(
     opt_name: &'static str,
     list: &ListOptionValue,
@@ -132,7 +132,11 @@ fn resolve_list(
             enabled_list_vals.push(list_val.to_owned());
         }
     }
-    if enabled_list_vals.is_empty() && matches!(list.mode, ListMode::BlackList) {
+    let restricts = match list.mode {
+        ListMode::BlackList => !enabled_list_vals.is_empty(),
+        ListMode::WhiteList => enabled_list_vals.len() < list.values.len(),
+    };
+    if !restricts {
         return None;
     }
     let mut options = vec![OptionWithValue {
@@ -221,7 +225,9 @@ mod tests {
             SocketFamily, SocketType,
         },
         sysctl,
-        systemd::{self, KernelVersion, SystemdVersion, build_options},
+        systemd::{
+            self, KernelVersion, OptionContext, ProcessPrivileges, SystemdVersion, build_options,
+        },
     };
 
     fn test_options_standard(names: &[&str]) -> (Vec<OptionDescription>, HardeningOptions) {
@@ -244,15 +250,16 @@ mod tests {
         };
         let sysctl = sysctl::State::none();
         (
-            build_options(
-                sd_version,
-                &kernel_version,
-                &sysctl,
-                &systemd::InstanceKind::System,
-                false,
+            build_options(&OptionContext {
+                systemd_version: sd_version,
+                kernel_version: &kernel_version,
+                sysctl_state: &sysctl,
+                instance_kind: &systemd::InstanceKind::System,
+                container: false,
+                privileges: &ProcessPrivileges::ROOT,
                 root,
-                &hardening_opts,
-            ),
+                hardening_opts: &hardening_opts,
+            }),
             hardening_opts,
         )
     }
@@ -266,15 +273,16 @@ mod tests {
         };
         let sysctl = sysctl::State::all();
         (
-            build_options(
-                &sd_version,
-                &kernel_version,
-                &sysctl,
-                &systemd::InstanceKind::System,
-                false,
-                tempfile::tempdir().unwrap().path(),
-                &hardening_opts,
-            ),
+            build_options(&OptionContext {
+                systemd_version: &sd_version,
+                kernel_version: &kernel_version,
+                sysctl_state: &sysctl,
+                instance_kind: &systemd::InstanceKind::System,
+                container: false,
+                privileges: &ProcessPrivileges::ROOT,
+                root: tempfile::tempdir().unwrap().path(),
+                hardening_opts: &hardening_opts,
+            }),
             hardening_opts,
         )
     }
@@ -2547,6 +2555,98 @@ mod tests {
                 candidates[0].to_string(),
                 format!("RestrictAddressFamilies={af}")
             );
+        }
+    }
+
+    #[test]
+    fn resolve_exec_granting_privileges() {
+        /// Options making systemd set `no_new_privs` for a service lacking `CAP_SYS_ADMIN` up to systemd 254
+        const SECCOMP_OPTIONS: [&str; 11] = [
+            "PrivateDevices",
+            "ProtectKernelTunables",
+            "ProtectKernelModules",
+            "ProtectKernelLogs",
+            "LockPersonality",
+            "RestrictRealtime",
+            "ProtectClock",
+            "MemoryDenyWriteExecute",
+            "SystemCallArchitectures",
+            "RestrictAddressFamilies",
+            "SystemCallFilter",
+        ];
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let hardening_opts = HardeningOptions {
+            systemd_options: Some(SECCOMP_OPTIONS.map(ToOwned::to_owned).to_vec()),
+            ..HardeningOptions::standard()
+        };
+        let resolve_in = |major, instance, privileges, actions: &[ProgramAction]| {
+            let opts = build_options(&OptionContext {
+                systemd_version: &SystemdVersion::new(major, 0),
+                kernel_version: &KernelVersion::new(6, 4, 0),
+                sysctl_state: &sysctl::State::all(),
+                instance_kind: &instance,
+                container: false,
+                privileges: &privileges,
+                root: tempfile::tempdir().unwrap().path(),
+                hardening_opts: &hardening_opts,
+            });
+            resolve(&opts, actions, Path::new("/"), &hardening_opts)
+        };
+        let non_root = |ambient_sys_ptrace| ProcessPrivileges {
+            root: false,
+            no_new_privs: false,
+            ambient_sys_ptrace,
+        };
+        let system = || systemd::InstanceKind::System;
+        let exec = [ProgramAction::ExecGrantingPrivileges];
+        let today = resolve_in(257, system(), ProcessPrivileges::ROOT, &[]);
+        assert_eq!(today.len(), SECCOMP_OPTIONS.len());
+
+        // Only the filter classes holding a syscall systemd needs to apply the filter without the flag
+        let privilege_classes = ["@privileged:EPERM", "@process:EPERM"];
+        let mut expected = today.clone();
+        let filter = expected
+            .iter_mut()
+            .find(|opt| opt.name == "SystemCallFilter")
+            .unwrap();
+        if let OptionValue::List(list) = &mut filter.value {
+            list.values
+                .retain(|class| !privilege_classes.contains(&class.as_str()));
+        }
+        assert_ne!(expected, today);
+        for major in [255, 257] {
+            assert_eq!(resolve_in(major, system(), non_root(true), &exec), expected);
+        }
+
+        // Any seccomp filter, when the profile was taken without the capability, or before systemd 255
+        for (major, ambient_sys_ptrace) in [(257, false), (254, true)] {
+            assert!(resolve_in(major, system(), non_root(ambient_sys_ptrace), &exec).is_empty());
+        }
+
+        // No flag set by systemd, or already set
+        for (instance, privileges) in [
+            (system(), ProcessPrivileges::ROOT),
+            (
+                system(),
+                ProcessPrivileges {
+                    no_new_privs: true,
+                    ..non_root(false)
+                },
+            ),
+            (systemd::InstanceKind::User, non_root(false)),
+        ] {
+            assert_eq!(resolve_in(257, instance, privileges, &exec), today);
+        }
+
+        // Without the action, every context gives the same options
+        for major in [254, 257] {
+            for ambient_sys_ptrace in [false, true] {
+                assert_eq!(
+                    resolve_in(major, system(), non_root(ambient_sys_ptrace), &[]),
+                    resolve_in(major, system(), ProcessPrivileges::ROOT, &[])
+                );
+            }
         }
     }
 
