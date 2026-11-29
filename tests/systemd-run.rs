@@ -206,6 +206,35 @@ else:
         raise OSError(err, os.strerror(err), syscall)
 ";
 
+    /// Python script creating then removing a huge page shared memory segment outside the root group
+    const SHMGET_HUGETLB_SCRIPT: &str = "
+import ctypes, os
+
+# Values from <sys/ipc.h> and <sys/shm.h>
+IPC_PRIVATE = 0
+IPC_CREAT = 0o1000
+IPC_RMID = 0
+SHM_HUGETLB = 0o4000
+SHM_NORESERVE = 0o10000
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def check(ret):
+    if ret < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return ret
+
+
+# Members of the root group, the default vm.hugetlb_shm_group, need no CAP_IPC_LOCK
+os.setgroups([])
+os.setgid(65534)
+# SHM_NORESERVE needs no huge page in the pool
+shmid = check(libc.shmget(IPC_PRIVATE, 2 << 20, IPC_CREAT | SHM_HUGETLB | SHM_NORESERVE | 0o600))
+check(libc.shmctl(shmid, IPC_RMID, None))
+";
+
     /// Path of the tested `shh` binary
     fn shh_bin() -> String {
         env::var("CARGO_BIN_EXE_shh").unwrap_or_else(|_| env!("CARGO_BIN_EXE_shh").to_owned())
@@ -2631,6 +2660,12 @@ if libc.timer_create(clock, None, ctypes.byref(ctypes.c_void_p())) != 0:
         let bin = bin_dir.path().join("shmat_exec");
         compile_c(SHMAT_EXEC_SRC, &[], &bin);
         profile_and_run(&[bin.to_str().unwrap()], false);
+    }
+
+    #[test]
+    fn systemd_run_shmget_hugetlb() {
+        // A system service only, since the test user has no CAP_IPC_LOCK
+        profile_and_run(&["python3", "-c", SHMGET_HUGETLB_SCRIPT], false);
     }
 
     #[test]

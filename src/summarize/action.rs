@@ -26,7 +26,7 @@ pub(crate) enum ProgramAction {
     Exec(PathBuf),
     /// Act on the host's mount namespace
     HostMountNamespace,
-    /// Memory mapping with huge pages
+    /// Request memory backed by huge pages
     HugePageMemoryMapping,
     /// Send signal to other process ("other" being defined as requiring `CAP_KILL`)
     KillOther,

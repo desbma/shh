@@ -4,9 +4,9 @@ use super::{
     action::ProgramAction,
     handlers::{
         AccessHandler, ChdirHandler, DupHandler, DupQualifier, EpollCtlHandler, ExecHandler,
-        FanotifyMarkHandler, FdSetAttributesHandler, FollowSymlink, FsconfigHandler, IoctlHandler,
-        KillHandler, LinkHandler, MemfdCreateHandler, MknodHandler, MmapHandler, MountAttrHandler,
-        MountHandler, MoveMountHandler, NetworkHandler, OpenHandler, PathHandler,
+        FanotifyMarkHandler, FdSetAttributesHandler, FollowSymlink, FsconfigHandler,
+        HugePageHandler, IoctlHandler, KillHandler, LinkHandler, MknodHandler, MmapHandler,
+        MountAttrHandler, MountHandler, MoveMountHandler, NetworkHandler, OpenHandler, PathHandler,
         PidfdSendSignalHandler, PivotRootHandler, QuotactlHandler, RemoveHandler, RenameHandler,
         SetSchedulerHandler, SetsockoptHandler, ShmAtHandler, ShmCtlHandler, SockaddrArg,
         SocketHandler, SpawnHandler, StatFdHandler, SyscallHandler, TimerHandler, UnshareHandler,
@@ -156,7 +156,10 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
     "llistxattr" => &PathHandler::on_trailing_slash(ProgramAction::Read),
     "lremovexattr" | "lsetxattr" => &PathHandler::on_trailing_slash(ProgramAction::SetAttributes),
     "lstat" | "lstat64" | "oldlstat" => &PathHandler::on_trailing_slash(ProgramAction::Read),
-    "memfd_create" => &MemfdCreateHandler { flags: 1 },
+    "memfd_create" => &HugePageHandler {
+        flags: 1,
+        hugetlb: "MFD_HUGETLB",
+    },
     "mkdir" => &PathHandler {
         relfd: None,
         path: 0,
@@ -321,6 +324,10 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
     ),
     "shmat" => &ShmAtHandler { flags: 2 },
     "shmctl" => &ShmCtlHandler { op: 1 },
+    "shmget" => &HugePageHandler {
+        flags: 2,
+        hugetlb: "SHM_HUGETLB",
+    },
     "socket" => &SocketHandler { af: 0, flags: 1 },
     "splice" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::None },
     "stat" | "stat64" | "oldstat" => &PathHandler::following(0, ProgramAction::Read),

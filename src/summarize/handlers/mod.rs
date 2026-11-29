@@ -94,7 +94,7 @@ mod walk;
 
 pub(crate) use dir_entry::{LinkHandler, RemoveHandler, RenameHandler};
 pub(crate) use fd_fs::{FdSetAttributesHandler, IoctlHandler, StatFdHandler};
-pub(crate) use memory::{MemfdCreateHandler, MmapHandler, ShmAtHandler, ShmCtlHandler};
+pub(crate) use memory::{HugePageHandler, MmapHandler, ShmAtHandler, ShmCtlHandler};
 pub(crate) use open::{MknodHandler, OpenHandler};
 pub(crate) use path::{
     AccessHandler, FanotifyMarkHandler, FollowSymlink, FsconfigHandler, MountAttrHandler,

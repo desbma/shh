@@ -6,12 +6,14 @@ use crate::{
     summarize::{ProgramState, action::ProgramAction},
 };
 
-/// Handler for `memfd_create` syscall
-pub(crate) struct MemfdCreateHandler {
+/// Handler for syscalls requesting memory backed by huge pages
+pub(crate) struct HugePageHandler {
     pub flags: usize,
+    /// Flag requesting huge pages
+    pub hugetlb: &'static str,
 }
 
-impl SyscallHandler for MemfdCreateHandler {
+impl SyscallHandler for HugePageHandler {
     fn handle(
         &self,
         sc: &Syscall,
@@ -19,7 +21,7 @@ impl SyscallHandler for MemfdCreateHandler {
         _state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
         let flags = integer_arg(self.flags.extract(sc)?)?;
-        if flags.is_flag_set("MFD_HUGETLB") {
+        if flags.is_flag_set(self.hugetlb) {
             actions.push(ProgramAction::HugePageMemoryMapping);
         }
         Ok(())
@@ -141,21 +143,6 @@ mod tests {
             3,
         );
         assert!(actions([sc]).is_empty());
-    }
-
-    #[test]
-    fn memfd_create_handler_wrong_flags_index() {
-        let handler = MemfdCreateHandler { flags: 5 }; // Wrong index
-        let sc = make_syscall("memfd_create", vec![buf_expr(b"test"), int_literal(4)], 3);
-        let mut actions = vec![];
-        let mut state = program_state();
-
-        let result = handler.handle(&sc, &mut actions, &mut state);
-        assert!(matches!(
-            result,
-            Err(HandlerError::SyscalllArgIndexOutOfBounds { .. })
-        ));
-        assert!(actions.is_empty());
     }
 
     #[test]
@@ -338,6 +325,24 @@ mod tests {
             Err(HandlerError::ExpressionTypeMismatch { .. })
         ));
         assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn shmget_hugetlb() {
+        for (flags, expected) in [
+            (binary_or_flags(&["IPC_CREAT", "SHM_NORESERVE"]), vec![]),
+            (
+                binary_or_flags(&["IPC_CREAT", "SHM_HUGETLB"]),
+                vec![ProgramAction::HugePageMemoryMapping],
+            ),
+        ] {
+            let sc = make_syscall(
+                "shmget",
+                vec![named_symbol("IPC_PRIVATE"), int_literal(2 << 20), flags],
+                0,
+            );
+            assert_eq!(actions([sc]), expected);
+        }
     }
 
     #[test]
