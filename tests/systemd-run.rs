@@ -818,6 +818,17 @@ else:
     }
 
     #[test]
+    fn systemd_run_sched_reset_on_fork() {
+        // RestrictRealtime= refuses the reset-on-fork flag even with a policy it allows
+        let cmd = [
+            "python3",
+            "-c",
+            "import os; os.sched_setscheduler(0, os.SCHED_OTHER | os.SCHED_RESET_ON_FORK, os.sched_param(0))",
+        ];
+        profile_and_run(&cmd, false);
+    }
+
+    #[test]
     fn systemd_run_bind() {
         let cmd = [
             "python3",

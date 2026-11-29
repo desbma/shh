@@ -217,8 +217,8 @@ mod tests {
     use crate::{
         cl::HardeningOptions,
         summarize::{
-            ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, SocketFamily,
-            SocketType,
+            ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, SchedulingPolicy,
+            SocketFamily, SocketType,
         },
         sysctl,
         systemd::{self, KernelVersion, SystemdVersion, build_options},
@@ -707,6 +707,48 @@ mod tests {
         for action in [
             ProgramAction::MakeMemoryExecutable,
             ProgramAction::WriteExecuteMemoryMapping,
+        ] {
+            assert!(resolve(&opts, &[action], Path::new("/"), &hardening_opts).is_empty());
+        }
+    }
+
+    #[test]
+    fn resolve_restrict_realtime() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let (opts, hardening_opts) = test_options_standard(&["RestrictRealtime"]);
+        let expected = [OptionWithValue {
+            name: "RestrictRealtime",
+            value: OptionValue::Boolean(true),
+        }];
+        for policy in [
+            SchedulingPolicy::Normal,
+            SchedulingPolicy::Batch,
+            SchedulingPolicy::Idle,
+        ] {
+            let action = ProgramAction::SetScheduler {
+                policy,
+                reset_on_fork: false,
+            };
+            assert_eq!(
+                resolve(&opts, &[action], Path::new("/"), &hardening_opts),
+                expected
+            );
+        }
+        for action in [
+            ProgramAction::SetScheduler {
+                policy: SchedulingPolicy::Fifo,
+                reset_on_fork: false,
+            },
+            ProgramAction::SetScheduler {
+                policy: SchedulingPolicy::Normal,
+                reset_on_fork: true,
+            },
+            ProgramAction::SetScheduler {
+                policy: SchedulingPolicy::Ext,
+                reset_on_fork: false,
+            },
+            ProgramAction::Syscalls(["sched_setattr".into()].into()),
         ] {
             assert!(resolve(&opts, &[action], Path::new("/"), &hardening_opts).is_empty());
         }

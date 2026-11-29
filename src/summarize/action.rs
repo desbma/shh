@@ -54,8 +54,11 @@ pub(crate) enum ProgramAction {
     SetAlarm,
     /// Change the metadata of a path
     SetAttributes(PathBuf),
-    /// Set scheduler to a real time one
-    SetRealtimeScheduler,
+    /// Set the scheduling policy of a thread
+    SetScheduler {
+        policy: SchedulingPolicy,
+        reset_on_fork: bool,
+    },
     /// Names of the syscalls retained during summarization
     Syscalls(HashSet<SyscallName>),
     /// Inhibit suspend
@@ -142,6 +145,17 @@ impl NetworkActivityKind {
             _ => unreachable!("{:?}", sc),
         }
     }
+}
+
+/// Kernel scheduling policy
+#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum SchedulingPolicy {
+    Normal,
+    Fifo,
+    RoundRobin,
+    Batch,
+    Idle,
+    Ext,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

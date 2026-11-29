@@ -20,8 +20,8 @@ mod handlers;
 mod syscall_map;
 
 pub(crate) use action::{
-    ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramAction, SocketFamily,
-    SocketType, split_last_command,
+    ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramAction,
+    SchedulingPolicy, SocketFamily, SocketType, split_last_command,
 };
 use by_pid::SharedByPid;
 use fd::ProcessFdTracker;

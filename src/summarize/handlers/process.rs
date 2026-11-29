@@ -12,7 +12,10 @@ use anyhow::Context as _;
 use goblin::elf;
 use itertools::Itertools as _;
 use nix::{
-    libc::{PIDFD_SIGNAL_PROCESS_GROUP, pid_t, uid_t},
+    libc::{
+        PIDFD_SIGNAL_PROCESS_GROUP, SCHED_BATCH, SCHED_FIFO, SCHED_IDLE, SCHED_OTHER,
+        SCHED_RESET_ON_FORK, SCHED_RR, c_int, pid_t, uid_t,
+    },
     unistd,
 };
 
@@ -24,7 +27,7 @@ use super::{
 };
 use crate::{
     strace::{Expression, IntegerExpression, IntegerExpressionValue, NamedSymbol, Syscall},
-    summarize::{ProgramState, action::ProgramAction},
+    summarize::{ProgramState, SchedulingPolicy, action::ProgramAction},
 };
 
 /// Handler for syscalls setting the root or working directory of their process, by argument index
@@ -319,12 +322,49 @@ impl SyscallHandler for SetSchedulerHandler {
         actions: &mut Vec<ProgramAction>,
         _state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
-        const RT_SCHEDULERS: [&str; 2] = ["SCHED_FIFO", "SCHED_RR"];
-        let policy = integer_arg(self.policy.extract(sc)?)?;
-        if policy.is_any_flag_set(&RT_SCHEDULERS) {
-            actions.push(ProgramAction::SetRealtimeScheduler);
-        }
+        let value = scheduling_policy_value(integer_arg(self.policy.extract(sc)?)?)?;
+        let code = value & !SCHED_RESET_ON_FORK;
+        let policy = POLICIES
+            .into_iter()
+            .find_map(|(_, c, policy)| (c == code).then_some(policy))
+            .ok_or_else(|| err_value!(value, SchedulingPolicy))?;
+        actions.push(ProgramAction::SetScheduler {
+            policy,
+            reset_on_fork: value & SCHED_RESET_ON_FORK != 0,
+        });
         Ok(())
+    }
+}
+
+/// Scheduling policy value of `SCHED_EXT`
+const SCHED_EXT: c_int = 7;
+
+/// Scheduling policies, by name and value
+const POLICIES: [(&str, c_int, SchedulingPolicy); 6] = [
+    ("SCHED_OTHER", SCHED_OTHER, SchedulingPolicy::Normal),
+    ("SCHED_FIFO", SCHED_FIFO, SchedulingPolicy::Fifo),
+    ("SCHED_RR", SCHED_RR, SchedulingPolicy::RoundRobin),
+    ("SCHED_BATCH", SCHED_BATCH, SchedulingPolicy::Batch),
+    ("SCHED_IDLE", SCHED_IDLE, SchedulingPolicy::Idle),
+    ("SCHED_EXT", SCHED_EXT, SchedulingPolicy::Ext),
+];
+
+/// Evaluate a scheduling policy argument, its policy and flag names included
+fn scheduling_policy_value(value: &IntegerExpressionValue) -> Result<c_int, HandlerError> {
+    match value {
+        IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(name)) => POLICIES
+            .iter()
+            .map(|(n, v, _)| (*n, *v))
+            .chain([("SCHED_RESET_ON_FORK", SCHED_RESET_ON_FORK)])
+            .find_map(|(n, v)| (n == name).then_some(v))
+            .ok_or_else(|| err_value!(name, c_int)),
+        IntegerExpressionValue::BinaryOr(parts) => parts
+            .iter()
+            .try_fold(0, |acc, part| Ok(acc | scheduling_policy_value(part)?)),
+        _ => value
+            .value()
+            .and_then(|v| c_int::try_from(v).ok())
+            .ok_or_else(|| err_value!(value, c_int)),
     }
 }
 
@@ -1129,33 +1169,63 @@ x86_Thread_features_locked:
     }
 
     #[test]
-    fn sched_setscheduler_handler_fifo() {
-        let sc = make_syscall(
-            "sched_setscheduler",
-            vec![int_literal(0), named_symbol("SCHED_FIFO")],
-            0,
-        );
-        assert_eq!(actions([sc]), [ProgramAction::SetRealtimeScheduler]);
+    fn sched_setscheduler_handler() {
+        for (arg, policy, reset_on_fork) in [
+            (named_symbol("SCHED_FIFO"), SchedulingPolicy::Fifo, false),
+            (
+                named_symbol("SCHED_RR"),
+                SchedulingPolicy::RoundRobin,
+                false,
+            ),
+            (named_symbol("SCHED_OTHER"), SchedulingPolicy::Normal, false),
+            // Reset-on-fork flag, named by strace 7.0 and later
+            (
+                binary_or_flags(&["SCHED_RESET_ON_FORK", "SCHED_OTHER"]),
+                SchedulingPolicy::Normal,
+                true,
+            ),
+            (
+                binary_or_flags(&["SCHED_RESET_ON_FORK", "SCHED_BATCH"]),
+                SchedulingPolicy::Batch,
+                true,
+            ),
+            // Reset-on-fork flag, as a number before strace 7.0
+            (int_literal(0x4000_0003), SchedulingPolicy::Batch, true),
+            // strace 7.0 and later name the policy, earlier versions can print its value
+            (named_symbol("SCHED_EXT"), SchedulingPolicy::Ext, false),
+            (int_literal(7), SchedulingPolicy::Ext, false),
+        ] {
+            let sc = make_syscall("sched_setscheduler", vec![int_literal(0), arg], 0);
+            assert_eq!(
+                actions([sc]),
+                [ProgramAction::SetScheduler {
+                    policy,
+                    reset_on_fork
+                }]
+            );
+        }
     }
 
     #[test]
-    fn sched_setscheduler_handler_rr() {
-        let sc = make_syscall(
-            "sched_setscheduler",
-            vec![int_literal(0), named_symbol("SCHED_RR")],
-            0,
-        );
-        assert_eq!(actions([sc]), [ProgramAction::SetRealtimeScheduler]);
-    }
+    fn sched_setscheduler_handler_unknown_policy() {
+        let handler = SYSCALL_MAP["sched_setscheduler"];
+        for arg in [
+            named_symbol("SCHED_DEADLINE"),
+            int_literal(6),
+            binary_or_flags(&["SCHED_RESET_ON_FORK", "SCHED_DEADLINE"]),
+            int_literal(1 << 32),
+        ] {
+            let mut sc = make_syscall("sched_setscheduler", vec![int_literal(0), arg], 0);
+            sc.ret_val = None;
+            let mut actions = vec![];
 
-    #[test]
-    fn sched_setscheduler_handler_other() {
-        let sc = make_syscall(
-            "sched_setscheduler",
-            vec![int_literal(0), named_symbol("SCHED_OTHER")],
-            0,
-        );
-        assert!(actions([sc]).is_empty());
+            let result = handler.handle(&sc, &mut actions, &mut program_state());
+            assert!(matches!(
+                result,
+                Err(HandlerError::ValueInterpretationFailed { .. })
+            ));
+            assert!(actions.is_empty());
+        }
     }
 
     #[test]

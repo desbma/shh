@@ -17,7 +17,7 @@ use crate::{
     cl::HardeningOptions,
     summarize::{
         ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, PathWalk, ProgramAction,
-        SocketFamily, SocketType, split_last_command, traverse_path_within,
+        SchedulingPolicy, SocketFamily, SocketType, split_last_command, traverse_path_within,
     },
     sysctl,
     systemd::{self, KernelVersion, SystemdVersion, options::specs::OPTION_SPECS},
@@ -83,6 +83,18 @@ pub(crate) struct OptionDescription {
 }
 
 impl OptionDescription {
+    /// Describe an option whose only value is `true`, with no updater
+    pub(crate) fn boolean(name: &'static str, effect: OptionValueEffect) -> Self {
+        Self {
+            name,
+            possible_values: vec![OptionValueDescription {
+                value: OptionValue::Boolean(true),
+                desc: OptionEffect::Simple(effect),
+            }],
+            updater: None,
+        }
+    }
+
     pub(crate) fn write_markdown<W>(&self, w: &mut W) -> io::Result<()>
     where
         W: Write,
@@ -443,7 +455,10 @@ pub(crate) enum DeniableAction {
     PathAnyAccess(PathDescription),
     Read(PathBuf),
     SetAlarm,
-    SetRealtimeScheduler,
+    /// Set a scheduling policy
+    SetScheduler {
+        allowed_without_reset_on_fork: Vec<SchedulingPolicy>,
+    },
     Wakeup,
     /// Write to a matching path, its attributes excluded
     Write(PathDescription),
@@ -471,7 +486,13 @@ impl DeniableAction {
             Self::PathAnyAccess(paths) => accessed_path(action).is_some_and(|p| paths.matches(p)),
             Self::Read(path) => matches!(action, ProgramAction::Read(p) if p == path),
             Self::SetAlarm => matches!(action, ProgramAction::SetAlarm),
-            Self::SetRealtimeScheduler => matches!(action, ProgramAction::SetRealtimeScheduler),
+            Self::SetScheduler {
+                allowed_without_reset_on_fork: allowed,
+            } => matches!(
+                action,
+                ProgramAction::SetScheduler { policy, reset_on_fork }
+                    if *reset_on_fork || !allowed.contains(policy)
+            ),
             Self::Wakeup => matches!(action, ProgramAction::Wakeup),
             Self::Write(paths) => matches!(
                 action,

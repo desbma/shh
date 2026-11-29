@@ -14,8 +14,8 @@ use itertools::Itertools as _;
 use crate::{
     cl::HardeningMode,
     summarize::{
-        ActivityAddress, LocalPort, NetworkActivityKind, ProgramAction, SocketFamily, SocketType,
-        split_last_command,
+        ActivityAddress, LocalPort, NetworkActivityKind, ProgramAction, SchedulingPolicy,
+        SocketFamily, SocketType, split_last_command,
     },
     systemd::{
         ListOptionValue, OptionDescription,
@@ -235,35 +235,31 @@ impl OptionSpec for PrivateDevices {
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
         let host_mounts =
             ["pts/", "shm/", "mqueue/", "hugepages/"].map(|p| PathBuf::from("/dev/").join(p));
-        OptionDescription {
-            name: "PrivateDevices",
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::Boolean(true),
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L912
-                    OptionValueEffect::HiddenMount(MountedSubtree {
-                        base: "/dev/".into(),
-                        exceptions: [
-                            "null", "zero", "full", "random", "urandom", "tty", "ptmx", "log",
-                        ]
-                        .iter()
-                        .map(|p| PathBuf::from("/dev/").join(p))
-                        .chain(host_mounts.clone())
-                        .collect(),
-                    }),
-                    // The new /dev is read only, unlike the host mounts kept below it
-                    OptionValueEffect::ReadOnlyMount(MountedSubtree {
-                        base: "/dev/".into(),
-                        exceptions: host_mounts.into(),
-                    }),
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Class("raw-io")),
-                    OptionValueEffect::DenyAction(DeniableAction::MknodSpecial),
-                    OptionValueEffect::NoExecMount(MountedSubtree::base("/dev")),
-                    OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
-                ])),
-            }],
-            updater: None,
-        }
+        OptionDescription::boolean(
+            "PrivateDevices",
+            OptionValueEffect::Multiple(vec![
+                // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L912
+                OptionValueEffect::HiddenMount(MountedSubtree {
+                    base: "/dev/".into(),
+                    exceptions: [
+                        "null", "zero", "full", "random", "urandom", "tty", "ptmx", "log",
+                    ]
+                    .iter()
+                    .map(|p| PathBuf::from("/dev/").join(p))
+                    .chain(host_mounts.clone())
+                    .collect(),
+                }),
+                // The new /dev is read only, unlike the host mounts kept below it
+                OptionValueEffect::ReadOnlyMount(MountedSubtree {
+                    base: "/dev/".into(),
+                    exceptions: host_mounts.into(),
+                }),
+                OptionValueEffect::DenySyscalls(DenySyscalls::Class("raw-io")),
+                OptionValueEffect::DenyAction(DeniableAction::MknodSpecial),
+                OptionValueEffect::NoExecMount(MountedSubtree::base("/dev")),
+                OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+            ]),
+        )
     }
 }
 
@@ -276,16 +272,10 @@ impl OptionSpec for PrivateMounts {
     }
 
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription {
-            name: "PrivateMounts",
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::Boolean(true),
-                desc: OptionEffect::Simple(OptionValueEffect::DenyAction(
-                    DeniableAction::HostMountNamespace,
-                )),
-            }],
-            updater: None,
-        }
+        OptionDescription::boolean(
+            "PrivateMounts",
+            OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+        )
     }
 }
 
@@ -298,53 +288,49 @@ impl OptionSpec for ProtectKernelTunables {
     }
 
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription {
-            name: "ProtectKernelTunables",
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::Boolean(true),
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(
-                    // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L113
-                    [
-                        "acpi/",
-                        "apm",
-                        "asound/",
-                        "bus/",
-                        "fs/",
-                        "irq/",
-                        "latency_stats",
-                        "mtrr",
-                        "scsi/",
-                        "sys/",
-                        "sysrq-trigger",
-                        "timer_stats",
-                    ]
-                    .iter()
-                    .map(|p| {
-                        OptionValueEffect::ReadOnlyMount(MountedSubtree {
-                            base: PathBuf::from("/proc/").join(p),
-                            exceptions: vec![],
-                        })
+        OptionDescription::boolean(
+            "ProtectKernelTunables",
+            OptionValueEffect::Multiple(
+                // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L113
+                [
+                    "acpi/",
+                    "apm",
+                    "asound/",
+                    "bus/",
+                    "fs/",
+                    "irq/",
+                    "latency_stats",
+                    "mtrr",
+                    "scsi/",
+                    "sys/",
+                    "sysrq-trigger",
+                    "timer_stats",
+                ]
+                .iter()
+                .map(|p| {
+                    OptionValueEffect::ReadOnlyMount(MountedSubtree {
+                        base: PathBuf::from("/proc/").join(p),
+                        exceptions: vec![],
                     })
-                    .chain(["kallsyms", "kcore"].iter().map(|p| {
-                        OptionValueEffect::HiddenMount(MountedSubtree {
-                            base: PathBuf::from("/proc/").join(p),
-                            exceptions: vec![],
-                        })
-                    }))
-                    .chain(
-                        // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L130
-                        iter::once(OptionValueEffect::ReadOnlyMount(MountedSubtree::base(
-                            "/sys",
-                        ))),
-                    )
-                    .chain(iter::once(OptionValueEffect::DenyAction(
-                        DeniableAction::HostMountNamespace,
-                    )))
-                    .collect(),
-                )),
-            }],
-            updater: None,
-        }
+                })
+                .chain(["kallsyms", "kcore"].iter().map(|p| {
+                    OptionValueEffect::HiddenMount(MountedSubtree {
+                        base: PathBuf::from("/proc/").join(p),
+                        exceptions: vec![],
+                    })
+                }))
+                .chain(
+                    // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L130
+                    iter::once(OptionValueEffect::ReadOnlyMount(MountedSubtree::base(
+                        "/sys",
+                    ))),
+                )
+                .chain(iter::once(OptionValueEffect::DenyAction(
+                    DeniableAction::HostMountNamespace,
+                )))
+                .collect(),
+            ),
+        )
     }
 }
 
@@ -357,24 +343,20 @@ impl OptionSpec for ProtectKernelModules {
     }
 
     fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription {
-            name: "ProtectKernelModules",
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::Boolean(true),
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L140
-                    OptionValueEffect::HiddenMount(MountedSubtree::base(
-                        ctx.mount_path("/lib/modules/"),
-                    )),
-                    OptionValueEffect::HiddenMount(MountedSubtree::base(
-                        ctx.mount_path("/usr/lib/modules/"),
-                    )),
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Class("module")),
-                    OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
-                ])),
-            }],
-            updater: None,
-        }
+        OptionDescription::boolean(
+            "ProtectKernelModules",
+            OptionValueEffect::Multiple(vec![
+                // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L140
+                OptionValueEffect::HiddenMount(MountedSubtree::base(
+                    ctx.mount_path("/lib/modules/"),
+                )),
+                OptionValueEffect::HiddenMount(MountedSubtree::base(
+                    ctx.mount_path("/usr/lib/modules/"),
+                )),
+                OptionValueEffect::DenySyscalls(DenySyscalls::Class("module")),
+                OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+            ]),
+        )
     }
 }
 
@@ -387,21 +369,17 @@ impl OptionSpec for ProtectKernelLogs {
     }
 
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription {
-            name: "ProtectKernelLogs",
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::Boolean(true),
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L148
-                    OptionValueEffect::HiddenMount(MountedSubtree::base("/proc/kmsg")),
-                    OptionValueEffect::HiddenMount(MountedSubtree::base("/dev/kmsg")),
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("syslog")),
-                    // TODO figure out about this one, systemd doc says it doesn't but tests seem to say otherwise?
-                    OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
-                ])),
-            }],
-            updater: None,
-        }
+        OptionDescription::boolean(
+            "ProtectKernelLogs",
+            OptionValueEffect::Multiple(vec![
+                // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L148
+                OptionValueEffect::HiddenMount(MountedSubtree::base("/proc/kmsg")),
+                OptionValueEffect::HiddenMount(MountedSubtree::base("/dev/kmsg")),
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("syslog")),
+                // TODO figure out about this one, systemd doc says it doesn't but tests seem to say otherwise?
+                OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+            ]),
+        )
     }
 }
 
@@ -415,17 +393,13 @@ impl OptionSpec for ProtectControlGroups {
 
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
         // TODO private/strip
-        OptionDescription {
-            name: "ProtectControlGroups",
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::Boolean(true),
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::ReadOnlyMount(MountedSubtree::base("/sys/fs/cgroup/")),
-                    OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
-                ])),
-            }],
-            updater: None,
-        }
+        OptionDescription::boolean(
+            "ProtectControlGroups",
+            OptionValueEffect::Multiple(vec![
+                OptionValueEffect::ReadOnlyMount(MountedSubtree::base("/sys/fs/cgroup/")),
+                OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+            ]),
+        )
     }
 }
 
@@ -491,19 +465,13 @@ struct LockPersonality;
 
 impl OptionSpec for LockPersonality {
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription {
-            name: "LockPersonality",
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::Boolean(true),
-                // In practice, the option allows the call if the default personality is set, but we don't
-                // need to model that level of precision.
-                // The "deny" model prevents false positives
-                desc: OptionEffect::Simple(OptionValueEffect::DenySyscalls(DenySyscalls::Single(
-                    "personality",
-                ))),
-            }],
-            updater: None,
-        }
+        OptionDescription::boolean(
+            "LockPersonality",
+            // In practice, the option allows the call if the default personality is set, but we don't
+            // need to model that level of precision.
+            // The "deny" model prevents false positives
+            OptionValueEffect::DenySyscalls(DenySyscalls::Single("personality")),
+        )
     }
 }
 
@@ -512,16 +480,20 @@ struct RestrictRealtime;
 
 impl OptionSpec for RestrictRealtime {
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription {
-            name: "RestrictRealtime",
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::Boolean(true),
-                desc: OptionEffect::Simple(OptionValueEffect::DenyAction(
-                    DeniableAction::SetRealtimeScheduler,
-                )),
-            }],
-            updater: None,
-        }
+        OptionDescription::boolean(
+            "RestrictRealtime",
+            OptionValueEffect::Multiple(vec![
+                OptionValueEffect::DenyAction(DeniableAction::SetScheduler {
+                    allowed_without_reset_on_fork: vec![
+                        SchedulingPolicy::Normal,
+                        SchedulingPolicy::Batch,
+                        SchedulingPolicy::Idle,
+                    ],
+                }),
+                // Refused whatever its arguments since systemd v260.6, v261.4 and v262.1
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("sched_setattr")),
+            ]),
+        )
     }
 }
 
@@ -537,14 +509,7 @@ impl OptionSpec for ProtectClock {
         let mut effects = cap_sys_time_effects();
         // See handling of CAP_WAKE_ALARM
         effects.push(OptionValueEffect::DenyAction(DeniableAction::SetAlarm));
-        OptionDescription {
-            name: "ProtectClock",
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::Boolean(true),
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(effects)),
-            }],
-            updater: None,
-        }
+        OptionDescription::boolean("ProtectClock", OptionValueEffect::Multiple(effects))
     }
 }
 
@@ -554,17 +519,13 @@ struct MemoryDenyWriteExecute;
 
 impl OptionSpec for MemoryDenyWriteExecute {
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription {
-            name: "MemoryDenyWriteExecute",
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::Boolean(true),
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::DenyAction(DeniableAction::MakeMemoryExecutable),
-                    OptionValueEffect::DenyAction(DeniableAction::WriteExecuteMemoryMapping),
-                ])),
-            }],
-            updater: None,
-        }
+        OptionDescription::boolean(
+            "MemoryDenyWriteExecute",
+            OptionValueEffect::Multiple(vec![
+                OptionValueEffect::DenyAction(DeniableAction::MakeMemoryExecutable),
+                OptionValueEffect::DenyAction(DeniableAction::WriteExecuteMemoryMapping),
+            ]),
+        )
     }
 }
 
@@ -1081,28 +1042,24 @@ impl OptionSpec for PrivateNetwork {
     }
 
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription {
-            name: "PrivateNetwork",
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::Boolean(true),
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
-                        NetworkDenial {
-                            af: SetSpecifier::All,
-                            socket_type: SetSpecifier::All,
-                            kind: SetSpecifier::All,
-                            local_port: SetSpecifier::All,
-                            address: SetSpecifier::All,
-                        }
-                        .into(),
-                    )),
-                    // Implies a mount namespace unless PrivateMounts=false
-                    // https://github.com/systemd/systemd/blob/v257/src/core/execute.c#L306
-                    OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
-                ])),
-            }],
-            updater: None,
-        }
+        OptionDescription::boolean(
+            "PrivateNetwork",
+            OptionValueEffect::Multiple(vec![
+                OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
+                    NetworkDenial {
+                        af: SetSpecifier::All,
+                        socket_type: SetSpecifier::All,
+                        kind: SetSpecifier::All,
+                        local_port: SetSpecifier::All,
+                        address: SetSpecifier::All,
+                    }
+                    .into(),
+                )),
+                // Implies a mount namespace unless PrivateMounts=false
+                // https://github.com/systemd/systemd/blob/v257/src/core/execute.c#L306
+                OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+            ]),
+        )
     }
 }
 
