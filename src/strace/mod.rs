@@ -102,6 +102,17 @@ impl Expression {
             _ => None,
         }
     }
+
+    /// Check whether the expression is the `NULL` pointer
+    pub(crate) fn is_null(&self) -> bool {
+        matches!(
+            self,
+            Self::Integer(IntegerExpression {
+                value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(s)),
+                ..
+            }) if s == "NULL"
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

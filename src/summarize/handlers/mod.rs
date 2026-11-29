@@ -97,8 +97,8 @@ pub(crate) use fd_fs::{FdSetAttributesHandler, IoctlHandler, StatFdHandler};
 pub(crate) use memory::{MemfdCreateHandler, MmapHandler, ShmAtHandler, ShmCtlHandler};
 pub(crate) use open::{MknodHandler, OpenHandler};
 pub(crate) use path::{
-    AccessHandler, FanotifyMarkHandler, FollowSymlink, FsconfigHandler, MountHandler, PathHandler,
-    PathPairHandler, QuotactlHandler,
+    AccessHandler, FanotifyMarkHandler, FollowSymlink, FsconfigHandler, MountAttrHandler,
+    MountHandler, MoveMountHandler, PathHandler, QuotactlHandler,
 };
 pub(crate) use process::{
     ChdirHandler, ExecHandler, KillHandler, PidfdSendSignalHandler, PivotRootHandler,

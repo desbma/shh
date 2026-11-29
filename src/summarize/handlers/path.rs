@@ -17,7 +17,7 @@ use super::{
 use crate::{
     strace::{
         BufferExpression, BufferType, Expression, IntegerExpression, IntegerExpressionValue,
-        NamedSymbol, Syscall,
+        Syscall,
     },
     summarize::{ProcessDirs, ProgramState, action::ProgramAction},
 };
@@ -92,19 +92,15 @@ impl PathHandler {
         let relfd = self.relfd.extract(sc)?;
         let path = self.path.extract(sc)?;
 
-        let path = match path {
-            // A NULL path designates the relative file descriptor itself, like an empty one
-            Expression::Integer(IntegerExpression {
-                value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(s)),
-                ..
-            }) if s == "NULL" => {
-                // Without a descriptor, or with one of unknown path, there is no path to record
-                if relfd.and_then(Expression::metadata).is_none() {
-                    return Ok(None);
-                }
-                Path::new("")
+        // A NULL path designates the relative file descriptor itself, like an empty one
+        let path = if path.is_null() {
+            // Without a descriptor, or with one of unknown path, there is no path to record
+            if relfd.and_then(Expression::metadata).is_none() {
+                return Ok(None);
             }
-            other => path_arg(other)?,
+            Path::new("")
+        } else {
+            path_arg(path)?
         };
         let path_bytes = path.as_os_str().as_bytes();
         let trailing_slash = path_bytes.ends_with(b"/");
@@ -153,24 +149,6 @@ impl SyscallHandler for PathHandler {
         state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
         self.handle_path(sc, actions, state).map(|_| ())
-    }
-}
-
-/// Handler for syscalls acting on two paths independently
-pub(crate) struct PathPairHandler {
-    pub paths: [PathHandler; 2],
-}
-
-impl SyscallHandler for PathPairHandler {
-    fn handle(
-        &self,
-        sc: &Syscall,
-        actions: &mut Vec<ProgramAction>,
-        state: &mut ProgramState,
-    ) -> Result<(), HandlerError> {
-        self.paths
-            .iter()
-            .try_for_each(|path| path.handle(sc, actions, state))
     }
 }
 
@@ -226,6 +204,56 @@ impl SyscallHandler for FanotifyMarkHandler {
             actions.push(ProgramAction::HostMountNamespace);
         }
         self.path.handle(sc, actions, state)
+    }
+}
+
+/// Handler for `mount_setattr` and `open_tree_attr` syscalls
+pub(crate) struct MountAttrHandler {
+    pub path: PathHandler,
+    pub attr: usize,
+}
+
+impl SyscallHandler for MountAttrHandler {
+    fn handle(
+        &self,
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        state: &mut ProgramState,
+    ) -> Result<(), HandlerError> {
+        let requests_shared = match self.attr.extract(sc)? {
+            Expression::Struct(members) => {
+                integer_arg(unpack_struct_member!(members, "propagation"))?.is_flag_set("MS_SHARED")
+            }
+            attr if attr.is_null() => false,
+            other => return Err(err_expr_type!(other)),
+        };
+        if requests_shared {
+            actions.push(ProgramAction::HostMountNamespace);
+        }
+        self.path.handle(sc, actions, state)
+    }
+}
+
+/// Handler for `move_mount` syscall
+pub(crate) struct MoveMountHandler {
+    pub source: PathHandler,
+    pub target: PathHandler,
+    pub flags: usize,
+}
+
+impl SyscallHandler for MoveMountHandler {
+    fn handle(
+        &self,
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        state: &mut ProgramState,
+    ) -> Result<(), HandlerError> {
+        // The target joins the peer group of the source, or becomes a slave of its master
+        if integer_arg(self.flags.extract(sc)?)?.is_flag_set("MOVE_MOUNT_SET_GROUP") {
+            actions.push(ProgramAction::HostMountNamespace);
+        }
+        self.source.handle(sc, actions, state)?;
+        self.target.handle(sc, actions, state)
     }
 }
 
@@ -292,10 +320,7 @@ impl MountHandler {
         state: &ProgramState,
     ) -> Result<(), HandlerError> {
         let (data, truncated) = match self.data.extract(sc)? {
-            Expression::Integer(IntegerExpression {
-                value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(s)),
-                ..
-            }) if s == "NULL" => return Ok(()),
+            data if data.is_null() => return Ok(()),
             Expression::Buffer(BufferExpression {
                 value,
                 type_: BufferType::Unknown,
@@ -353,12 +378,9 @@ impl SyscallHandler for MountHandler {
         }
         // Depending on its filesystem type, a new mount looks its source up or takes it as a label: an existing path
         // counts as looked up
-        match self.source.path.extract(sc)? {
-            Expression::Integer(IntegerExpression {
-                value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(s)),
-                ..
-            }) if s == "NULL" => (),
-            source => read_existing_mount_path(path_arg(source)?, &state.dirs.get(sc.pid), actions),
+        let source = self.source.path.extract(sc)?;
+        if !source.is_null() {
+            read_existing_mount_path(path_arg(source)?, &state.dirs.get(sc.pid), actions);
         }
         self.handle_data(sc, actions, state)
     }
@@ -521,6 +543,33 @@ mod tests {
         assert!(matches!(
             result,
             Err(HandlerError::ExpressionTypeMismatch { .. })
+        ));
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn mount_attr_handler_undecoded_attr() {
+        let handler = SYSCALL_MAP["mount_setattr"];
+        // An attribute strace could not read, printed as its address
+        let attr = int_literal(0x1234);
+        let sc = make_syscall(
+            "mount_setattr",
+            vec![
+                named_symbol("AT_FDCWD"),
+                buf_expr(b"/mnt"),
+                int_literal(0),
+                attr.clone(),
+                int_literal(32),
+            ],
+            0,
+        );
+        let mut actions = vec![];
+        let mut state = program_state();
+
+        let result = handler.handle(&sc, &mut actions, &mut state);
+        assert!(matches!(
+            result,
+            Err(HandlerError::ExpressionTypeMismatch { arg }) if arg == attr
         ));
         assert!(actions.is_empty());
     }
@@ -1317,10 +1366,12 @@ mod tests {
                         dir_fd.clone(),
                         buf_expr(b"link"),
                         flags_with(&["AT_RECURSIVE"], "AT_SYMLINK_NOFOLLOW", !follow),
-                        Expression::Struct(HashMap::from([(
-                            "attr_set".to_owned(),
-                            named_symbol("MOUNT_ATTR_RDONLY"),
-                        )])),
+                        Expression::Struct(HashMap::from([
+                            ("attr_set".to_owned(), named_symbol("MOUNT_ATTR_RDONLY")),
+                            ("attr_clr".to_owned(), int_literal(0)),
+                            ("propagation".to_owned(), int_literal(0)),
+                            ("userns_fd".to_owned(), int_literal(0)),
+                        ])),
                         int_literal(32),
                     ],
                 ),
@@ -1581,6 +1632,80 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn mount_attr_calls_act_on_host_mount_namespace() {
+        let read_target = ProgramAction::Read("/mnt".into());
+        let shared = Some(named_symbol("MS_SHARED"));
+        // A propagation of None stands for a NULL attribute pointer
+        for (name, flags, propagation, expect_shared) in [
+            ("mount_setattr", None, shared.clone(), true),
+            (
+                "mount_setattr",
+                Some("AT_RECURSIVE"),
+                Some(named_symbol("MS_PRIVATE")),
+                false,
+            ),
+            ("mount_setattr", None, Some(int_literal(0)), false),
+            ("open_tree_attr", None, shared.clone(), true),
+            // A shared copy, which a later move_mount can attach
+            ("open_tree_attr", Some("OPEN_TREE_CLONE"), shared, true),
+            ("open_tree_attr", Some("OPEN_TREE_CLONE"), None, false),
+        ] {
+            let attr = propagation.map_or_else(
+                || named_symbol("NULL"),
+                |propagation| {
+                    Expression::Struct(HashMap::from([
+                        ("attr_set".to_owned(), int_literal(0)),
+                        ("attr_clr".to_owned(), int_literal(0)),
+                        ("propagation".to_owned(), propagation),
+                        ("userns_fd".to_owned(), int_literal(0)),
+                    ]))
+                },
+            );
+            let size = if attr.is_null() { 0 } else { 32 };
+            let sc = make_syscall(
+                name,
+                vec![
+                    named_symbol("AT_FDCWD"),
+                    buf_expr(b"/mnt"),
+                    flags.map_or_else(|| int_literal(0), named_symbol),
+                    attr,
+                    int_literal(size),
+                ],
+                0,
+            );
+            let mut expected = vec![read_target.clone()];
+            if expect_shared {
+                expected.insert(0, ProgramAction::HostMountNamespace);
+            }
+            assert_eq!(actions([sc]), expected);
+        }
+    }
+
+    #[test]
+    fn move_mount_set_group_acts_on_host_mount_namespace() {
+        // The target joins the peer group of the source
+        let sc = make_syscall(
+            "move_mount",
+            vec![
+                named_symbol("AT_FDCWD"),
+                buf_expr(b"/srv"),
+                named_symbol("AT_FDCWD"),
+                buf_expr(b"/mnt"),
+                named_symbol("MOVE_MOUNT_SET_GROUP"),
+            ],
+            0,
+        );
+        assert_eq!(
+            actions([sc]),
+            [
+                ProgramAction::HostMountNamespace,
+                ProgramAction::Read("/srv".into()),
+                ProgramAction::Read("/mnt".into()),
+            ]
+        );
     }
 
     #[test]

@@ -5,11 +5,12 @@ use super::{
     handlers::{
         AccessHandler, ChdirHandler, DupHandler, DupQualifier, EpollCtlHandler, ExecHandler,
         FanotifyMarkHandler, FdSetAttributesHandler, FollowSymlink, FsconfigHandler, IoctlHandler,
-        KillHandler, LinkHandler, MemfdCreateHandler, MknodHandler, MmapHandler, MountHandler,
-        NetworkHandler, OpenHandler, PathHandler, PathPairHandler, PidfdSendSignalHandler,
-        PivotRootHandler, QuotactlHandler, RemoveHandler, RenameHandler, SetSchedulerHandler,
-        SetsockoptHandler, ShmAtHandler, ShmCtlHandler, SockaddrArg, SocketHandler, SpawnHandler,
-        StatFdHandler, SyscallHandler, TimerHandler, UnshareHandler, write_path_action,
+        KillHandler, LinkHandler, MemfdCreateHandler, MknodHandler, MmapHandler, MountAttrHandler,
+        MountHandler, MoveMountHandler, NetworkHandler, OpenHandler, PathHandler,
+        PidfdSendSignalHandler, PivotRootHandler, QuotactlHandler, RemoveHandler, RenameHandler,
+        SetSchedulerHandler, SetsockoptHandler, ShmAtHandler, ShmCtlHandler, SockaddrArg,
+        SocketHandler, SpawnHandler, StatFdHandler, SyscallHandler, TimerHandler, UnshareHandler,
+        write_path_action,
     },
 };
 
@@ -187,23 +188,25 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         flags: 3,
         data: 4,
     },
-    "mount_setattr" => &PathHandler::at(
-        FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
-        ProgramAction::Read,
-    ),
-    "move_mount" => &PathPairHandler {
-        paths: [
-            PathHandler::at(
-                FollowSymlink::IfFollowFlag(4, "MOVE_MOUNT_F_SYMLINKS"),
-                ProgramAction::Read,
-            ),
-            PathHandler {
-                relfd: Some(2),
-                path: 3,
-                follow: FollowSymlink::IfFollowFlag(4, "MOVE_MOUNT_T_SYMLINKS"),
-                action: ProgramAction::Read,
-            },
-        ],
+    "mount_setattr" => &MountAttrHandler {
+        path: PathHandler::at(
+            FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
+            ProgramAction::Read,
+        ),
+        attr: 3,
+    },
+    "move_mount" => &MoveMountHandler {
+        source: PathHandler::at(
+            FollowSymlink::IfFollowFlag(4, "MOVE_MOUNT_F_SYMLINKS"),
+            ProgramAction::Read,
+        ),
+        target: PathHandler {
+            relfd: Some(2),
+            path: 3,
+            follow: FollowSymlink::IfFollowFlag(4, "MOVE_MOUNT_T_SYMLINKS"),
+            action: ProgramAction::Read,
+        },
+        flags: 4,
     },
     "mprotect" => &MmapHandler {
         prot: 2,
@@ -223,10 +226,17 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         path: 0,
         flags: Some(1),
     },
-    "open_tree" | "open_tree_attr" => &PathHandler::at(
+    "open_tree" => &PathHandler::at(
         FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
         ProgramAction::Read,
     ),
+    "open_tree_attr" => &MountAttrHandler {
+        path: PathHandler::at(
+            FollowSymlink::UnlessNoFollowFlag(2, "AT_SYMLINK_NOFOLLOW"),
+            ProgramAction::Read,
+        ),
+        attr: 3,
+    },
     "openat" | "openat2" => &OpenHandler {
         relfd: Some(0),
         path: 1,

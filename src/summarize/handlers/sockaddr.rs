@@ -83,10 +83,7 @@ impl ExtractArg for SockaddrArg {
                     Ok((names, *truncated, fds))
                 }
                 // An empty batch
-                Expression::Integer(IntegerExpression {
-                    value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(s)),
-                    ..
-                }) if s == "NULL" => Ok((vec![], false, vec![])),
+                msgs if msgs.is_null() => Ok((vec![], false, vec![])),
                 other => Err(err_expr_type!(other)),
             },
             Self::None => Ok((vec![], true, vec![])),

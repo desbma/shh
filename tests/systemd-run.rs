@@ -119,6 +119,35 @@ if libc.syscall(SYS_openat2, AT_FDCWD, path.encode(), how, ctypes.c_size_t(len(h
     /// listing and unmounting it, then removing the directories
     const MOUNT_FS_SCRIPT: &str = include_str!("mount_fs.py");
 
+    /// Python script making a mount shared through a given syscall, `move_mount` joining the peer group of another
+    /// mount
+    const MOUNT_SHARED_SCRIPT: &str = "
+import ctypes, os, struct, sys
+
+# Values from <fcntl.h> and <linux/mount.h>, x86_64 syscall numbers
+AT_FDCWD = -100
+MOVE_MOUNT_SET_GROUP = 0x100
+MS_SHARED = 1 << 20
+SYS_move_mount = 429
+SYS_mount_setattr = 442
+SYS_open_tree_attr = 467
+
+syscall, path, group = sys.argv[1:]
+libc = ctypes.CDLL(None, use_errno=True)
+p = path.encode()
+# struct mount_attr: attr_set, attr_clr, propagation, userns_fd
+attr = struct.pack('QQQQ', 0, 0, MS_SHARED, 0)
+ret = {
+    'mount': lambda: libc.mount(None, p, None, ctypes.c_ulong(MS_SHARED), None),
+    'mount_setattr': lambda: libc.syscall(SYS_mount_setattr, AT_FDCWD, p, 0, attr, len(attr)),
+    'open_tree_attr': lambda: libc.syscall(SYS_open_tree_attr, AT_FDCWD, p, 0, attr, len(attr)),
+    'move_mount': lambda: libc.syscall(SYS_move_mount, AT_FDCWD, group.encode(), AT_FDCWD, p, MOVE_MOUNT_SET_GROUP),
+}[syscall]()
+if ret < 0:
+    err = ctypes.get_errno()
+    raise OSError(err, os.strerror(err), path)
+";
+
     /// Build the command making a syscall of a given kind on a path
     fn path_syscall_cmd<'a>(kind: &'a str, path: &'a Path) -> [&'a str; 5] {
         [
@@ -2077,6 +2106,49 @@ else:
             cmd.extend(dirs);
             profile_and_run(&cmd, false);
         }
+    }
+
+    #[test]
+    fn systemd_run_mount_propagation() {
+        // Make a private mount in /var/lib shared, which the host must see once the service ends
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        let [group, target] = ["group", "target"].map(|name| dir.path().join(name));
+        fs::create_dir(&group).unwrap();
+        fs::create_dir(&target).unwrap();
+        let [group, target] = [&group, &target].map(|p| p.to_str().unwrap());
+        // A shared tmpfs, and a private bind mount of it, which move_mount can make join its peer group
+        for args in [
+            ["-t", "tmpfs", "tmpfs", group].as_slice(),
+            &["--bind", group, target],
+            &["--make-shared", group],
+            &["--make-private", target],
+        ] {
+            Command::new("mount").args(args).unwrap();
+        }
+        let mut syscalls = vec!["mount", "mount_setattr", "move_mount"];
+        // Decoded by strace from 6.15
+        if kernel_version() >= (6, 15) && strace_version() >= (6, 15) {
+            syscalls.push("open_tree_attr");
+        } else {
+            eprintln!("Kernel or strace without open_tree_attr, skipping it");
+        }
+        for syscall in syscalls {
+            let cmd = ["python3", "-c", MOUNT_SHARED_SCRIPT, syscall, target, group];
+            // Each step leaves the target shared, and the next one starts from a private target
+            profile_and_run_with_cleanup(&cmd, &ALL_SHH_RUN_OPTS, || {
+                let findmnt = Command::new("findmnt")
+                    .args(["-n", "-o", "PROPAGATION", target])
+                    .unwrap();
+                assert_eq!(
+                    str::from_utf8(&findmnt.stdout).unwrap().trim_end(),
+                    "shared"
+                );
+                Command::new("mount")
+                    .args(["--make-private", target])
+                    .unwrap();
+            });
+        }
+        Command::new("umount").args([target, group]).unwrap();
     }
 
     #[test]
