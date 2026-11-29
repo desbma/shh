@@ -187,7 +187,7 @@ fn should_retain(item: &TraceItem) -> bool {
             sc.ret_val.as_ref().is_none_or(should_retain_ret_val) || is_path_dependent_failure(sc)
         }
         TraceItem::Name { ret_val, .. } => ret_val.as_ref().is_none_or(should_retain_ret_val),
-        TraceItem::Process(_) => true,
+        TraceItem::Process(_) | TraceItem::CompatAbiSwitch => true,
     }
 }
 
@@ -231,7 +231,7 @@ fn should_retain_ret_val(rv: &IntegerExpression) -> bool {
 }
 
 pub(crate) fn summarize<I>(
-    syscalls: I,
+    items: I,
     mut program_state: ProgramState,
 ) -> anyhow::Result<Vec<ProgramAction>>
 where
@@ -240,7 +240,7 @@ where
     let mut actions = Vec::new();
     let mut stats: HashMap<SyscallName, u64> = HashMap::new();
     let mut held = HeldItems::default();
-    for item in syscalls {
+    for item in items {
         let item = item?;
         if !should_retain(&item) {
             continue;
@@ -254,6 +254,10 @@ where
             }
             TraceItem::Process(event) => {
                 held.handle(HeldItem::Process(event), &mut actions, &mut program_state)?;
+                continue;
+            }
+            TraceItem::CompatAbiSwitch => {
+                actions.push(ProgramAction::CompatSyscall);
                 continue;
             }
         };
@@ -356,6 +360,17 @@ mod tests {
         assert_eq!(
             cases.map(|(name, errno, _)| (name, errno, should_retain(&failed(name, errno)))),
             cases
+        );
+    }
+
+    #[test]
+    fn compat_abi_switch_recorded() {
+        assert_eq!(
+            summarize([Ok(TraceItem::CompatAbiSwitch)], program_state()).unwrap(),
+            [
+                ProgramAction::CompatSyscall,
+                ProgramAction::Syscalls(HashSet::new())
+            ]
         );
     }
 

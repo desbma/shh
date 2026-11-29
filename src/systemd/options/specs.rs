@@ -415,22 +415,19 @@ impl OptionSpec for ProtectProc {
     }
 
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription {
-            name: "ProtectProc",
-            // Since we have no easy & reliable (race free) way to know which process belongs to
-            // which user, only support the most restrictive option
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::String("ptraceable".to_owned()),
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    // The procfs mount hides these entries, mounting nothing over them
-                    OptionValueEffect::DenyAction(DeniableAction::PathAnyAccess(
-                        PathDescription::pattern("^/proc/[0-9]+(/|$)"),
-                    )),
-                    OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
-                ])),
-            }],
-            updater: None,
-        }
+        // Since we have no easy & reliable (race free) way to know which process belongs to
+        // which user, only support the most restrictive option
+        OptionDescription::single(
+            "ProtectProc",
+            OptionValue::String("ptraceable".to_owned()),
+            OptionValueEffect::Multiple(vec![
+                // The procfs mount hides these entries, mounting nothing over them
+                OptionValueEffect::DenyAction(DeniableAction::PathAnyAccess(
+                    PathDescription::pattern("^/proc/[0-9]+(/|$)"),
+                )),
+                OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+            ]),
+        )
     }
 }
 
@@ -443,20 +440,17 @@ impl OptionSpec for ProcSubset {
     }
 
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription {
-            name: "ProcSubset",
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::String("pid".to_owned()),
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                    // The procfs mount hides these entries, mounting nothing over them
-                    OptionValueEffect::DenyAction(DeniableAction::PathAnyAccess(
-                        PathDescription::pattern("^/proc/[^/]*[^0-9/]+[^/]*"),
-                    )),
-                    OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
-                ])),
-            }],
-            updater: None,
-        }
+        OptionDescription::single(
+            "ProcSubset",
+            OptionValue::String("pid".to_owned()),
+            OptionValueEffect::Multiple(vec![
+                // The procfs mount hides these entries, mounting nothing over them
+                OptionValueEffect::DenyAction(DeniableAction::PathAnyAccess(
+                    PathDescription::pattern("^/proc/[^/]*[^0-9/]+[^/]*"),
+                )),
+                OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+            ]),
+        )
     }
 }
 
@@ -530,25 +524,15 @@ impl OptionSpec for MemoryDenyWriteExecute {
 }
 
 // https://www.freedesktop.org/software/systemd/man/systemd.exec.html#SystemCallArchitectures=
-//
-// This is actually very safe to enable, but since we don't currently support checking for its
-// compatibility during profiling, only enable it in aggressive mode
 struct SystemCallArchitectures;
 
 impl OptionSpec for SystemCallArchitectures {
-    fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
-        matches!(ctx.hardening_opts.mode, HardeningMode::Aggressive)
-    }
-
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        OptionDescription {
-            name: "SystemCallArchitectures",
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::String("native".to_owned()),
-                desc: OptionEffect::None,
-            }],
-            updater: None,
-        }
+        OptionDescription::single(
+            "SystemCallArchitectures",
+            OptionValue::String("native".to_owned()),
+            OptionValueEffect::DenyAction(DeniableAction::CompatSyscall),
+        )
     }
 }
 

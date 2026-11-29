@@ -14,6 +14,7 @@ LockPersonality=true
 RestrictRealtime=true
 ProtectClock=true
 MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
 RestrictAddressFamilies=none
 SocketBindDeny=ipv4:tcp
 SocketBindDeny=ipv4:udp

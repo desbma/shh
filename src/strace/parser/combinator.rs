@@ -23,6 +23,11 @@ use crate::strace::{
     parser::{ParsedLine, ProcessEvent, SyscallEnd, SyscallStart},
 };
 
+/// Name strace gives the native ABI of a 64-bit architecture
+///
+/// strace prints no ABI switch on 32-bit architectures.
+const NATIVE_ABI_MODE: &str = "64 bit";
+
 macro_rules! dbg_parser_entry {
     ($input:expr) => {
         log::trace!("{}:{}\ninput: {:?}", function_name!(), line!(), $input)
@@ -40,7 +45,7 @@ pub(crate) fn parse_line(
     line: &str,
     names_complete: &HashSet<&str>,
 ) -> anyhow::Result<ParseLineResult> {
-    match parse_syscall_line(line, names_complete).map(|s| s.1) {
+    match parse_trace_line(line, names_complete).map(|s| s.1) {
         Err(nom::Err::Incomplete(_) | nom::Err::Error(_)) => Ok(ParseLineResult::Ignored),
         Err(nom::Err::Failure(e)) => Err(anyhow::anyhow!("{e}")),
         Ok(parsed) => Ok(ParseLineResult::Parsed(parsed)),
@@ -50,7 +55,7 @@ pub(crate) fn parse_line(
 // Main line token parsers
 
 #[function_name::named]
-fn parse_syscall_line<'a>(
+fn parse_trace_line<'a>(
     i: &'a str,
     names_complete: &HashSet<&str>,
 ) -> IResult<&'a str, ParsedLine> {
@@ -80,6 +85,17 @@ fn parse_syscall_line<'a>(
                 ),
             )),
             tag(" +++"),
+        ),
+        // ABI switch
+        map(
+            delimited(
+                (tag("[ Process PID="), parse_pid, tag(" runs in ")),
+                take_until(" mode. ]"),
+                tag(" mode. ]"),
+            ),
+            |mode| ParsedLine::AbiSwitch {
+                compat: mode != NATIVE_ABI_MODE,
+            },
         ),
         // Finished syscall
         map(

@@ -83,16 +83,25 @@ pub(crate) struct OptionDescription {
 }
 
 impl OptionDescription {
-    /// Describe an option whose only value is `true`, with no updater
-    pub(crate) fn boolean(name: &'static str, effect: OptionValueEffect) -> Self {
+    /// Describe an option with a single value, with no updater
+    pub(crate) fn single(
+        name: &'static str,
+        value: OptionValue,
+        effect: OptionValueEffect,
+    ) -> Self {
         Self {
             name,
             possible_values: vec![OptionValueDescription {
-                value: OptionValue::Boolean(true),
+                value,
                 desc: OptionEffect::Simple(effect),
             }],
             updater: None,
         }
+    }
+
+    /// Describe an option whose only value is `true`, with no updater
+    pub(crate) fn boolean(name: &'static str, effect: OptionValueEffect) -> Self {
+        Self::single(name, OptionValue::Boolean(true), effect)
     }
 
     pub(crate) fn write_markdown<W>(&self, w: &mut W) -> io::Result<()>
@@ -236,6 +245,7 @@ pub(crate) struct OptionValueDescription {
 #[derive(Debug, Clone)]
 pub(crate) enum OptionEffect {
     /// Option has no modeled effect (it will be unconditionally enabled)
+    #[expect(dead_code)]
     None,
     /// Option has several mutually exclusive possible values
     Simple(OptionValueEffect),
@@ -442,6 +452,7 @@ impl<T: Eq + Clone> SetSpecifier<T> {
 #[derive(Debug, Clone)]
 pub(crate) enum DeniableAction {
     AcceptKeyboardSignal,
+    CompatSyscall,
     ControlClock,
     ControlVirtualConsole,
     HostMountNamespace,
@@ -473,6 +484,7 @@ impl DeniableAction {
                 matches!(action, ProgramAction::NetworkActivity(observed) if denied.denies(observed))
             }
             Self::AcceptKeyboardSignal => matches!(action, ProgramAction::AcceptKeyboardSignal),
+            Self::CompatSyscall => matches!(action, ProgramAction::CompatSyscall),
             Self::ControlClock => matches!(action, ProgramAction::ControlClock),
             Self::ControlVirtualConsole => matches!(action, ProgramAction::ControlVirtualConsole),
             Self::HostMountNamespace => matches!(action, ProgramAction::HostMountNamespace),

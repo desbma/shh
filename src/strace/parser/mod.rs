@@ -15,11 +15,13 @@ use nix::libc::pid_t;
 
 use super::{Expression, IntegerExpression};
 
-/// Syscall or process event parsed from strace output
+/// Item parsed from strace output
 #[expect(clippy::large_enum_variant)]
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq))]
 pub(crate) enum TraceItem {
+    /// Switch of a process to a compat ABI for its next syscalls, like 32-bit x86 on `x86_64`
+    CompatAbiSwitch,
     /// Fully parsed syscall (has a handler)
     Complete(Box<Syscall>),
     /// Only the syscall name and return value were parsed (no handler needed)
@@ -71,7 +73,7 @@ impl LogParser {
 #[derive(Debug, PartialEq)]
 #[cfg_attr(test, derive(serde::Serialize))]
 enum ParseLineResult {
-    /// Successfully parsed syscall or process event
+    /// Successfully parsed trace line
     Parsed(ParsedLine),
     /// This line was ignored
     /// (strace sometimes outputs complete garbage like '1008333      0.000045 ???( <unfinished ...>')
@@ -81,6 +83,10 @@ enum ParseLineResult {
 #[derive(Debug, PartialEq)]
 #[cfg_attr(test, derive(serde::Serialize))]
 enum ParsedLine {
+    /// Switch of a process to another ABI for its next syscalls
+    AbiSwitch {
+        compat: bool,
+    },
     /// Syscall name and return value only
     Name {
         name: SyscallName,
@@ -178,6 +184,8 @@ impl Iterator for LogParser {
                             break TraceItem::Name { name, ret_val };
                         }
                         ParsedLine::Process(event) => break TraceItem::Process(event),
+                        ParsedLine::AbiSwitch { compat: true } => break TraceItem::CompatAbiSwitch,
+                        ParsedLine::AbiSwitch { compat: false } => {}
                     }
                 }
                 Ok(ParseLineResult::Ignored) => {
@@ -575,6 +583,24 @@ mod tests {
                     exec_tid: 1533
                 }),
             ]
+        );
+    }
+
+    #[test]
+    fn abi_switches_yielded_by_iterator() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        // Switches back to the native ABI are skipped
+        let lines = Cursor::new(
+            "1884       0.000028 [ Process PID=1884 runs in 32 bit mode. ]\n\
+             1884       0.000006 [ Process PID=1884 runs in 64 bit mode. ]\n\
+             1889       0.000028 [ Process PID=1889 runs in x32 mode. ]\n",
+        );
+        let parser = LogParser::new(Box::new(lines), None, HashSet::new()).unwrap();
+        let items: Vec<TraceItem> = parser.into_iter().collect::<Result<_, _>>().unwrap();
+        assert_eq!(
+            items,
+            vec![TraceItem::CompatAbiSwitch, TraceItem::CompatAbiSwitch]
         );
     }
 

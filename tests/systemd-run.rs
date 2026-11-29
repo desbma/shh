@@ -162,6 +162,9 @@ if ret < 0:
     /// C program making a syscall of a given kind on a path through the 32-bit x86 ABI
     const SYSCALL_32BIT_SRC: &str = include_str!("syscall_32bit.c");
 
+    /// C program making a syscall through the compat ABI given as argument
+    const COMPAT_SYSCALL_SRC: &str = include_str!("compat_syscall.c");
+
     /// C program attaching a shared memory segment with execute permission
     const SHMAT_EXEC_SRC: &str = include_str!("shmat_exec.c");
 
@@ -410,16 +413,6 @@ check(libc.shmctl(shmid, IPC_RMID, None))
             "NoExecPaths",
         ]);
         shh_opts_sets
-    }
-
-    /// Build every `shh run` option set for a 32-bit program
-    fn shh_run_opts_32bit() -> Vec<Vec<&'static str>> {
-        ALL_SHH_RUN_OPTS
-            .iter()
-            // SystemCallArchitectures=native kills 32-bit programs
-            .filter(|shh_opts| !shh_opts.contains(&"aggressive"))
-            .cloned()
-            .collect()
     }
 
     /// Profile a command, and run it with the options generated for every `shh run` option set as a system or
@@ -968,17 +961,15 @@ check(libc.shmctl(shmid, IPC_RMID, None))
         let bin_32bit = bin_dir.path().join("mmsg_udp_32bit");
         compile_c(MMSG_UDP_SRC, &[], &bin);
         compile_c(MMSG_UDP_SRC, &["-m32"], &bin_32bit);
-        let opts = ALL_SHH_RUN_OPTS.as_slice();
-        let opts_32bit = shh_run_opts_32bit();
         let (recv_port, _sending) = send_udp_to_free_port();
         let recv_port = recv_port.to_string();
-        for (program, kind, port, shh_opts_sets) in [
-            (&bin, "sendmmsg", "9", opts),
-            (&bin, "recvmmsg", &recv_port, opts),
-            (&bin_32bit, "recvmmsg", &recv_port, &opts_32bit),
+        for (program, kind, port) in [
+            (&bin, "sendmmsg", "9"),
+            (&bin, "recvmmsg", &recv_port),
+            (&bin_32bit, "recvmmsg", &recv_port),
         ] {
             let cmd = [program.to_str().unwrap(), kind, port, "1"];
-            profile_and_run_with_opts(&cmd, shh_opts_sets, false);
+            profile_and_run(&cmd, false);
         }
     }
 
@@ -1009,31 +1000,28 @@ check(libc.shmctl(shmid, IPC_RMID, None))
             &bin_32bit,
         );
         let opts = ALL_SHH_RUN_OPTS.as_slice();
-        let opts_32bit = shh_run_opts_32bit();
         let (udp_port, _sending) = send_udp_to_free_port();
         let udp_port = udp_port.to_string();
         let (tcp_port, _connecting) = connect_tcp_to_free_port();
         let tcp_port = tcp_port.to_string();
-        for (program, call, port, shh_opts_sets) in [
-            (&bin, "recvfrom", &udp_port, opts),
-            (&bin, "recvfrom-empty-addr", &udp_port, opts),
-            (&bin, "recvfrom-short-addr", &udp_port, opts),
-            (&bin, "recvmsg", &udp_port, opts),
-            (&bin, "recvmmsg", &udp_port, opts),
-            (&bin, "read", &udp_port, opts),
-            (&bin, "readv", &udp_port, opts),
-            (&bin, "preadv2", &udp_port, opts),
-            (&bin, "splice", &udp_port, opts),
-            (&bin, "sendfile", &udp_port, opts),
-            (&bin, "accept", &tcp_port, opts),
-            (&bin, "accept4", &tcp_port, opts),
-            (&bin_32bit, "recvmmsg", &udp_port, &opts_32bit),
-            (&bin_32bit, "sendfile", &udp_port, &opts_32bit),
+        for (program, call, port) in [
+            (&bin, "recvfrom", &udp_port),
+            (&bin, "recvfrom-empty-addr", &udp_port),
+            (&bin, "recvfrom-short-addr", &udp_port),
+            (&bin, "recvmsg", &udp_port),
+            (&bin, "recvmmsg", &udp_port),
+            (&bin, "read", &udp_port),
+            (&bin, "readv", &udp_port),
+            (&bin, "preadv2", &udp_port),
+            (&bin, "splice", &udp_port),
+            (&bin, "sendfile", &udp_port),
+            (&bin, "accept", &tcp_port),
+            (&bin, "accept4", &tcp_port),
+            (&bin_32bit, "recvmmsg", &udp_port),
+            (&bin_32bit, "sendfile", &udp_port),
         ] {
             let cmd = [program.to_str().unwrap(), call, port];
-            for (shh_opts, sd_opts) in
-                iter::zip(shh_opts_sets, generate_options(&cmd, shh_opts_sets))
-            {
+            for (shh_opts, sd_opts) in iter::zip(opts, generate_options(&cmd, opts)) {
                 // The peer of an accepted connection is named, not allowed with any other address
                 if call.starts_with("accept") && shh_opts.contains(&"-f") {
                     assert!(sd_opts.contains(&"IPAddressAllow=127.0.0.1 127.0.0.2".to_owned()));
@@ -1053,24 +1041,22 @@ check(libc.shmctl(shmid, IPC_RMID, None))
         let bin_32bit = bin_dir.path().join("dup_socket_32bit");
         compile_c(DUP_SOCKET_SRC, &[], &bin);
         compile_c(DUP_SOCKET_SRC, &["-m32"], &bin_32bit);
-        let opts = ALL_SHH_RUN_OPTS.as_slice();
-        let opts_32bit = shh_run_opts_32bit();
         let (udp_port, _sending) = send_udp_to_free_port();
         let udp_port = udp_port.to_string();
-        for (program, action, call, port, shh_opts_sets) in [
-            (&bin, "send", "dup", "9", opts),
-            (&bin, "send", "dup2", "9", opts),
-            (&bin, "send", "dup3", "9", opts),
-            (&bin, "send", "F_DUPFD", "9", opts),
-            (&bin, "send", "F_DUPFD_CLOEXEC", "9", opts),
-            (&bin_32bit, "send", "F_DUPFD", "9", &opts_32bit),
-            (&bin_32bit, "send", "F_DUPFD_CLOEXEC", "9", &opts_32bit),
-            (&bin, "bind", "dup", "1235", opts),
-            (&bin, "disconnect", "dup", &udp_port, opts),
-            (&bin, "disconnect", "fork", &udp_port, opts),
+        for (program, action, call, port) in [
+            (&bin, "send", "dup", "9"),
+            (&bin, "send", "dup2", "9"),
+            (&bin, "send", "dup3", "9"),
+            (&bin, "send", "F_DUPFD", "9"),
+            (&bin, "send", "F_DUPFD_CLOEXEC", "9"),
+            (&bin_32bit, "send", "F_DUPFD", "9"),
+            (&bin_32bit, "send", "F_DUPFD_CLOEXEC", "9"),
+            (&bin, "bind", "dup", "1235"),
+            (&bin, "disconnect", "dup", &udp_port),
+            (&bin, "disconnect", "fork", &udp_port),
         ] {
             let cmd = [program.to_str().unwrap(), action, call, port];
-            profile_and_run_with_opts(&cmd, shh_opts_sets, false);
+            profile_and_run(&cmd, false);
         }
     }
 
@@ -2325,7 +2311,6 @@ else:
         compile_c(SYSCALL_32BIT_SRC, &["-m32"], &bin);
         let written = tempfile::NamedTempFile::new_in("/mnt/tmp").unwrap();
         let read = tempfile::NamedTempFile::new_in("/tmp").unwrap();
-        let shh_opts_sets = shh_run_opts_32bit();
         for (kind, path) in [
             ("chown32", written.path()),
             ("fchown32", written.path()),
@@ -2341,7 +2326,18 @@ else:
             ("statfs64", read.path()),
         ] {
             let cmd = [bin.to_str().unwrap(), kind, path.to_str().unwrap()];
-            profile_and_run_with_opts(&cmd, &shh_opts_sets, false);
+            profile_and_run(&cmd, false);
+        }
+    }
+
+    #[test]
+    fn systemd_run_compat_syscall() {
+        // A 64-bit x86 program making a syscall through the 32-bit x86 or x32 ABI
+        let bin_dir = tempfile::tempdir_in("/var/lib").unwrap();
+        let bin = bin_dir.path().join("compat_syscall");
+        compile_c(COMPAT_SYSCALL_SRC, &[], &bin);
+        for abi in ["ia32", "x32"] {
+            profile_and_run(&[bin.to_str().unwrap(), abi], false);
         }
     }
 

@@ -56,6 +56,9 @@ impl Strace {
                 "--decode-pids=pidns",
                 // `detached` prints the start of a successful exec by a thread other than its process leader
                 "--status=successful,failed,detached",
+                // Narrow the messages suppressed for a command traced into a file, `attach,personality` by default,
+                // to show the ABI switches of a process
+                "--quiet=attach",
                 "--strings-in-hex=all",
                 // Capture mount option strings: full `FSCONFIG_SET_STRING` values (kernel limit: 256 bytes including
                 // the NUL), and `mount` data up to the limit

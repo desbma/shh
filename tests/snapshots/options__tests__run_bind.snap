@@ -16,6 +16,7 @@ LockPersonality=true
 RestrictRealtime=true
 ProtectClock=true
 MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
 RestrictAddressFamilies=AF_INET AF_UNIX
 SocketBindDeny=ipv4:udp
 SocketBindDeny=ipv6:tcp

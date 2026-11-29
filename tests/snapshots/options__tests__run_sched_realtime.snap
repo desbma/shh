@@ -15,6 +15,7 @@ ProtectProc=ptraceable
 LockPersonality=true
 ProtectClock=true
 MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX
 SocketBindDeny=ipv4:tcp
 SocketBindDeny=ipv4:udp

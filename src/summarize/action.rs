@@ -16,6 +16,8 @@ pub(crate) enum ProgramAction {
     BindUnixSocket(PathBuf),
     /// Start of a service command, before its actions
     CommandStart,
+    /// Make a syscall through a compat ABI, like 32-bit x86 on `x86_64`
+    CompatSyscall,
     /// Set the time or parameters of a clock or pulse-per-second source
     ControlClock,
     /// Control a virtual console

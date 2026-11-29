@@ -713,6 +713,23 @@ mod tests {
     }
 
     #[test]
+    fn resolve_system_call_architectures() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let (opts, hardening_opts) = test_options_standard(&["SystemCallArchitectures"]);
+        let expected = [OptionWithValue {
+            name: "SystemCallArchitectures",
+            value: OptionValue::String("native".to_owned()),
+        }];
+        assert_eq!(
+            resolve(&opts, &[], Path::new("/"), &hardening_opts),
+            expected
+        );
+        let actions = [ProgramAction::CompatSyscall];
+        assert!(resolve(&opts, &actions, Path::new("/"), &hardening_opts).is_empty());
+    }
+
+    #[test]
     fn resolve_restrict_realtime() {
         let _ = simple_logger::SimpleLogger::new().init();
 
