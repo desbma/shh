@@ -776,6 +776,23 @@ check(libc.shmctl(shmid, IPC_RMID, None))
     }
 
     #[test]
+    fn systemd_run_capability_bounding_set_user_instance() {
+        // CapabilityBoundingSet requested alone for a unit of the test user's manager, which sets up no user namespace
+        // for it
+        let cmd = ["true"];
+        profile_and_run_with_opts(
+            &cmd,
+            &[vec![
+                "--systemd-options",
+                "CapabilityBoundingSet",
+                "-i",
+                "user",
+            ]],
+            true,
+        );
+    }
+
+    #[test]
     fn systemd_run_write_dev_null() {
         let cmd = ["sh", "-c", ": > /dev/null"];
         for user in [false, true] {

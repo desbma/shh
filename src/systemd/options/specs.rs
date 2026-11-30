@@ -1302,7 +1302,7 @@ struct CapabilityBoundingSet;
 
 impl OptionSpec for CapabilityBoundingSet {
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
-        ctx.can_use_namespaces() && !ctx.container_unit()
+        ctx.is_system_instance() && !ctx.container_unit()
     }
 
     fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {

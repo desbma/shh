@@ -261,26 +261,37 @@ mod tests {
     }
 
     fn test_options_strict(names: &[&str]) -> (Vec<OptionDescription>, HardeningOptions) {
-        let sd_version = SystemdVersion::new(254, 0);
-        let kernel_version = KernelVersion::new(6, 4, 0);
         let hardening_opts = HardeningOptions {
             systemd_options: Some(names.iter().map(|n| (*n).to_owned()).collect()),
             ..HardeningOptions::strict()
         };
-        let sysctl = sysctl::State::all();
         (
-            build_options(&OptionContext {
-                systemd_version: &sd_version,
-                kernel_version: &kernel_version,
-                sysctl_state: &sysctl,
-                instance_kind: &systemd::InstanceKind::System,
-                container: false,
-                privileges: &ProcessPrivileges::ROOT,
-                root: tempfile::tempdir().unwrap().path(),
-                hardening_opts: &hardening_opts,
-            }),
+            build_test_options(
+                254,
+                &systemd::InstanceKind::System,
+                &ProcessPrivileges::ROOT,
+                &hardening_opts,
+            ),
             hardening_opts,
         )
+    }
+
+    fn build_test_options(
+        systemd_major: u16,
+        instance_kind: &systemd::InstanceKind,
+        privileges: &ProcessPrivileges,
+        hardening_opts: &HardeningOptions,
+    ) -> Vec<OptionDescription> {
+        build_options(&OptionContext {
+            systemd_version: &SystemdVersion::new(systemd_major, 0),
+            kernel_version: &KernelVersion::new(6, 4, 0),
+            sysctl_state: &sysctl::State::all(),
+            instance_kind,
+            container: false,
+            privileges,
+            root: tempfile::tempdir().unwrap().path(),
+            hardening_opts,
+        })
     }
 
     #[test]
@@ -2577,16 +2588,7 @@ mod tests {
             ..HardeningOptions::standard()
         };
         let resolve_in = |major, instance, privileges, actions: &[ProgramAction]| {
-            let opts = build_options(&OptionContext {
-                systemd_version: &SystemdVersion::new(major, 0),
-                kernel_version: &KernelVersion::new(6, 4, 0),
-                sysctl_state: &sysctl::State::all(),
-                instance_kind: &instance,
-                container: false,
-                privileges: &privileges,
-                root: tempfile::tempdir().unwrap().path(),
-                hardening_opts: &hardening_opts,
-            });
+            let opts = build_test_options(major, &instance, &privileges, &hardening_opts);
             resolve(&opts, actions, Path::new("/"), &hardening_opts)
         };
         let non_root = |ambient_sys_ptrace| ProcessPrivileges {
@@ -2648,16 +2650,7 @@ mod tests {
 
         let resolve_in =
             |instance, privileges, hardening_opts: &HardeningOptions, actions: &[ProgramAction]| {
-                let opts = build_options(&OptionContext {
-                    systemd_version: &SystemdVersion::new(257, 0),
-                    kernel_version: &KernelVersion::new(6, 4, 0),
-                    sysctl_state: &sysctl::State::all(),
-                    instance_kind: &instance,
-                    container: false,
-                    privileges: &privileges,
-                    root: tempfile::tempdir().unwrap().path(),
-                    hardening_opts,
-                });
+                let opts = build_test_options(257, &instance, &privileges, hardening_opts);
                 resolve(&opts, actions, Path::new("/"), hardening_opts)
             };
         let system = || systemd::InstanceKind::System;
@@ -2714,6 +2707,27 @@ mod tests {
                 resolve_in(system(), root(), &hardening_opts, &actions)
             );
         }
+    }
+
+    #[test]
+    fn build_options_capability_bounding_set_system_instance_only() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let hardening_opts = HardeningOptions {
+            systemd_options: Some(vec!["CapabilityBoundingSet".to_owned()]),
+            ..HardeningOptions::strict()
+        };
+        let names_in = |instance| {
+            build_test_options(257, &instance, &ProcessPrivileges::ROOT, &hardening_opts)
+                .iter()
+                .map(|opt| opt.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names_in(systemd::InstanceKind::System),
+            ["CapabilityBoundingSet"]
+        );
+        assert!(names_in(systemd::InstanceKind::User).is_empty());
     }
 
     #[test]
