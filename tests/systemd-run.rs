@@ -936,6 +936,22 @@ check(libc.shmctl(shmid, IPC_RMID, None))
     }
 
     #[test]
+    fn systemd_run_failing_syscall() {
+        // A call expected to fail with an error other than EPERM, like crun resetting its CPU affinity
+        let cmd = [
+            "python3",
+            "-c",
+            "import errno, os
+try: os.sched_setaffinity(0, [])
+except OSError as e: assert e.errno == errno.EINVAL, e
+else: raise AssertionError",
+        ];
+        for user in [false, true] {
+            profile_and_run(&cmd, user);
+        }
+    }
+
+    #[test]
     fn systemd_run_bind() {
         let cmd = [
             "python3",

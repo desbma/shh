@@ -7,6 +7,9 @@ use std::{
 
 use crate::strace::SyscallName;
 
+/// Error of a syscall the kernel refuses to its caller
+pub(crate) const REFUSED_SYSCALL_ERRNO: &str = "EPERM";
+
 /// A high level program runtime action, which does *not* map 1-1 with a syscall
 #[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ProgramAction {
@@ -63,7 +66,7 @@ pub(crate) enum ProgramAction {
         policy: SchedulingPolicy,
         reset_on_fork: bool,
     },
-    /// Names of the syscalls retained during summarization
+    /// Names of the syscalls counted during summarization
     Syscalls(HashSet<SyscallName>),
     /// Inhibit suspend
     Wakeup,

@@ -30,12 +30,7 @@ pub(crate) struct Syscall {
 impl Syscall {
     /// Return the error name recorded for a failed call
     pub(crate) fn errno(&self) -> Option<&str> {
-        let rv = self.ret_val.as_ref()?;
-        if rv.value() != Some(-1) {
-            return None;
-        }
-        let metadata = str::from_utf8(rv.metadata.as_deref()?).ok()?;
-        Some(metadata.split_once(' ').map_or(metadata, |(name, _)| name))
+        self.ret_val.as_ref()?.errno()
     }
 
     pub(crate) fn is_successful(&self) -> bool {
@@ -63,6 +58,15 @@ pub(crate) struct IntegerExpression {
 impl IntegerExpression {
     pub(crate) fn value(&self) -> Option<i64> {
         self.value.value()
+    }
+
+    /// Return the error name recorded for the return value of a failed call
+    pub(crate) fn errno(&self) -> Option<&str> {
+        if self.value() != Some(-1) {
+            return None;
+        }
+        let metadata = str::from_utf8(self.metadata.as_deref()?).ok()?;
+        Some(metadata.split_once(' ').map_or(metadata, |(name, _)| name))
     }
 }
 

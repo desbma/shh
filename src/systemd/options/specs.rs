@@ -14,8 +14,8 @@ use itertools::Itertools as _;
 use crate::{
     cl::HardeningMode,
     summarize::{
-        ActivityAddress, LocalPort, NetworkActivityKind, ProgramAction, SchedulingPolicy,
-        SocketFamily, SocketType, split_last_command,
+        ActivityAddress, LocalPort, NetworkActivityKind, ProgramAction, REFUSED_SYSCALL_ERRNO,
+        SchedulingPolicy, SocketFamily, SocketType, split_last_command,
     },
     systemd::{
         ListOptionValue, OptionDescription,
@@ -1531,7 +1531,7 @@ impl OptionSpec for SystemCallFilter {
                 value: OptionValue::List(Box::new(ListOptionValue {
                     values: syscall_classes
                         .iter()
-                        .map(|c| format!("@{c}:EPERM"))
+                        .map(|c| format!("@{c}:{REFUSED_SYSCALL_ERRNO}"))
                         .collect(),
                     value_if_empty: None,
                     option_prefix: "~",

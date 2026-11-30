@@ -522,7 +522,7 @@ impl DeniableAction {
 pub(crate) enum OptionValueEffect {
     /// Deny an action
     DenyAction(DeniableAction),
-    /// Deny syscall(s)
+    /// Fail syscalls with `REFUSED_SYSCALL_ERRNO`
     DenySyscalls(DenySyscalls),
     /// An initially empty mount at the base path
     EmptyMount(EmptyPathDescription),

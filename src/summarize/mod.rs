@@ -4,7 +4,6 @@ use std::{
     collections::{HashMap, HashSet},
     mem,
     path::PathBuf,
-    str,
 };
 
 use anyhow::Context as _;
@@ -21,7 +20,7 @@ mod syscall_map;
 
 pub(crate) use action::{
     ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramAction,
-    SchedulingPolicy, SocketFamily, SocketType, split_last_command,
+    REFUSED_SYSCALL_ERRNO, SchedulingPolicy, SocketFamily, SocketType, split_last_command,
 };
 use by_pid::SharedByPid;
 use fd::ProcessFdTracker;
@@ -180,15 +179,9 @@ pub(crate) fn handled_syscall_names() -> HashSet<&'static str> {
     SYSCALL_MAP.keys().copied().collect()
 }
 
-/// Tell whether an item is summarized
-fn should_retain(item: &TraceItem) -> bool {
-    match item {
-        TraceItem::Complete(sc) => {
-            sc.ret_val.as_ref().is_none_or(should_retain_ret_val) || is_path_dependent_failure(sc)
-        }
-        TraceItem::Name { ret_val, .. } => ret_val.as_ref().is_none_or(should_retain_ret_val),
-        TraceItem::Process(_) | TraceItem::CompatAbiSwitch => true,
-    }
+/// Tell whether a call is summarized into actions
+fn should_handle(sc: &Syscall) -> bool {
+    sc.ret_val.as_ref().is_none_or(should_retain_ret_val) || is_path_dependent_failure(sc)
 }
 
 /// Tell whether the call failed with an error that a hidden or read-only path would change
@@ -224,10 +217,8 @@ fn should_retain_ret_val(rv: &IntegerExpression) -> bool {
 
     rv.value().is_some_and(|v| v != -1)
         || rv
-            .metadata
-            .as_ref()
-            .and_then(|m| str::from_utf8(m).ok())
-            .is_some_and(|m| RETAINED_ERRNOS.iter().any(|e| m.starts_with(e)))
+            .errno()
+            .is_some_and(|errno| RETAINED_ERRNOS.contains(&errno))
 }
 
 /// Drop the items of the launcher process starting the program, which come before the second successful `execve`
@@ -259,16 +250,22 @@ where
     let mut held = HeldItems::default();
     for item in items {
         let item = item?;
-        if !should_retain(&item) {
+        let errno = match &item {
+            TraceItem::Complete(syscall) => syscall.errno(),
+            TraceItem::Name { ret_val, .. } => ret_val.as_ref().and_then(IntegerExpression::errno),
+            TraceItem::Process(_) | TraceItem::CompatAbiSwitch => None,
+        };
+        if errno == Some(REFUSED_SYSCALL_ERRNO) {
             continue;
         }
         let name = match item {
             TraceItem::Name { name, .. } => name,
-            TraceItem::Complete(syscall) => {
+            TraceItem::Complete(syscall) if should_handle(&syscall) => {
                 let name = syscall.name.clone();
                 held.handle(HeldItem::Call(syscall), &mut actions, &mut program_state)?;
                 name
             }
+            TraceItem::Complete(syscall) => syscall.name,
             TraceItem::Process(event) => {
                 held.handle(HeldItem::Process(event), &mut actions, &mut program_state)?;
                 continue;
@@ -292,7 +289,7 @@ where
         }
     }
 
-    // Create single action with the names of retained syscalls
+    // Create single action with the names of counted syscalls
     actions.push(ProgramAction::Syscalls(stats.into_keys().collect()));
 
     Ok(actions)
@@ -332,24 +329,21 @@ mod tests {
     }
 
     #[test]
-    fn failed_syscalls_dropped() {
-        // Failures no retention rule covers are dropped, handled or not, unlike successful calls
-        let access = make_failed_syscall("access", vec![], "ENOENT");
-        let sched_yield = make_syscall("sched_yield", vec![], 0);
+    fn failed_syscall_names_kept() {
+        // Failures no retention rule covers reach no handler, but keep their name unless they failed with EPERM
+        let name_only = |Syscall { name, ret_val, .. }| TraceItem::Name { name, ret_val };
         let items = [
             failed("connect", "ECONNREFUSED"),
-            TraceItem::Name {
-                name: access.name,
-                ret_val: access.ret_val,
-            },
-            TraceItem::Name {
-                name: sched_yield.name,
-                ret_val: sched_yield.ret_val,
-            },
+            failed("kill", "EPERM"),
+            name_only(make_failed_syscall("access", vec![], "ENOENT")),
+            name_only(make_failed_syscall("ptrace", vec![], "EPERM")),
+            name_only(make_syscall("sched_yield", vec![], 0)),
         ];
         assert_eq!(
             summarize(items.map(Ok), program_state()).unwrap(),
-            [ProgramAction::Syscalls(["sched_yield".into()].into())]
+            [ProgramAction::Syscalls(
+                ["access".into(), "connect".into(), "sched_yield".into()].into()
+            )]
         );
     }
 
@@ -379,7 +373,11 @@ mod tests {
             ("openat", "EOVERFLOW", false),
         ];
         assert_eq!(
-            cases.map(|(name, errno, _)| (name, errno, should_retain(&failed(name, errno)))),
+            cases.map(|(name, errno, _)| (
+                name,
+                errno,
+                should_handle(&make_failed_syscall(name, vec![], errno))
+            )),
             cases
         );
     }
@@ -443,21 +441,13 @@ mod tests {
 
     #[test]
     fn pending_syscalls_retained() {
-        // Calls interrupted before returning, or failing until retried, are kept, handled or not
+        // Calls interrupted before returning, or failing until retried, are summarized into actions
         let futex = make_failed_syscall("futex", vec![], "EAGAIN");
         let mut clock_nanosleep = make_syscall("clock_nanosleep", vec![], 0);
         clock_nanosleep.ret_val = None;
-        let items = [
-            TraceItem::Name {
-                name: futex.name.clone(),
-                ret_val: futex.ret_val,
-            },
-            TraceItem::Name {
-                name: futex.name,
-                ret_val: None,
-            },
-            TraceItem::Complete(Box::new(clock_nanosleep)),
-        ];
-        assert_eq!(items.each_ref().map(should_retain), [true; 3]);
+        assert_eq!(
+            [futex, clock_nanosleep].each_ref().map(should_handle),
+            [true; 2]
+        );
     }
 }
