@@ -161,10 +161,6 @@ pub(crate) fn resolve(
         // Try candidate values from most to least restrictive
         for opt_value_desc in opt.possible_values.iter().rev() {
             match &opt_value_desc.desc {
-                OptionEffect::None => resolved_opts.push(OptionWithValue {
-                    name: opt.name,
-                    value: opt_value_desc.value.clone(),
-                }),
                 OptionEffect::Simple(effect) => {
                     match actions_compatible(effect, actions, working_dir, opt.updater) {
                         ActionOptionEffectCompatibility::Compatible => {
@@ -2625,18 +2621,14 @@ mod tests {
         }
 
         // No flag set by systemd, or already set
-        for (instance, privileges) in [
-            (system(), ProcessPrivileges::ROOT),
-            (
-                system(),
-                ProcessPrivileges {
-                    no_new_privs: true,
-                    ..non_root(false)
-                },
-            ),
-            (systemd::InstanceKind::User, non_root(false)),
+        for privileges in [
+            ProcessPrivileges::ROOT,
+            ProcessPrivileges {
+                no_new_privs: true,
+                ..non_root(false)
+            },
         ] {
-            assert_eq!(resolve_in(257, instance, privileges, &exec), today);
+            assert_eq!(resolve_in(257, system(), privileges, &exec), today);
         }
 
         // Without the action, every context gives the same options
@@ -2647,6 +2639,80 @@ mod tests {
                     resolve_in(major, system(), ProcessPrivileges::ROOT, &[])
                 );
             }
+        }
+    }
+
+    #[test]
+    fn resolve_exec_granting_privileges_user_instance() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let resolve_in =
+            |instance, privileges, hardening_opts: &HardeningOptions, actions: &[ProgramAction]| {
+                let opts = build_options(&OptionContext {
+                    systemd_version: &SystemdVersion::new(257, 0),
+                    kernel_version: &KernelVersion::new(6, 4, 0),
+                    sysctl_state: &sysctl::State::all(),
+                    instance_kind: &instance,
+                    container: false,
+                    privileges: &privileges,
+                    root: tempfile::tempdir().unwrap().path(),
+                    hardening_opts,
+                });
+                resolve(&opts, actions, Path::new("/"), hardening_opts)
+            };
+        let system = || systemd::InstanceKind::System;
+        let user = || systemd::InstanceKind::User;
+        let root = || ProcessPrivileges::ROOT;
+        let non_root = |no_new_privs| ProcessPrivileges {
+            root: false,
+            no_new_privs,
+            ambient_sys_ptrace: false,
+        };
+        let strict = HardeningOptions::strict();
+        let exec = [ProgramAction::ExecGrantingPrivileges];
+
+        // Only the options enforced on the control group, whatever the privileges of the process
+        for privileges in [root(), non_root(false)] {
+            let names: Vec<_> = resolve_in(user(), privileges, &strict, &exec)
+                .iter()
+                .map(|opt| opt.name)
+                .collect();
+            assert_eq!(names, ["SocketBindDeny", "IPAddressDeny"]);
+        }
+
+        // Flag already set
+        assert_eq!(
+            resolve_in(user(), non_root(true), &strict, &exec),
+            resolve_in(user(), non_root(true), &strict, &[])
+        );
+
+        // No flag or user namespace in the system instance
+        assert_eq!(
+            resolve_in(system(), root(), &strict, &exec),
+            resolve_in(system(), root(), &strict, &[])
+        );
+
+        // Path options updated for other actions
+        for (name, action) in [
+            (
+                "ReadOnlyPaths",
+                ProgramAction::Write("/var/lib/data".into()),
+            ),
+            (
+                "InaccessiblePaths",
+                ProgramAction::Write("/var/lib/data".into()),
+            ),
+            ("NoExecPaths", ProgramAction::Exec("/usr/bin/true".into())),
+        ] {
+            let hardening_opts = HardeningOptions {
+                systemd_options: Some(vec![name.to_owned()]),
+                ..HardeningOptions::strict()
+            };
+            let actions = [action];
+            assert_eq!(
+                resolve_in(user(), root(), &hardening_opts, &actions),
+                resolve_in(system(), root(), &hardening_opts, &actions)
+            );
         }
     }
 

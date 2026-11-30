@@ -246,9 +246,6 @@ pub(crate) struct OptionValueDescription {
 /// The effects a systemd option has if enabled
 #[derive(Debug, Clone)]
 pub(crate) enum OptionEffect {
-    /// Option has no modeled effect (it will be unconditionally enabled)
-    #[expect(dead_code)]
-    None,
     /// Option has several mutually exclusive possible values
     Simple(OptionValueEffect),
     /// Option has several possible values, that can be combined to stack effects
@@ -998,12 +995,52 @@ impl OptionContext<'_> {
     }
 }
 
+/// Add the denial of execs granting privileges to an effect
+fn deny_exec_granting_privileges(effect: OptionValueEffect) -> OptionValueEffect {
+    let mut effects = match effect {
+        OptionValueEffect::Multiple(effects) => effects,
+        effect => vec![effect],
+    };
+    effects.push(OptionValueEffect::DenyAction(
+        DeniableAction::ExecGrantingPrivileges,
+    ));
+    OptionValueEffect::Multiple(effects)
+}
+
 pub(crate) fn build_options(ctx: &OptionContext<'_>) -> Vec<OptionDescription> {
     // Build options from the static registry
     let options: Vec<OptionDescription> = OPTION_SPECS
         .iter()
         .filter(|spec| spec.enabled_if(ctx))
-        .map(|spec| spec.build(ctx))
+        .map(|spec| {
+            let mut desc = spec.build(ctx);
+            // A user manager applies options not enforced on the control group under `no_new_privs` or in a user
+            // namespace, both voiding the privileges an exec grants
+            if !ctx.is_system_instance()
+                && !ctx.privileges.no_new_privs
+                && !spec.enforced_on_cgroup()
+            {
+                desc.possible_values = desc
+                    .possible_values
+                    .into_iter()
+                    .map(|value| OptionValueDescription {
+                        desc: match value.desc {
+                            OptionEffect::Simple(effect) => {
+                                OptionEffect::Simple(deny_exec_granting_privileges(effect))
+                            }
+                            OptionEffect::Cumulative(effects) => OptionEffect::Cumulative(
+                                effects
+                                    .into_iter()
+                                    .map(deny_exec_granting_privileges)
+                                    .collect(),
+                            ),
+                        },
+                        ..value
+                    })
+                    .collect();
+            }
+            desc
+        })
         .filter(|desc| {
             ctx.hardening_opts
                 .systemd_options

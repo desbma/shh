@@ -25,8 +25,8 @@ use crate::{
             OptionValueDescription, OptionValueEffect, OptionWithValue, PROTECT_HOME_PATHS,
             PROTECT_SYSTEM_FULL_PATH, PROTECT_SYSTEM_PATHS, PathDescription, PathMount,
             SYSCALL_CLASSES, SetSpecifier, action_path_exception, common_ancestor,
-            creates_entry_holding_exception, path_merge::drop_descendant_paths,
-            protect_read_only_paths,
+            creates_entry_holding_exception, deny_exec_granting_privileges,
+            path_merge::drop_descendant_paths, protect_read_only_paths,
         },
     },
 };
@@ -53,8 +53,8 @@ fn cap_sys_time_effects() -> Vec<OptionValueEffect> {
 /// Syscalls systemd 255 and later need to apply a syscall filter without setting `no_new_privs`
 const CAPABILITY_SYSCALLS: [&str; 3] = ["capget", "capset", "prctl"];
 
-/// Add the denial of execs granting privileges to the effect of a seccomp-based option value when systemd sets
-/// `no_new_privs` for it
+/// Add the denial of execs granting privileges to the effect of a seccomp-based option value when the system manager
+/// sets `no_new_privs` for it
 fn seccomp_effect(ctx: &OptionContext<'_>, effect: OptionValueEffect) -> OptionValueEffect {
     let privileges = ctx.privileges;
     let denies_capability_syscalls = effect.iter().any(|e| {
@@ -71,14 +71,7 @@ fn seccomp_effect(ctx: &OptionContext<'_>, effect: OptionValueEffect) -> OptionV
     {
         return effect;
     }
-    let mut effects = match effect {
-        OptionValueEffect::Multiple(effects) => effects,
-        effect => vec![effect],
-    };
-    effects.push(OptionValueEffect::DenyAction(
-        DeniableAction::ExecGrantingPrivileges,
-    ));
-    OptionValueEffect::Multiple(effects)
+    deny_exec_granting_privileges(effect)
 }
 
 /// Systemd option specification
@@ -90,6 +83,11 @@ pub(crate) trait OptionSpec: Sync {
     fn enabled_if(&self, _ctx: &OptionContext<'_>) -> bool {
         // Default to always enabled
         true
+    }
+
+    /// Returns true if systemd enforces this option on the control group of the service
+    fn enforced_on_cgroup(&self) -> bool {
+        false
     }
 }
 
@@ -635,6 +633,8 @@ impl OptionUpdater for ReadOnlyPaths {
                     },
                 ]
             }
+            // Denied by the replacement options as well
+            OptionValueEffect::DenyAction(DeniableAction::ExecGrantingPrivileges) => Vec::new(),
             OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace) => {
                 vec![OptionWithValue {
                     name: "PrivateMounts",
@@ -859,6 +859,8 @@ impl OptionUpdater for InaccessiblePaths {
                 }
                 new_opts
             }
+            // Denied by the replacement options as well
+            OptionValueEffect::DenyAction(DeniableAction::ExecGrantingPrivileges) => Vec::new(),
             OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace) => {
                 vec![OptionWithValue {
                     name: "PrivateMounts",
@@ -975,6 +977,8 @@ impl OptionUpdater for NoExecPaths {
                     },
                 ]
             }
+            // Denied by the replacement options as well
+            OptionValueEffect::DenyAction(DeniableAction::ExecGrantingPrivileges) => Vec::new(),
             OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace) => {
                 vec![OptionWithValue {
                     name: "PrivateMounts",
@@ -1079,6 +1083,10 @@ const BIND_RULE_PROTOCOLS: [(SocketType, &str); 2] =
     [(SocketType::Stream, "tcp"), (SocketType::Datagram, "udp")];
 
 impl OptionSpec for SocketBindDeny {
+    fn enforced_on_cgroup(&self) -> bool {
+        true
+    }
+
     fn build(&'static self, ctx: &OptionContext<'_>) -> OptionDescription {
         let deny_binds: Vec<_> = BIND_RULE_FAMILIES
             .into_iter()
@@ -1196,6 +1204,10 @@ struct IpAddressDeny;
 impl OptionSpec for IpAddressDeny {
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
         ctx.hardening_opts.network_firewalling
+    }
+
+    fn enforced_on_cgroup(&self) -> bool {
+        true
     }
 
     fn build(&'static self, _ctx: &OptionContext<'_>) -> OptionDescription {

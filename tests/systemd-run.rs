@@ -3021,4 +3021,31 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
             systemd_run(&cmd, &sd_opts, false);
         }
     }
+
+    #[test]
+    fn systemd_run_set_id_helper_user_instance() {
+        // Programs gaining privileges from a set-user-ID bit, a file capability and a set-group-ID bit, in a unit of
+        // the test user's manager
+        let user = env::var("TEST_USER").unwrap();
+        let dir = shared_tempdir();
+        let secret = dir.path().join("secret");
+        fs::write(&secret, "secret").unwrap();
+        fs::set_permissions(&secret, Permissions::from_mode(0o600)).unwrap();
+        let cat_suid = dir.path().join("cat-suid");
+        fs::copy("/usr/bin/cat", &cat_suid).unwrap();
+        fs::set_permissions(&cat_suid, Permissions::from_mode(0o4755)).unwrap();
+        let cat_fcap = dir.path().join("cat-fcap");
+        fs::copy("/usr/bin/cat", &cat_fcap).unwrap();
+        Command::new("setcap")
+            .arg("cap_dac_read_search+ep")
+            .arg(&cat_fcap)
+            .unwrap();
+        for cmd in [
+            vec![cat_suid.to_str().unwrap(), secret.to_str().unwrap()],
+            vec![cat_fcap.to_str().unwrap(), secret.to_str().unwrap()],
+            vec!["/usr/sbin/unix_chkpwd", &user, "chkexpiry"],
+        ] {
+            profile_and_run(&cmd, true);
+        }
+    }
 }
