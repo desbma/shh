@@ -25,8 +25,8 @@ use crate::{
             OptionValueDescription, OptionValueEffect, OptionWithValue, PROTECT_HOME_PATHS,
             PROTECT_SYSTEM_FULL_PATH, PROTECT_SYSTEM_PATHS, PathDescription, PathMount,
             SYSCALL_CLASSES, SetSpecifier, action_path_exception, common_ancestor,
-            creates_entry_holding_exception, deny_exec_granting_privileges,
-            path_merge::drop_descendant_paths, protect_read_only_paths,
+            creates_entry_holding_exception, deny_actions, path_merge::drop_descendant_paths,
+            protect_read_only_paths,
         },
     },
 };
@@ -71,7 +71,7 @@ fn seccomp_effect(ctx: &OptionContext<'_>, effect: OptionValueEffect) -> OptionV
     {
         return effect;
     }
-    deny_exec_granting_privileges(effect)
+    deny_actions(effect, &[DeniableAction::ExecGrantingPrivileges])
 }
 
 /// Systemd option specification
@@ -89,12 +89,21 @@ pub(crate) trait OptionSpec: Sync {
     fn enforced_on_cgroup(&self) -> bool {
         false
     }
+
+    /// Returns true if a user manager applies this option in a user namespace mapping only the user's UID
+    fn implies_user_namespace(&self) -> bool {
+        false
+    }
 }
 
 // https://www.freedesktop.org/software/systemd/man/systemd.exec.html#ProtectSystem=
 struct ProtectSystem;
 
 impl OptionSpec for ProtectSystem {
+    fn implies_user_namespace(&self) -> bool {
+        true
+    }
+
     fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
         let yes_paths = PROTECT_SYSTEM_PATHS.map(|p| ctx.mount_path(p));
         // A path below another one gets no mount of its own
@@ -149,6 +158,10 @@ impl OptionSpec for ProtectSystem {
 struct ProtectHome;
 
 impl OptionSpec for ProtectHome {
+    fn implies_user_namespace(&self) -> bool {
+        true
+    }
+
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
         ctx.can_use_namespaces()
     }
@@ -206,6 +219,10 @@ impl OptionSpec for ProtectHome {
 struct PrivateTmp;
 
 impl OptionSpec for PrivateTmp {
+    fn implies_user_namespace(&self) -> bool {
+        true
+    }
+
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
         ctx.can_use_namespaces()
     }
@@ -257,6 +274,10 @@ impl OptionSpec for PrivateTmp {
 struct PrivateDevices;
 
 impl OptionSpec for PrivateDevices {
+    fn implies_user_namespace(&self) -> bool {
+        true
+    }
+
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
         ctx.can_use_namespaces()
     }
@@ -294,6 +315,10 @@ impl OptionSpec for PrivateDevices {
 struct PrivateMounts;
 
 impl OptionSpec for PrivateMounts {
+    fn implies_user_namespace(&self) -> bool {
+        true
+    }
+
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
         ctx.can_use_namespaces()
     }
@@ -310,6 +335,10 @@ impl OptionSpec for PrivateMounts {
 struct ProtectKernelTunables;
 
 impl OptionSpec for ProtectKernelTunables {
+    fn implies_user_namespace(&self) -> bool {
+        true
+    }
+
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
         ctx.can_use_namespaces()
     }
@@ -354,6 +383,10 @@ impl OptionSpec for ProtectKernelTunables {
 struct ProtectKernelModules;
 
 impl OptionSpec for ProtectKernelModules {
+    fn implies_user_namespace(&self) -> bool {
+        true
+    }
+
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
         ctx.can_use_namespaces()
     }
@@ -376,6 +409,10 @@ impl OptionSpec for ProtectKernelModules {
 struct ProtectKernelLogs;
 
 impl OptionSpec for ProtectKernelLogs {
+    fn implies_user_namespace(&self) -> bool {
+        true
+    }
+
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
         ctx.can_use_namespaces()
     }
@@ -506,6 +543,10 @@ impl OptionSpec for RestrictRealtime {
 struct ProtectClock;
 
 impl OptionSpec for ProtectClock {
+    fn implies_user_namespace(&self) -> bool {
+        true
+    }
+
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
         ctx.can_use_namespaces()
     }
@@ -556,6 +597,10 @@ impl OptionSpec for SystemCallArchitectures {
 struct ReadOnlyPaths;
 
 impl OptionSpec for ReadOnlyPaths {
+    fn implies_user_namespace(&self) -> bool {
+        true
+    }
+
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
         ctx.can_use_namespaces() && ctx.hardening_opts.filesystem_whitelisting
     }
@@ -634,7 +679,9 @@ impl OptionUpdater for ReadOnlyPaths {
                 ]
             }
             // Denied by the replacement options as well
-            OptionValueEffect::DenyAction(DeniableAction::ExecGrantingPrivileges) => Vec::new(),
+            OptionValueEffect::DenyAction(
+                DeniableAction::ExecGrantingPrivileges | DeniableAction::JoinUserNamespace,
+            ) => Vec::new(),
             OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace) => {
                 vec![OptionWithValue {
                     name: "PrivateMounts",
@@ -655,6 +702,10 @@ impl OptionUpdater for ReadOnlyPaths {
 struct InaccessiblePaths;
 
 impl OptionSpec for InaccessiblePaths {
+    fn implies_user_namespace(&self) -> bool {
+        true
+    }
+
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
         ctx.can_use_namespaces() && ctx.hardening_opts.filesystem_whitelisting
     }
@@ -860,7 +911,9 @@ impl OptionUpdater for InaccessiblePaths {
                 new_opts
             }
             // Denied by the replacement options as well
-            OptionValueEffect::DenyAction(DeniableAction::ExecGrantingPrivileges) => Vec::new(),
+            OptionValueEffect::DenyAction(
+                DeniableAction::ExecGrantingPrivileges | DeniableAction::JoinUserNamespace,
+            ) => Vec::new(),
             OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace) => {
                 vec![OptionWithValue {
                     name: "PrivateMounts",
@@ -898,6 +951,10 @@ impl OptionUpdater for InaccessiblePaths {
 struct NoExecPaths;
 
 impl OptionSpec for NoExecPaths {
+    fn implies_user_namespace(&self) -> bool {
+        true
+    }
+
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
         ctx.can_use_namespaces() && ctx.hardening_opts.filesystem_whitelisting
     }
@@ -978,7 +1035,9 @@ impl OptionUpdater for NoExecPaths {
                 ]
             }
             // Denied by the replacement options as well
-            OptionValueEffect::DenyAction(DeniableAction::ExecGrantingPrivileges) => Vec::new(),
+            OptionValueEffect::DenyAction(
+                DeniableAction::ExecGrantingPrivileges | DeniableAction::JoinUserNamespace,
+            ) => Vec::new(),
             OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace) => {
                 vec![OptionWithValue {
                     name: "PrivateMounts",
@@ -1042,6 +1101,10 @@ impl OptionSpec for RestrictAddressFamilies {
 struct PrivateNetwork;
 
 impl OptionSpec for PrivateNetwork {
+    fn implies_user_namespace(&self) -> bool {
+        true
+    }
+
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
         // May break a service using a socket file descriptor passed from another process: rare, but possible,
         // so only in aggressive mode

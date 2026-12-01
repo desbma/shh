@@ -2708,6 +2708,51 @@ mod tests {
     }
 
     #[test]
+    fn resolve_user_namespace_join() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let strict = HardeningOptions::strict();
+        let resolve_in = |instance, privileges, actions: &[ProgramAction]| {
+            let opts = build_test_options(257, &instance, &privileges, &strict);
+            resolve(&opts, actions, Path::new("/"), &strict)
+        };
+        let join = [ProgramAction::JoinUserNamespace];
+
+        // No user namespace in the system instance
+        let system = || systemd::InstanceKind::System;
+        assert_eq!(
+            resolve_in(system(), ProcessPrivileges::ROOT, &join),
+            resolve_in(system(), ProcessPrivileges::ROOT, &[])
+        );
+
+        // Only the options a user manager applies without the user namespace, whatever `no_new_privs`
+        for no_new_privs in [false, true] {
+            let privileges = ProcessPrivileges {
+                root: false,
+                no_new_privs,
+                ambient_sys_ptrace: false,
+            };
+            let names: Vec<_> = resolve_in(systemd::InstanceKind::User, privileges, &join)
+                .iter()
+                .map(|opt| opt.name)
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    "LockPersonality",
+                    "RestrictRealtime",
+                    "MemoryDenyWriteExecute",
+                    "SystemCallArchitectures",
+                    "RestrictAddressFamilies",
+                    "SocketBindDeny",
+                    "IPAddressDeny",
+                    "SystemCallFilter",
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn build_options_capability_bounding_set_system_instance_only() {
         let _ = simple_logger::SimpleLogger::new().init();
 

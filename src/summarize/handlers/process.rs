@@ -23,7 +23,7 @@ use nix::{
 use super::{
     ExtractArg as _, HandlerError, PathHandler, SyscallHandler,
     fd_fs::fd_path,
-    integer_arg, path_arg, pidfd_pid,
+    fd_label, integer_arg, path_arg, pidfd_pid,
     walk::{resolve_path, traverse_path},
 };
 use crate::{
@@ -168,6 +168,41 @@ impl SyscallHandler for UnshareHandler {
         // Unsharing the mount or user namespace also unshares the root and working directories
         if flags.is_any_flag_set(&["CLONE_FS", "CLONE_NEWNS", "CLONE_NEWUSER"]) {
             state.dirs.split(sc.pid);
+        }
+        Ok(())
+    }
+}
+
+/// Descriptor metadata labels of the namespace types other than user
+const OTHER_NAMESPACE_LABELS: [&[u8]; 7] =
+    [b"cgroup", b"ipc", b"mnt", b"net", b"pid", b"time", b"uts"];
+
+/// Handler for setns syscall
+pub(crate) struct SetnsHandler {
+    pub fd: usize,
+    pub nstype: usize,
+}
+
+impl SyscallHandler for SetnsHandler {
+    fn handle(
+        &self,
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        _state: &mut ProgramState,
+    ) -> Result<(), HandlerError> {
+        if !sc.is_successful() {
+            return Ok(());
+        }
+        let fd = self.fd.extract(sc)?;
+        let nstype = integer_arg(self.nstype.extract(sc)?)?;
+        // Without a type, the namespace has the type of the descriptor, unknown for a namespace pinned at a path
+        if nstype.is_flag_set("CLONE_NEWUSER")
+            || (nstype.value() == Some(0)
+                && fd
+                    .metadata()
+                    .is_none_or(|m| !OTHER_NAMESPACE_LABELS.contains(&fd_label(m))))
+        {
+            actions.push(ProgramAction::JoinUserNamespace);
         }
         Ok(())
     }
@@ -472,8 +507,8 @@ mod tests {
         summarize::{
             MAX_HELD_ITEMS,
             handlers::tests::{
-                actions, binary_or_flags, buf_expr, call_item, fd_expr, int_literal, item_actions,
-                make_failed_syscall, make_syscall, named_symbol, summarize_syscall,
+                actions, binary_or_flags, buf_expr, call_item, dispatch, fd_expr, int_literal,
+                item_actions, make_failed_syscall, make_syscall, named_symbol, summarize_syscall,
             },
             program_state,
             syscall_map::SYSCALL_MAP,
@@ -1074,6 +1109,55 @@ x86_Thread_features_locked:
                 ]
             );
         }
+    }
+
+    #[test]
+    fn setns_user_namespace_join() {
+        let fd =
+            |metadata: Option<&str>| metadata.map_or_else(|| int_literal(3), |m| fd_expr(3, m));
+        for (metadata, nstype, joins) in [
+            (Some("pid:781"), named_symbol("CLONE_NEWUSER"), true),
+            (
+                Some("pid:781"),
+                binary_or_flags(&["CLONE_NEWUSER", "CLONE_NEWNS"]),
+                true,
+            ),
+            (Some("user:[4026532281]"), int_literal(0), true),
+            (
+                Some("user:[4026532281]"),
+                named_symbol("CLONE_NEWUSER"),
+                true,
+            ),
+            (Some("/run/userns/pinned"), int_literal(0), true),
+            (None, int_literal(0), true),
+            (Some("net:[4026531840]"), int_literal(0), false),
+            (Some("cgroup:[4026531840]"), int_literal(0), false),
+            (Some("ipc:[4026531840]"), int_literal(0), false),
+            (Some("mnt:[4026531840]"), int_literal(0), false),
+            (Some("pid:[4026531840]"), int_literal(0), false),
+            (Some("time:[4026531840]"), int_literal(0), false),
+            (Some("uts:[4026531840]"), int_literal(0), false),
+            (
+                Some("/run/netns/corpus"),
+                named_symbol("CLONE_NEWNET"),
+                false,
+            ),
+            (Some("pid:781"), named_symbol("CLONE_NEWNET"), false),
+        ] {
+            let sc = make_syscall("setns", vec![fd(metadata), nstype], 0);
+            let expected = joins.then_some(ProgramAction::JoinUserNamespace);
+            assert_eq!(actions([sc]), expected.as_slice());
+        }
+
+        // Called directly, the summarizer dropping a failed call before its handler
+        let sc = make_failed_syscall(
+            "setns",
+            vec![fd(Some("pid:781")), named_symbol("CLONE_NEWUSER")],
+            "EINVAL",
+        );
+        let mut actions = vec![];
+        dispatch(&sc, &mut actions, &mut program_state());
+        assert!(actions.is_empty());
     }
 
     #[test]

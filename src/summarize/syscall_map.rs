@@ -8,9 +8,9 @@ use super::{
         HugePageHandler, IoctlHandler, KillHandler, LinkHandler, MknodHandler, MmapHandler,
         MountAttrHandler, MountHandler, MoveMountHandler, NetworkHandler, OpenHandler, PathHandler,
         PidfdSendSignalHandler, PivotRootHandler, QuotactlHandler, RemoveHandler, RenameHandler,
-        SetSchedulerHandler, SetsockoptHandler, ShmAtHandler, ShmCtlHandler, SockaddrArg,
-        SocketHandler, SpawnHandler, StatFdHandler, SyscallHandler, TimerHandler, UnshareHandler,
-        write_path_action,
+        SetSchedulerHandler, SetnsHandler, SetsockoptHandler, ShmAtHandler, ShmCtlHandler,
+        SockaddrArg, SocketHandler, SpawnHandler, StatFdHandler, SyscallHandler, TimerHandler,
+        UnshareHandler, write_path_action,
     },
 };
 
@@ -311,6 +311,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
     "sendmmsg" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::MmsgHdrs(1) },
     "sendmsg" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::MsgHdr(1) },
     "sendto" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::Sockaddr(4) },
+    "setns" => &SetnsHandler { fd: 0, nstype: 1 },
     "setsockopt" => &SetsockoptHandler {
         fd: 0,
         level: 1,

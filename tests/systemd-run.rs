@@ -3081,4 +3081,43 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
             profile_and_run(&cmd, true);
         }
     }
+
+    #[test]
+    fn systemd_run_user_namespace_join_user_instance() {
+        // Join, by pidfd and by `/proc/PID/ns/user`, the user namespace of a process of another unit of the test
+        // user's manager
+        const HOLDER_UNIT: &str = "shh-test-userns-holder";
+        let machine = format!("{}@.host", env::var("TEST_USER").unwrap());
+        let user_cmd = |program| {
+            let mut cmd = Command::new(program);
+            cmd.args(["--user", "-M", &machine]);
+            cmd
+        };
+        // Wait for sleep to exec inside the holder's user namespace
+        user_cmd("systemd-run")
+            .args(["--unit", HOLDER_UNIT, "--service-type=exec"])
+            .args(["-p", "PrivateUsers=true", "sleep", "infinity"])
+            .unwrap();
+        let show = user_cmd("systemctl")
+            .args(["show", "-P", "MainPID", HOLDER_UNIT])
+            .unwrap();
+        let pid = str::from_utf8(&show.stdout).unwrap().trim_end().to_owned();
+        let script =
+            "import os, sys; os.setns(os.open(f'/proc/{sys.argv[1]}/ns/user', os.O_RDONLY), 0)";
+        for cmd in [
+            [
+                "nsenter",
+                "-U",
+                "--preserve-credentials",
+                "-t",
+                &pid,
+                "true",
+            ]
+            .as_slice(),
+            &["python3", "-c", script, &pid],
+        ] {
+            profile_and_run(cmd, true);
+        }
+        user_cmd("systemctl").args(["stop", HOLDER_UNIT]).unwrap();
+    }
 }

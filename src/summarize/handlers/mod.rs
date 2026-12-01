@@ -102,7 +102,7 @@ pub(crate) use path::{
 };
 pub(crate) use process::{
     ChdirHandler, ExecHandler, KillHandler, PidfdSendSignalHandler, PivotRootHandler,
-    SetSchedulerHandler, SpawnHandler, UnshareHandler,
+    SetSchedulerHandler, SetnsHandler, SpawnHandler, UnshareHandler,
 };
 pub(crate) use sockaddr::{NetworkHandler, SockaddrArg};
 pub(crate) use socket::{DupHandler, DupQualifier, SetsockoptHandler, SocketHandler};

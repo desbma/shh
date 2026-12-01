@@ -35,6 +35,8 @@ pub(crate) enum ProgramAction {
     HostMountNamespace,
     /// Request memory backed by huge pages
     HugePageMemoryMapping,
+    /// Join a user namespace, or a namespace of unknown type
+    JoinUserNamespace,
     /// Send signal to other process ("other" being defined as requiring `CAP_KILL`)
     KillOther,
     /// Lock memory mapping

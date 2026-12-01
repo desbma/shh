@@ -457,6 +457,7 @@ pub(crate) enum DeniableAction {
     ExecGrantingPrivileges,
     HostMountNamespace,
     HugePageMemoryMapping,
+    JoinUserNamespace,
     KillOther,
     LockMemoryMapping,
     MakeMemoryExecutable,
@@ -492,6 +493,7 @@ impl DeniableAction {
             Self::HugePageMemoryMapping => {
                 matches!(action, ProgramAction::HugePageMemoryMapping)
             }
+            Self::JoinUserNamespace => matches!(action, ProgramAction::JoinUserNamespace),
             Self::KillOther => matches!(action, ProgramAction::KillOther),
             Self::LockMemoryMapping => matches!(action, ProgramAction::LockMemoryMapping),
             Self::MakeMemoryExecutable => matches!(action, ProgramAction::MakeMemoryExecutable),
@@ -990,15 +992,13 @@ impl OptionContext<'_> {
     }
 }
 
-/// Add the denial of execs granting privileges to an effect
-fn deny_exec_granting_privileges(effect: OptionValueEffect) -> OptionValueEffect {
+/// Add action denials to an effect
+fn deny_actions(effect: OptionValueEffect, denied: &[DeniableAction]) -> OptionValueEffect {
     let mut effects = match effect {
         OptionValueEffect::Multiple(effects) => effects,
         effect => vec![effect],
     };
-    effects.push(OptionValueEffect::DenyAction(
-        DeniableAction::ExecGrantingPrivileges,
-    ));
+    effects.extend(denied.iter().cloned().map(OptionValueEffect::DenyAction));
     OptionValueEffect::Multiple(effects)
 }
 
@@ -1009,24 +1009,32 @@ pub(crate) fn build_options(ctx: &OptionContext<'_>) -> Vec<OptionDescription> {
         .filter(|spec| spec.enabled_if(ctx))
         .map(|spec| {
             let mut desc = spec.build(ctx);
-            // A user manager applies options not enforced on the control group under `no_new_privs` or in a user
-            // namespace, both voiding the privileges an exec grants
-            if !ctx.is_system_instance()
-                && !ctx.privileges.no_new_privs
-                && !spec.enforced_on_cgroup()
-            {
+            let mut denied = Vec::new();
+            if !ctx.is_system_instance() {
+                // A user manager applies options not enforced on the control group under `no_new_privs` or in a user
+                // namespace, both voiding the privileges an exec grants
+                if !ctx.privileges.no_new_privs && !spec.enforced_on_cgroup() {
+                    denied.push(DeniableAction::ExecGrantingPrivileges);
+                }
+                // From the user namespace a user manager sets up for these options, joining a user namespace of a
+                // process outside it fails with EPERM, or with EACCES when opening its `/proc` entry
+                if spec.implies_user_namespace() {
+                    denied.push(DeniableAction::JoinUserNamespace);
+                }
+            }
+            if !denied.is_empty() {
                 desc.possible_values = desc
                     .possible_values
                     .into_iter()
                     .map(|value| OptionValueDescription {
                         desc: match value.desc {
                             OptionEffect::Simple(effect) => {
-                                OptionEffect::Simple(deny_exec_granting_privileges(effect))
+                                OptionEffect::Simple(deny_actions(effect, &denied))
                             }
                             OptionEffect::Cumulative(effects) => OptionEffect::Cumulative(
                                 effects
                                     .into_iter()
-                                    .map(deny_exec_granting_privileges)
+                                    .map(|effect| deny_actions(effect, &denied))
                                     .collect(),
                             ),
                         },
