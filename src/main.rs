@@ -135,7 +135,6 @@ fn main() -> anyhow::Result<()> {
         cl::Action::Run {
             mut command,
             instance,
-            container,
             hardening_opts,
             profile_data_path,
             strace_log_path,
@@ -228,7 +227,6 @@ fn main() -> anyhow::Result<()> {
                     kernel_version: &kernel_version,
                     sysctl_state: &sysctl_state,
                     instance_kind: &instance.instance,
-                    container,
                     privileges: &process_privileges()?,
                     root: Path::new("/"),
                     hardening_opts: &hardening_opts,
@@ -242,7 +240,6 @@ fn main() -> anyhow::Result<()> {
         }
         cl::Action::MergeProfileData {
             instance,
-            container,
             hardening_opts,
             paths,
         } => {
@@ -256,7 +253,6 @@ fn main() -> anyhow::Result<()> {
                 kernel_version: &kernel_version,
                 sysctl_state: &sysctl::State::fetch()?,
                 instance_kind: &instance.instance,
-                container,
                 privileges: &process_privileges()?,
                 root: Path::new("/"),
                 hardening_opts: &hardening_opts,
@@ -406,7 +402,6 @@ fn main() -> anyhow::Result<()> {
                 kernel_version: &kernel_version,
                 sysctl_state: &sysctl::State::all(),
                 instance_kind: &systemd::InstanceKind::System,
-                container: false,
                 privileges: &systemd::ProcessPrivileges::ROOT,
                 root: Path::new("/"),
                 hardening_opts: &cl::HardeningOptions::strict(),

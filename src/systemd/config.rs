@@ -100,11 +100,6 @@ impl UnitConfig {
                 vals
             })
     }
-
-    /// Check whether a section is present
-    pub(crate) fn has_section(&self, name: &str) -> bool {
-        self.0.iter().any(|s| s.name == name)
-    }
 }
 
 #[cfg(test)]
@@ -170,8 +165,6 @@ VAR=`cd /usr/bin/..; /usr/bin/galera_recovery`; [ $? -eq 0 ] \
             config.values("Service", "ExecStart"),
             vec!["/bin/c", "/bin/e"]
         );
-        assert!(config.has_section("X-Container"));
-        assert!(!config.has_section("Container"));
     }
 
     #[test]

@@ -251,7 +251,6 @@ mod tests {
                 kernel_version: &kernel_version,
                 sysctl_state: &sysctl,
                 instance_kind: &systemd::InstanceKind::System,
-                container: false,
                 privileges: &ProcessPrivileges::ROOT,
                 root,
                 hardening_opts: &hardening_opts,
@@ -287,7 +286,6 @@ mod tests {
             kernel_version: &KernelVersion::new(6, 4, 0),
             sysctl_state: &sysctl::State::all(),
             instance_kind,
-            container: false,
             privileges,
             root: tempfile::tempdir().unwrap().path(),
             hardening_opts,
@@ -2728,6 +2726,59 @@ mod tests {
             ["CapabilityBoundingSet"]
         );
         assert!(names_in(systemd::InstanceKind::User).is_empty());
+    }
+
+    #[test]
+    fn build_options_unprivileged_user_namespaces() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let names = [
+            "ProtectHome",
+            "PrivateTmp",
+            "PrivateDevices",
+            "PrivateMounts",
+            "ProtectKernelTunables",
+            "ProtectKernelModules",
+            "ProtectKernelLogs",
+            "ProtectClock",
+            "ReadOnlyPaths",
+            "InaccessiblePaths",
+            "NoExecPaths",
+            "PrivateNetwork",
+        ];
+        let hardening_opts = HardeningOptions {
+            systemd_options: Some(names.iter().map(|n| (*n).to_owned()).collect()),
+            ..HardeningOptions::strict()
+        };
+        let names_in = |instance_kind, sysctl_state| {
+            build_options(&OptionContext {
+                systemd_version: &SystemdVersion::new(257, 0),
+                kernel_version: &KernelVersion::new(6, 4, 0),
+                sysctl_state: &sysctl_state,
+                instance_kind: &instance_kind,
+                privileges: &ProcessPrivileges::ROOT,
+                root: tempfile::tempdir().unwrap().path(),
+                hardening_opts: &hardening_opts,
+            })
+            .iter()
+            .map(|opt| opt.name)
+            .collect::<Vec<_>>()
+        };
+        for (instance_kind, sysctl_state, expected) in [
+            (
+                systemd::InstanceKind::System,
+                sysctl::State::none(),
+                names.as_slice(),
+            ),
+            (
+                systemd::InstanceKind::User,
+                sysctl::State::all(),
+                names.as_slice(),
+            ),
+            (systemd::InstanceKind::User, sysctl::State::none(), &[]),
+        ] {
+            assert_eq!(names_in(instance_kind, sysctl_state), expected);
+        }
     }
 
     #[test]

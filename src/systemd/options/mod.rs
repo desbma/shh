@@ -953,7 +953,6 @@ pub(crate) struct OptionContext<'a> {
     pub kernel_version: &'a KernelVersion,
     pub sysctl_state: &'a sysctl::State,
     pub instance_kind: &'a systemd::InstanceKind,
-    pub container: bool,
     pub privileges: &'a ProcessPrivileges,
     /// Root directory the paths options mount are resolved in
     pub root: &'a Path,
@@ -967,10 +966,6 @@ impl OptionContext<'_> {
 
     fn can_use_namespaces(&self) -> bool {
         self.is_system_instance() || self.sysctl_state.kernel_unprivileged_userns_clone
-    }
-
-    fn container_unit(&self) -> bool {
-        self.container
     }
 
     fn systemd_min_version(&self, major: u16, minor: u16) -> bool {

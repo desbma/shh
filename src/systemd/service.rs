@@ -188,10 +188,6 @@ impl Service {
         let current_config = self
             .read_config()
             .context("Failed to read service config")?;
-        let is_container = current_config.has_section("Container");
-        if is_container {
-            log::info!("Detected unit generated from .container template");
-        }
 
         // Write new fragment
         #[expect(clippy::unwrap_used)] // fragment_path guarantees by construction we have a parent
@@ -302,8 +298,6 @@ impl Service {
             .to_cmd_args()
             .into_iter()
             .chain(hardening_opts.to_cmd_args())
-            .chain(is_container.then(|| "-c".to_owned()))
-            .collect::<Vec<_>>()
             .join(" ");
 
         // Wrap ExecStartXxx directives
