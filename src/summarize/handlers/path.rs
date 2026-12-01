@@ -23,18 +23,19 @@ use crate::{
 };
 
 /// Whether a path syscall acts on the target of the path's last component when it is a symlink
+#[expect(clippy::arbitrary_source_item_ordering)]
 pub(crate) enum FollowSymlink {
     Always,
-    /// Only when the path ends with a slash
-    OnTrailingSlash,
-    /// Unless the no-follow flag is set in the flags argument, and the path does not end with a slash
-    UnlessNoFollowFlag(
+    /// When the follow flag is set in the flags argument, or the path ends with a slash
+    IfFollowFlag(
         /// Index of the flags argument
         usize,
         &'static str,
     ),
-    /// When the follow flag is set in the flags argument, or the path ends with a slash
-    IfFollowFlag(
+    /// Only when the path ends with a slash
+    OnTrailingSlash,
+    /// Unless the no-follow flag is set in the flags argument, and the path does not end with a slash
+    UnlessNoFollowFlag(
         /// Index of the flags argument
         usize,
         &'static str,
@@ -257,52 +258,6 @@ impl SyscallHandler for MoveMountHandler {
     }
 }
 
-/// Split bytes on a separator not escaped by a backslash
-fn split_unescaped(bytes: &[u8], separator: u8) -> impl Iterator<Item = &[u8]> {
-    let mut escaped = false;
-    bytes.split(move |&b| {
-        let split = !escaped && b == separator;
-        escaped = !escaped && b == b'\\';
-        split
-    })
-}
-
-/// Remove the backslashes escaping bytes
-fn unescape(bytes: &[u8]) -> Vec<u8> {
-    let mut bytes = bytes.iter().copied();
-    iter::from_fn(|| match bytes.next()? {
-        b'\\' => bytes.next(),
-        b => Some(b),
-    })
-    .collect()
-}
-
-/// Get the paths a mount option value may name: itself, unescaped, and each unescaped part between unescaped colons
-fn option_value_paths(value: &[u8]) -> impl Iterator<Item = PathBuf> {
-    [value.to_vec(), unescape(value)]
-        .into_iter()
-        .chain(split_unescaped(value, b':').map(unescape))
-        .filter(|bytes| !bytes.is_empty())
-        .map(|bytes| PathBuf::from(OsString::from_vec(bytes)))
-        .unique()
-}
-
-/// Push the reads of a path a mount may look up, following symlinks, if that path exists
-fn read_existing_mount_path(path: &Path, dirs: &ProcessDirs, actions: &mut Vec<ProgramAction>) {
-    let Some(mut resolved) = resolve_path(path, None, dirs) else {
-        return;
-    };
-    let mut reads = Vec::new();
-    // An empty path designates the working directory, already resolved
-    if !path.as_os_str().is_empty() {
-        traverse_path(&mut resolved, &dirs.root, true, &mut reads);
-    }
-    if resolved.exists() {
-        actions.append(&mut reads);
-        actions.push(ProgramAction::Read(resolved));
-    }
-}
-
 /// Handler for mount syscall
 pub(crate) struct MountHandler {
     pub source: PathHandler,
@@ -444,6 +399,52 @@ impl SyscallHandler for QuotactlHandler {
             self.quota_file.handle(sc, actions, state)?;
         }
         self.device.handle(sc, actions, state)
+    }
+}
+
+/// Split bytes on a separator not escaped by a backslash
+fn split_unescaped(bytes: &[u8], separator: u8) -> impl Iterator<Item = &[u8]> {
+    let mut escaped = false;
+    bytes.split(move |&b| {
+        let split = !escaped && b == separator;
+        escaped = !escaped && b == b'\\';
+        split
+    })
+}
+
+/// Remove the backslashes escaping bytes
+fn unescape(bytes: &[u8]) -> Vec<u8> {
+    let mut bytes = bytes.iter().copied();
+    iter::from_fn(|| match bytes.next()? {
+        b'\\' => bytes.next(),
+        b => Some(b),
+    })
+    .collect()
+}
+
+/// Get the paths a mount option value may name: itself, unescaped, and each unescaped part between unescaped colons
+fn option_value_paths(value: &[u8]) -> impl Iterator<Item = PathBuf> {
+    [value.to_vec(), unescape(value)]
+        .into_iter()
+        .chain(split_unescaped(value, b':').map(unescape))
+        .filter(|bytes| !bytes.is_empty())
+        .map(|bytes| PathBuf::from(OsString::from_vec(bytes)))
+        .unique()
+}
+
+/// Push the reads of a path a mount may look up, following symlinks, if that path exists
+fn read_existing_mount_path(path: &Path, dirs: &ProcessDirs, actions: &mut Vec<ProgramAction>) {
+    let Some(mut resolved) = resolve_path(path, None, dirs) else {
+        return;
+    };
+    let mut reads = Vec::new();
+    // An empty path designates the working directory, already resolved
+    if !path.as_os_str().is_empty() {
+        traverse_path(&mut resolved, &dirs.root, true, &mut reads);
+    }
+    if resolved.exists() {
+        actions.append(&mut reads);
+        actions.push(ProgramAction::Read(resolved));
     }
 }
 

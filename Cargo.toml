@@ -94,6 +94,7 @@ unnecessary_debug_formatting = "allow"
 # below lints are from clippy::restriction
 # https://rust-lang.github.io/rust-clippy/master/index.html#/?levels=allow&groups=restriction
 allow_attributes = "warn"
+arbitrary_source_item_ordering = "warn"
 as_pointer_underscore = "warn"
 cfg_not_test = "warn"
 clone_on_ref_ptr = "warn"

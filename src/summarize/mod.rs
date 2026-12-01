@@ -1,5 +1,11 @@
 //! Summarize a program trace into higher level actions
 
+mod action;
+mod by_pid;
+mod fd;
+mod handlers;
+mod syscall_map;
+
 use std::{
     collections::{HashMap, HashSet},
     mem,
@@ -10,22 +16,15 @@ use anyhow::Context as _;
 use itertools::Itertools as _;
 use nix::libc::pid_t;
 
-use crate::strace::{IntegerExpression, ProcessEvent, Syscall, SyscallName, TraceItem};
-
-mod action;
-mod by_pid;
-mod fd;
-mod handlers;
-mod syscall_map;
-
-pub(crate) use action::{
-    ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramAction,
-    REFUSED_SYSCALL_ERRNO, SchedulingPolicy, SocketFamily, SocketType, split_last_command,
+pub(crate) use self::{
+    action::{
+        ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramAction,
+        REFUSED_SYSCALL_ERRNO, SchedulingPolicy, SocketFamily, SocketType, split_last_command,
+    },
+    handlers::{PathWalk, traverse_path_within},
 };
-use by_pid::SharedByPid;
-use fd::ProcessFdTracker;
-pub(crate) use handlers::{PathWalk, traverse_path_within};
-use syscall_map::SYSCALL_MAP;
+use self::{by_pid::SharedByPid, fd::ProcessFdTracker, syscall_map::SYSCALL_MAP};
+use crate::strace::{IntegerExpression, ProcessEvent, Syscall, SyscallName, TraceItem};
 
 /// Maximum number of items held for processes whose creation the trace has not shown yet
 const MAX_HELD_ITEMS: usize = 10_000;

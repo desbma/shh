@@ -26,17 +26,17 @@ use crate::{
     },
 };
 
-pub(crate) struct Service {
-    pub name: String,
-    pub arg: Option<String>,
-    pub instance: InstanceKind,
-}
-
 const PROFILING_FRAGMENT_NAME: &str = "profile";
 const HARDENING_FRAGMENT_NAME: &str = "harden";
 /// Command line prefix for `ExecStartXxx`= that bypasses all hardening options
 /// See <https://www.freedesktop.org/software/systemd/man/255/systemd.service.html#Command%20lines>
 const PRIVILEGED_PREFIX: &str = "+";
+
+pub(crate) struct Service {
+    pub name: String,
+    pub arg: Option<String>,
+    pub instance: InstanceKind,
+}
 
 /// Systemd "exposure level", to rate service security.
 /// The lower, the better

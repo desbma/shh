@@ -1,13 +1,16 @@
 //! Strace related code
 
-use std::{collections::HashMap, fmt, io::BufRead as _, process::Command, str};
-
 mod parser;
 mod run;
 
+use std::{collections::HashMap, fmt, io::BufRead as _, process::Command, str};
+
 use nix::libc::pid_t;
-pub(crate) use parser::{ProcessEvent, TraceItem};
-pub(crate) use run::Strace;
+
+pub(crate) use self::{
+    parser::{ProcessEvent, TraceItem},
+    run::Strace,
+};
 
 const STRACE_BIN: &str = if let Some(p) = option_env!("SHH_STRACE_BIN_PATH") {
     p
@@ -83,9 +86,6 @@ pub(crate) struct BufferExpression {
 #[cfg_attr(test, derive(serde::Serialize))]
 pub(crate) enum Expression {
     Buffer(BufferExpression),
-    MacAddress([u8; 6]),
-    Integer(IntegerExpression),
-    Struct(HashMap<String, Expression>),
     // The strace syntax can be ambiguous between array and set (ie sigset_t in sigprocmask),
     // so store both in this, and let the summary interpret
     Collection {
@@ -97,6 +97,9 @@ pub(crate) enum Expression {
     },
     // Only used for strace pseudo macro invocations, see `test_macro_addr_arg` for an example
     DestinationAddress(String),
+    Integer(IntegerExpression),
+    MacAddress([u8; 6]),
+    Struct(HashMap<String, Expression>),
 }
 
 impl Expression {
@@ -143,6 +146,7 @@ pub(crate) enum IntegerExpressionValue {
 /// Symbolic constant name
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(test, derive(serde::Serialize))]
+#[expect(clippy::arbitrary_source_item_ordering)]
 pub(crate) enum NamedSymbol {
     Unambiguous(String),
     /// Candidate names for a value several constants share
@@ -278,8 +282,8 @@ mod tests {
     }
 }
 
-#[cfg(all(feature = "nightly", test))]
-#[expect(clippy::tests_outside_test_module)]
+#[cfg(test)]
+#[cfg(feature = "nightly")]
 mod benchs {
     extern crate test;
 
@@ -321,6 +325,29 @@ mod benchs {
         "recvfrom",
         "timerfd_settime",
         "epoll_pwait",
+    ];
+
+    /// Representative integer values from strace output that fit in i64:
+    /// - small return values (0, -1, 3)
+    /// - errno-like negative values (-11, -38)
+    /// - medium values (flags, modes: 0o100644, 0x80000)
+    /// - large pointer-like values from mmap (0x7f2fce8dc000)
+    /// - `i64::MAX`
+    const INT_VALUES: [i64; 14] = [
+        0,
+        -1,
+        1,
+        3,
+        -11,
+        -38,
+        0o10_0644,
+        0x80000,
+        4096,
+        0x7fff,
+        0x0010_0000,
+        0x7f2f_ce8d_c000,
+        0x7f2b_44c3_31a8_0001, // large epoll data
+        i64::MAX,
     ];
 
     /// Generic benchmark exercising Syscall.name field operations
@@ -377,29 +404,6 @@ mod benchs {
     fn bench_syscall_name_ecow(b: &mut Bencher) {
         bench_syscall_name::<ecow::EcoString>(b);
     }
-
-    /// Representative integer values from strace output that fit in i64:
-    /// - small return values (0, -1, 3)
-    /// - errno-like negative values (-11, -38)
-    /// - medium values (flags, modes: 0o100644, 0x80000)
-    /// - large pointer-like values from mmap (0x7f2fce8dc000)
-    /// - `i64::MAX`
-    const INT_VALUES: [i64; 14] = [
-        0,
-        -1,
-        1,
-        3,
-        -11,
-        -38,
-        0o10_0644,
-        0x80000,
-        4096,
-        0x7fff,
-        0x0010_0000,
-        0x7f2f_ce8d_c000,
-        0x7f2b_44c3_31a8_0001, // large epoll data
-        i64::MAX,
-    ];
 
     /// Benchmark integer literal operations using i128:
     /// (creation, clone, comparison, arithmetic, conversion)

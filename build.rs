@@ -12,12 +12,12 @@ use std::{
 
 use const_gen::{CompileConst as _, const_declaration};
 
+/// Ignored classes it would make no sense to backlist
+const IGNORED_CLASSES: [&str; 3] = ["default", "known", "system-service"];
+
 fn is_syscall_line(l: &str) -> bool {
     l.starts_with("    ") && !l.starts_with("    # ")
 }
-
-/// Ignored classes it would make no sense to backlist
-const IGNORED_CLASSES: [&str; 3] = ["default", "known", "system-service"];
 
 /// Read the sorted address family names of the C library socket header, excluding `AF_UNSPEC` and `AF_MAX`
 fn address_families() -> Vec<String> {

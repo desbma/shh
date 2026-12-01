@@ -38,41 +38,58 @@ const CLOCK_CONTROL_FILE_PATTERN: &str = concat!(
     "|/sys/kernel/time/aux_clocks/[0-9]+/aux_clock_enable)$",
 );
 
-/// Return the effects of removing `CAP_SYS_TIME` from the bounding set
-fn cap_sys_time_effects() -> Vec<OptionValueEffect> {
-    vec![
-        OptionValueEffect::DenySyscalls(DenySyscalls::Class("clock")),
-        OptionValueEffect::DenySyscalls(DenySyscalls::Single("stime")),
-        OptionValueEffect::DenyAction(DeniableAction::ControlClock),
-        OptionValueEffect::DenyAction(DeniableAction::Write(PathDescription::pattern(
-            CLOCK_CONTROL_FILE_PATTERN,
-        ))),
-    ]
-}
-
 /// Syscalls systemd 255 and later need to apply a syscall filter without setting `no_new_privs`
 const CAPABILITY_SYSCALLS: [&str; 3] = ["capget", "capset", "prctl"];
 
-/// Add the denial of execs granting privileges to the effect of a seccomp-based option value when the system manager
-/// sets `no_new_privs` for it
-fn seccomp_effect(ctx: &OptionContext<'_>, effect: OptionValueEffect) -> OptionValueEffect {
-    let privileges = ctx.privileges;
-    let denies_capability_syscalls = effect.iter().any(|e| {
-        matches!(e, OptionValueEffect::DenySyscalls(denied)
-            if denied.syscalls().iter().any(|sc| CAPABILITY_SYSCALLS.contains(sc)))
-    });
-    // Without the capability, strace ran the profiled program without the privileges of its execs
-    if !ctx.is_system_instance()
-        || privileges.root
-        || privileges.no_new_privs
-        || (ctx.systemd_min_version(255, 0)
-            && privileges.ambient_sys_ptrace
-            && !denies_capability_syscalls)
-    {
-        return effect;
-    }
-    deny_actions(effect, &[DeniableAction::ExecGrantingPrivileges])
-}
+/// Address families of bind rules, with their names
+const BIND_RULE_FAMILIES: [(SocketFamily, &str); 2] =
+    [(SocketFamily::Ipv4, "ipv4"), (SocketFamily::Ipv6, "ipv6")];
+
+/// Socket types of bind rules, with the names of their transport protocols
+const BIND_RULE_PROTOCOLS: [(SocketType, &str); 2] =
+    [(SocketType::Stream, "tcp"), (SocketType::Datagram, "udp")];
+
+//
+// Warning: options values must be ordered from less to most restrictive
+//
+
+// Options model does not aim to accurately define the option's effects, it is often an oversimplification.
+// However the model should always tend to make options *more* (or equally as) restrictive than what they really are,
+// as to avoid suggesting options that might break execution.
+
+// Address families for `RestrictAddressFamilies` and `CapabilityBoundingSet`, generated at build time
+include!(concat!(env!("OUT_DIR"), "/address_families.rs"));
+
+/// Static registry of option specifications with their enable conditions
+///
+/// Each specification is a type of its own, named after the systemd option it builds
+pub(crate) static OPTION_SPECS: &[&dyn OptionSpec] = &[
+    &ProtectSystem,
+    &ProtectHome,
+    &PrivateTmp,
+    &PrivateDevices,
+    &PrivateMounts,
+    &ProtectKernelTunables,
+    &ProtectKernelModules,
+    &ProtectKernelLogs,
+    &ProtectControlGroups,
+    &ProtectProc,
+    &ProcSubset,
+    &LockPersonality,
+    &RestrictRealtime,
+    &ProtectClock,
+    &MemoryDenyWriteExecute,
+    &SystemCallArchitectures,
+    &ReadOnlyPaths,
+    &InaccessiblePaths,
+    &NoExecPaths,
+    &RestrictAddressFamilies,
+    &PrivateNetwork,
+    &SocketBindDeny,
+    &IpAddressDeny,
+    &CapabilityBoundingSet,
+    &SystemCallFilter,
+];
 
 /// Systemd option specification
 pub(crate) trait OptionSpec: Sync {
@@ -1137,14 +1154,6 @@ impl OptionSpec for PrivateNetwork {
 #[derive(Debug)]
 struct SocketBindDeny;
 
-/// Address families of bind rules, with their names
-const BIND_RULE_FAMILIES: [(SocketFamily, &str); 2] =
-    [(SocketFamily::Ipv4, "ipv4"), (SocketFamily::Ipv6, "ipv6")];
-
-/// Socket types of bind rules, with the names of their transport protocols
-const BIND_RULE_PROTOCOLS: [(SocketType, &str); 2] =
-    [(SocketType::Stream, "tcp"), (SocketType::Datagram, "udp")];
-
 impl OptionSpec for SocketBindDeny {
     fn enforced_on_cgroup(&self) -> bool {
         true
@@ -1618,47 +1627,38 @@ impl OptionSpec for SystemCallFilter {
     }
 }
 
-//
-// Warning: options values must be ordered from less to most restrictive
-//
+/// Return the effects of removing `CAP_SYS_TIME` from the bounding set
+fn cap_sys_time_effects() -> Vec<OptionValueEffect> {
+    vec![
+        OptionValueEffect::DenySyscalls(DenySyscalls::Class("clock")),
+        OptionValueEffect::DenySyscalls(DenySyscalls::Single("stime")),
+        OptionValueEffect::DenyAction(DeniableAction::ControlClock),
+        OptionValueEffect::DenyAction(DeniableAction::Write(PathDescription::pattern(
+            CLOCK_CONTROL_FILE_PATTERN,
+        ))),
+    ]
+}
 
-// Options model does not aim to accurately define the option's effects, it is often an oversimplification.
-// However the model should always tend to make options *more* (or equally as) restrictive than what they really are,
-// as to avoid suggesting options that might break execution.
-
-// Address families for `RestrictAddressFamilies` and `CapabilityBoundingSet`, generated at build time
-include!(concat!(env!("OUT_DIR"), "/address_families.rs"));
-
-/// Static registry of option specifications with their enable conditions
-///
-/// Each specification is a type of its own, named after the systemd option it builds
-pub(crate) static OPTION_SPECS: &[&dyn OptionSpec] = &[
-    &ProtectSystem,
-    &ProtectHome,
-    &PrivateTmp,
-    &PrivateDevices,
-    &PrivateMounts,
-    &ProtectKernelTunables,
-    &ProtectKernelModules,
-    &ProtectKernelLogs,
-    &ProtectControlGroups,
-    &ProtectProc,
-    &ProcSubset,
-    &LockPersonality,
-    &RestrictRealtime,
-    &ProtectClock,
-    &MemoryDenyWriteExecute,
-    &SystemCallArchitectures,
-    &ReadOnlyPaths,
-    &InaccessiblePaths,
-    &NoExecPaths,
-    &RestrictAddressFamilies,
-    &PrivateNetwork,
-    &SocketBindDeny,
-    &IpAddressDeny,
-    &CapabilityBoundingSet,
-    &SystemCallFilter,
-];
+/// Add the denial of execs granting privileges to the effect of a seccomp-based option value when the system manager
+/// sets `no_new_privs` for it
+fn seccomp_effect(ctx: &OptionContext<'_>, effect: OptionValueEffect) -> OptionValueEffect {
+    let privileges = ctx.privileges;
+    let denies_capability_syscalls = effect.iter().any(|e| {
+        matches!(e, OptionValueEffect::DenySyscalls(denied)
+            if denied.syscalls().iter().any(|sc| CAPABILITY_SYSCALLS.contains(sc)))
+    });
+    // Without the capability, strace ran the profiled program without the privileges of its execs
+    if !ctx.is_system_instance()
+        || privileges.root
+        || privileges.no_new_privs
+        || (ctx.systemd_min_version(255, 0)
+            && privileges.ambient_sys_ptrace
+            && !denies_capability_syscalls)
+    {
+        return effect;
+    }
+    deny_actions(effect, &[DeniableAction::ExecGrantingPrivileges])
+}
 
 #[cfg(test)]
 mod tests {

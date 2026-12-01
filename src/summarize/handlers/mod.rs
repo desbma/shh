@@ -1,5 +1,19 @@
 //! Syscall handlers, producing summary
 
+// Its macros are only in scope in the modules declared below it
+#[macro_use]
+mod macros;
+mod dir_entry;
+mod fd_fs;
+mod memory;
+mod open;
+mod path;
+mod process;
+mod sockaddr;
+mod socket;
+mod timer;
+mod walk;
+
 use std::{
     any::{type_name, type_name_of_val},
     collections::HashMap,
@@ -11,6 +25,24 @@ use std::{
 
 use nix::libc::pid_t;
 
+pub(crate) use self::{
+    dir_entry::{LinkHandler, RemoveHandler, RenameHandler},
+    fd_fs::{FdSetAttributesHandler, IoctlHandler, StatFdHandler},
+    memory::{HugePageHandler, MmapHandler, ShmAtHandler, ShmCtlHandler},
+    open::{MknodHandler, OpenHandler},
+    path::{
+        AccessHandler, FanotifyMarkHandler, FollowSymlink, FsconfigHandler, MountAttrHandler,
+        MountHandler, MoveMountHandler, PathHandler, QuotactlHandler,
+    },
+    process::{
+        ChdirHandler, ExecHandler, KillHandler, PidfdSendSignalHandler, PivotRootHandler,
+        SetSchedulerHandler, SetnsHandler, SpawnHandler, UnshareHandler,
+    },
+    sockaddr::{NetworkHandler, SockaddrArg},
+    socket::{DupHandler, DupQualifier, SetsockoptHandler, SocketHandler},
+    timer::{EpollCtlHandler, TimerHandler},
+    walk::{PathWalk, traverse_path_within},
+};
 use super::{ProgramState, action::ProgramAction};
 use crate::strace::{
     BufferExpression, BufferType, Expression, IntegerExpression, IntegerExpressionValue, Syscall,
@@ -34,80 +66,6 @@ pub(crate) enum HandlerError {
         type_dst: &'static str,
     },
 }
-
-macro_rules! err_expr_type {
-    ($arg:expr $(,)?) => {
-        HandlerError::ExpressionTypeMismatch {
-            arg: ($arg).to_owned(),
-        }
-    };
-}
-
-macro_rules! err_value {
-    ($src:expr, $type_src:ty => $type_dst:ty $(,)?) => {
-        HandlerError::ValueInterpretationFailed {
-            src: format!("{:?}", $src),
-            type_src: type_name::<$type_src>(),
-            type_dst: type_name::<$type_dst>(),
-        }
-    };
-    ($src:expr, $type_dst:ty $(,)?) => {
-        HandlerError::ValueInterpretationFailed {
-            src: format!("{:?}", $src),
-            type_src: type_name_of_val(&($src)),
-            type_dst: type_name::<$type_dst>(),
-        }
-    };
-}
-
-macro_rules! unpack_expr {
-    ($expr:expr, $pat:pat => $result:expr $(,)?) => {
-        match $expr {
-            $pat => $result,
-            other => return Err(err_expr_type!(other)),
-        }
-    };
-}
-
-macro_rules! unpack_struct_member {
-    ($members:expr, $member:literal $(,)?) => {
-        $members
-            .get($member)
-            .ok_or_else(|| HandlerError::MissingStructMember {
-                member: $member,
-                struct_: $members.to_owned(),
-            })?
-    };
-}
-
-// Declared after the macros, which are only in scope below their definition
-mod dir_entry;
-mod fd_fs;
-mod memory;
-mod open;
-mod path;
-mod process;
-mod sockaddr;
-mod socket;
-mod timer;
-mod walk;
-
-pub(crate) use dir_entry::{LinkHandler, RemoveHandler, RenameHandler};
-pub(crate) use fd_fs::{FdSetAttributesHandler, IoctlHandler, StatFdHandler};
-pub(crate) use memory::{HugePageHandler, MmapHandler, ShmAtHandler, ShmCtlHandler};
-pub(crate) use open::{MknodHandler, OpenHandler};
-pub(crate) use path::{
-    AccessHandler, FanotifyMarkHandler, FollowSymlink, FsconfigHandler, MountAttrHandler,
-    MountHandler, MoveMountHandler, PathHandler, QuotactlHandler,
-};
-pub(crate) use process::{
-    ChdirHandler, ExecHandler, KillHandler, PidfdSendSignalHandler, PivotRootHandler,
-    SetSchedulerHandler, SetnsHandler, SpawnHandler, UnshareHandler,
-};
-pub(crate) use sockaddr::{NetworkHandler, SockaddrArg};
-pub(crate) use socket::{DupHandler, DupQualifier, SetsockoptHandler, SocketHandler};
-pub(crate) use timer::{EpollCtlHandler, TimerHandler};
-pub(crate) use walk::{PathWalk, traverse_path_within};
 
 /// Trait for handling a syscall and producing summary actions
 pub(crate) trait SyscallHandler: Send + Sync {

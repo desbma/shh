@@ -2,6 +2,15 @@
 
 #![cfg_attr(all(feature = "nightly", test), feature(test))]
 
+mod cl;
+mod strace;
+mod summarize;
+mod sysctl;
+mod systemd;
+
+#[cfg(feature = "generate-extras")]
+mod extras;
+
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -19,15 +28,6 @@ use anyhow::Context as _;
 use clap::Parser as _;
 use itertools::Itertools as _;
 use nix::{sys::prctl, unistd};
-
-mod cl;
-mod strace;
-mod summarize;
-mod sysctl;
-mod systemd;
-
-#[cfg(feature = "generate-extras")]
-mod extras;
 
 /// Oldest supported systemd version
 const MIN_SYSTEMD_VERSION: systemd::SystemdVersion = systemd::SystemdVersion::new(252, 0);

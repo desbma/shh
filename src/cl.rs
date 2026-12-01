@@ -17,6 +17,7 @@ pub(crate) struct Args {
 /// How hard we should harden
 #[derive(Debug, Clone, Default, clap::ValueEnum, strum::Display)]
 #[strum(serialize_all = "snake_case")]
+#[expect(clippy::arbitrary_source_item_ordering)]
 pub(crate) enum HardeningMode {
     /// Try to generate hardening options that are more likely be portable across different systems for this service.
     /// WARNING: This is a best effort attempt, and NOT a guarantee. The only way to ensure the options will
@@ -34,8 +35,8 @@ pub(crate) enum HardeningMode {
 #[derive(Debug, Clone, Copy, strum::Display, strum::EnumString, strum::VariantArray)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum TracerCapability {
-    SysPtrace,
     DacReadSearch,
+    SysPtrace,
 }
 
 #[derive(Debug, clap::Parser)]
@@ -117,6 +118,7 @@ impl HardeningOptions {
 }
 
 #[derive(Debug, clap::Subcommand)]
+#[expect(clippy::arbitrary_source_item_ordering)]
 pub(crate) enum Action {
     /// Run a program to profile its behavior
     Run {
@@ -198,6 +200,7 @@ pub(crate) struct ServiceInstance {
 }
 
 #[derive(Debug, clap::Subcommand)]
+#[expect(clippy::arbitrary_source_item_ordering)]
 pub(crate) enum ServiceAction {
     /// Add fragment config to service to profile its behavior
     StartProfile {

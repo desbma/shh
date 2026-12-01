@@ -7,14 +7,15 @@ mod resolver;
 mod service;
 mod version;
 
-pub(crate) use journal::JournalCursor;
-pub(crate) use options::{
-    ListOptionValue, OptionContext, OptionDescription, ProcessPrivileges, build_options,
+pub(crate) use self::{
+    journal::JournalCursor,
+    options::{
+        ListOptionValue, OptionContext, OptionDescription, ProcessPrivileges, build_options,
+    },
+    resolver::resolve,
+    service::Service,
+    version::{KernelVersion, SystemdVersion},
 };
-pub(crate) use resolver::resolve;
-pub(crate) use service::Service;
-pub(crate) use version::{KernelVersion, SystemdVersion};
-
 use crate::systemd::service::InvocationId;
 
 #[derive(Debug, Clone, Default, Eq, PartialEq, clap::ValueEnum, strum::Display)]

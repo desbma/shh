@@ -74,22 +74,10 @@ pub(crate) enum ProgramAction {
     Wakeup,
     /// Open a path not known to be a device, FIFO or socket for writing, truncate it, or check write access to it
     Write(PathBuf),
-    /// Open a device, FIFO or socket for writing, or check write access to it
-    WriteSpecial(PathBuf),
     /// Create a memory mapping both writable and executable
     WriteExecuteMemoryMapping,
-}
-
-/// Split actions at the start of the last command, a slice without `CommandStart` being a single command
-pub(crate) fn split_last_command(
-    actions: &[ProgramAction],
-) -> (&[ProgramAction], &[ProgramAction]) {
-    actions.split_at(
-        actions
-            .iter()
-            .rposition(|a| matches!(a, ProgramAction::CommandStart))
-            .unwrap_or(0),
-    )
+    /// Open a device, FIFO or socket for writing, or check write access to it
+    WriteSpecial(PathBuf),
 }
 
 /// Network (socket) activity
@@ -107,29 +95,29 @@ pub(crate) struct NetworkActivity {
 /// Local port a bind asks for
 #[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum LocalPort {
+    Fixed(NonZeroU16),
     /// Any free port, picked by the kernel
     KernelPicked,
-    Fixed(NonZeroU16),
 }
 
 /// Address of a network activity
 #[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ActivityAddress {
+    Ip(IpAddr),
     /// No IP address applies to the activity
     None,
     /// Peer address the trace does not show
     Unknown,
-    Ip(IpAddr),
 }
 
 /// Socket activity
 #[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum NetworkActivityKind {
-    SocketCreation,
+    Accept,
     Bind,
     Connect,
-    Accept,
     SendRecv,
+    SocketCreation,
 }
 
 impl NetworkActivityKind {
@@ -159,12 +147,12 @@ impl NetworkActivityKind {
 /// Kernel scheduling policy
 #[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum SchedulingPolicy {
-    Normal,
-    Fifo,
-    RoundRobin,
     Batch,
-    Idle,
     Ext,
+    Fifo,
+    Idle,
+    Normal,
+    RoundRobin,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -187,9 +175,10 @@ impl FromStr for SocketFamily {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[expect(clippy::arbitrary_source_item_ordering)]
 pub(crate) enum SocketType {
-    Stream,
     Datagram,
+    Stream,
     Other(String),
 }
 
@@ -203,4 +192,16 @@ impl FromStr for SocketType {
             _ => Ok(Self::Other(s.to_owned())),
         }
     }
+}
+
+/// Split actions at the start of the last command, a slice without `CommandStart` being a single command
+pub(crate) fn split_last_command(
+    actions: &[ProgramAction],
+) -> (&[ProgramAction], &[ProgramAction]) {
+    actions.split_at(
+        actions
+            .iter()
+            .rposition(|a| matches!(a, ProgramAction::CommandStart))
+            .unwrap_or(0),
+    )
 }
