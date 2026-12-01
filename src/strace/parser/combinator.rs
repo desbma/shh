@@ -23,11 +23,6 @@ use crate::strace::{
     parser::{ParsedLine, ProcessEvent, SyscallEnd, SyscallStart},
 };
 
-/// Name strace gives the native ABI of a 64-bit architecture
-///
-/// strace prints no ABI switch on 32-bit architectures.
-const NATIVE_ABI_MODE: &str = "64 bit";
-
 macro_rules! dbg_parser_entry {
     ($input:expr) => {
         log::trace!("{}:{}\ninput: {:?}", function_name!(), line!(), $input)
@@ -39,6 +34,11 @@ macro_rules! dbg_parser_success {
         log::trace!("{}:{}\nparsed: {:?}", function_name!(), line!(), $output)
     };
 }
+
+/// Name strace gives the native ABI of a 64-bit architecture
+///
+/// strace prints no ABI switch on 32-bit architectures.
+const NATIVE_ABI_MODE: &str = "64 bit";
 
 /// Parse a strace line
 pub(crate) fn parse_line(

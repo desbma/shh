@@ -8,12 +8,6 @@ use crate::{
     summarize::{ProgramState, action::ProgramAction},
 };
 
-/// Get the path of a file descriptor
-pub(super) fn fd_path(fd: &Expression) -> Option<PathBuf> {
-    // A descriptor path is absolute from the host root, whatever the process root
-    fd_metadata_path(fd.metadata()?).map(Path::to_path_buf)
-}
-
 /// Handler for stat-like syscalls operating on file descriptors
 pub(crate) struct StatFdHandler {
     pub fd: usize,
@@ -138,6 +132,12 @@ impl SyscallHandler for IoctlHandler {
         }
         Ok(())
     }
+}
+
+/// Get the path of a file descriptor
+pub(super) fn fd_path(fd: &Expression) -> Option<PathBuf> {
+    // A descriptor path is absolute from the host root, whatever the process root
+    fd_metadata_path(fd.metadata()?).map(Path::to_path_buf)
 }
 
 #[cfg(test)]

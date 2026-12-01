@@ -148,17 +148,6 @@ if ret < 0:
     raise OSError(err, os.strerror(err), path)
 ";
 
-    /// Build the command making a syscall of a given kind on a path
-    fn path_syscall_cmd<'a>(kind: &'a str, path: &'a Path) -> [&'a str; 5] {
-        [
-            "python3",
-            "-c",
-            PATH_SYSCALL_SCRIPT,
-            kind,
-            path.to_str().unwrap(),
-        ]
-    }
-
     /// C program making a syscall of a given kind on a path through the 32-bit x86 ABI
     const SYSCALL_32BIT_SRC: &str = include_str!("syscall_32bit.c");
 
@@ -237,6 +226,23 @@ os.setgid(65534)
 shmid = check(libc.shmget(IPC_PRIVATE, 2 << 20, IPC_CREAT | SHM_HUGETLB | SHM_NORESERVE | 0o600))
 check(libc.shmctl(shmid, IPC_RMID, None))
 ";
+
+    /// Unit property giving strace the capabilities `shh service start-profile` adds
+    const TRACER_CAPS_PROPERTY: &str = "AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH";
+
+    /// `shh run` arguments starting the command without the capabilities of `TRACER_CAPS_PROPERTY`
+    const DROP_TRACER_CAPS_ARGS: [&str; 2] = ["--drop-caps", "sys_ptrace,dac_read_search"];
+
+    /// Build the command making a syscall of a given kind on a path
+    fn path_syscall_cmd<'a>(kind: &'a str, path: &'a Path) -> [&'a str; 5] {
+        [
+            "python3",
+            "-c",
+            PATH_SYSCALL_SCRIPT,
+            kind,
+            path.to_str().unwrap(),
+        ]
+    }
 
     /// Path of the tested `shh` binary
     fn shh_bin() -> String {
@@ -368,12 +374,6 @@ check(libc.shmctl(shmid, IPC_RMID, None))
             sd_opts
         })
     }
-
-    /// Unit property giving strace the capabilities `shh service start-profile` adds
-    const TRACER_CAPS_PROPERTY: &str = "AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH";
-
-    /// `shh run` arguments starting the command without the capabilities of `TRACER_CAPS_PROPERTY`
-    const DROP_TRACER_CAPS_ARGS: [&str; 2] = ["--drop-caps", "sys_ptrace,dac_read_search"];
 
     /// Create a temporary directory any user can write, on a file system honoring set-id bits and file capabilities
     fn shared_tempdir() -> tempfile::TempDir {

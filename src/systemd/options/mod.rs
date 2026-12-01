@@ -1,5 +1,8 @@
 //! Systemd option model
 
+mod path_merge;
+mod specs;
+
 use std::{
     collections::HashSet,
     convert::Infallible,
@@ -15,6 +18,7 @@ use std::{
 
 use itertools::Itertools as _;
 
+pub(crate) use self::path_merge::merge_option_paths;
 use crate::{
     cl::HardeningOptions,
     summarize::{
@@ -24,11 +28,6 @@ use crate::{
     sysctl,
     systemd::{self, KernelVersion, SystemdVersion, options::specs::OPTION_SPECS},
 };
-
-mod path_merge;
-mod specs;
-
-pub(crate) use path_merge::merge_option_paths;
 
 /// Paths `ProtectSystem=yes` puts a read-only entry on
 const PROTECT_SYSTEM_PATHS: [&str; 7] =
@@ -40,15 +39,8 @@ const PROTECT_HOME_PATHS: [&str; 3] = ["/home", "/root", "/run/user"];
 /// Mount points of the kernel API file systems
 const API_VFS_PATHS: [&str; 3] = ["/dev", "/proc", "/sys"];
 
-/// Iterate over the paths `ProtectSystem=` and `ProtectHome=` can put a read-only entry on
-// systemd, 262 included, loses an exec attribute set on one of them when a parent is read-only too:
-// https://github.com/systemd/systemd/issues/45134
-fn protect_read_only_paths() -> impl Iterator<Item = &'static str> {
-    PROTECT_SYSTEM_PATHS
-        .into_iter()
-        .chain([PROTECT_SYSTEM_FULL_PATH])
-        .chain(PROTECT_HOME_PATHS)
-}
+// Syscall groups generated at build time
+include!(concat!(env!("OUT_DIR"), "/systemd_syscall_groups.rs"));
 
 /// Callbacks to dynamically update an option to make it compatible with the profiled commands
 pub(crate) trait OptionUpdater: fmt::Debug {
@@ -174,20 +166,21 @@ impl fmt::Display for OptionDescription {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub(crate) enum ListMode {
-    WhiteList,
     BlackList,
+    WhiteList,
 }
 
 /// Systemd option value
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub(crate) enum OptionValue {
     Boolean(bool), // In most case we only model the 'true' value, because false is no-op and the default
-    String(String), // enum-like, or free string
     List(Box<ListOptionValue>),
+    String(String), // enum-like, or free string
 }
 
 /// Mount an option gives the paths of its list
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+#[expect(clippy::arbitrary_source_item_ordering)]
 pub(crate) enum PathMount {
     ReadOnly,
     Writable,
@@ -245,6 +238,7 @@ pub(crate) struct OptionValueDescription {
 
 /// The effects a systemd option has if enabled
 #[derive(Debug, Clone)]
+#[expect(clippy::arbitrary_source_item_ordering)]
 pub(crate) enum OptionEffect {
     /// Option has several mutually exclusive possible values
     Simple(OptionValueEffect),
@@ -403,6 +397,7 @@ impl NetworkDenial {
 
 /// Values a network denial applies to
 #[derive(Debug, Clone)]
+#[expect(clippy::arbitrary_source_item_ordering)]
 pub(crate) enum SetSpecifier<T> {
     None,
     One(T),
@@ -867,8 +862,76 @@ impl<T: fmt::Display> fmt::Display for OptionWithValue<T> {
     }
 }
 
-// Syscall groups generated at build time
-include!(concat!(env!("OUT_DIR"), "/systemd_syscall_groups.rs"));
+/// Privileges of the process generating options
+pub(crate) struct ProcessPrivileges {
+    /// Effective user ID is 0
+    pub root: bool,
+    pub no_new_privs: bool,
+    /// `CAP_SYS_PTRACE` is in the ambient capability set
+    pub ambient_sys_ptrace: bool,
+}
+
+impl ProcessPrivileges {
+    /// Privileges of a root process
+    pub(crate) const ROOT: Self = Self {
+        root: true,
+        no_new_privs: false,
+        ambient_sys_ptrace: false,
+    };
+}
+
+/// Context passed to option builders to determine which options are enabled
+pub(crate) struct OptionContext<'a> {
+    pub systemd_version: &'a SystemdVersion,
+    pub kernel_version: &'a KernelVersion,
+    pub sysctl_state: &'a sysctl::State,
+    pub instance_kind: &'a systemd::InstanceKind,
+    pub privileges: &'a ProcessPrivileges,
+    /// Root directory the paths options mount are resolved in
+    pub root: &'a Path,
+    pub hardening_opts: &'a HardeningOptions,
+}
+
+impl OptionContext<'_> {
+    fn is_system_instance(&self) -> bool {
+        matches!(self.instance_kind, systemd::InstanceKind::System)
+    }
+
+    fn can_use_namespaces(&self) -> bool {
+        self.is_system_instance() || self.sysctl_state.kernel_unprivileged_userns_clone
+    }
+
+    fn systemd_min_version(&self, major: u16, minor: u16) -> bool {
+        *self.systemd_version >= SystemdVersion::new(major, minor)
+    }
+
+    fn kernel_min_version(&self, major: u16, minor: u16, patch: u16) -> bool {
+        *self.kernel_version >= KernelVersion::new(major, minor, patch)
+    }
+
+    /// Resolve the symlinks of an absolute path an option mounts
+    fn mount_path(&self, path: &str) -> PathBuf {
+        let mut resolved = self.root.join(path.trim_start_matches('/'));
+        let walk = PathWalk {
+            start: self.root,
+            root: self.root,
+            same_mount: false,
+        };
+        traverse_path_within(&mut resolved, &walk, true, &mut Vec::new());
+        #[expect(clippy::unwrap_used)] // the walk stays below its root
+        Path::new("/").join(resolved.strip_prefix(self.root).unwrap())
+    }
+}
+
+/// Iterate over the paths `ProtectSystem=` and `ProtectHome=` can put a read-only entry on
+// systemd, 262 included, loses an exec attribute set on one of them when a parent is read-only too:
+// https://github.com/systemd/systemd/issues/45134
+fn protect_read_only_paths() -> impl Iterator<Item = &'static str> {
+    PROTECT_SYSTEM_PATHS
+        .into_iter()
+        .chain([PROTECT_SYSTEM_FULL_PATH])
+        .chain(PROTECT_HOME_PATHS)
+}
 
 /// Get the path an action accesses, if any
 fn accessed_path(action: &ProgramAction) -> Option<&Path> {
@@ -928,67 +991,6 @@ fn action_path_exception(action_path: PathBuf) -> PathBuf {
             .unwrap_or(action_path)
     } else {
         action_path
-    }
-}
-
-/// Privileges of the process generating options
-pub(crate) struct ProcessPrivileges {
-    /// Effective user ID is 0
-    pub root: bool,
-    pub no_new_privs: bool,
-    /// `CAP_SYS_PTRACE` is in the ambient capability set
-    pub ambient_sys_ptrace: bool,
-}
-
-impl ProcessPrivileges {
-    /// Privileges of a root process
-    pub(crate) const ROOT: Self = Self {
-        root: true,
-        no_new_privs: false,
-        ambient_sys_ptrace: false,
-    };
-}
-
-/// Context passed to option builders to determine which options are enabled
-pub(crate) struct OptionContext<'a> {
-    pub systemd_version: &'a SystemdVersion,
-    pub kernel_version: &'a KernelVersion,
-    pub sysctl_state: &'a sysctl::State,
-    pub instance_kind: &'a systemd::InstanceKind,
-    pub privileges: &'a ProcessPrivileges,
-    /// Root directory the paths options mount are resolved in
-    pub root: &'a Path,
-    pub hardening_opts: &'a HardeningOptions,
-}
-
-impl OptionContext<'_> {
-    fn is_system_instance(&self) -> bool {
-        matches!(self.instance_kind, systemd::InstanceKind::System)
-    }
-
-    fn can_use_namespaces(&self) -> bool {
-        self.is_system_instance() || self.sysctl_state.kernel_unprivileged_userns_clone
-    }
-
-    fn systemd_min_version(&self, major: u16, minor: u16) -> bool {
-        *self.systemd_version >= SystemdVersion::new(major, minor)
-    }
-
-    fn kernel_min_version(&self, major: u16, minor: u16, patch: u16) -> bool {
-        *self.kernel_version >= KernelVersion::new(major, minor, patch)
-    }
-
-    /// Resolve the symlinks of an absolute path an option mounts
-    fn mount_path(&self, path: &str) -> PathBuf {
-        let mut resolved = self.root.join(path.trim_start_matches('/'));
-        let walk = PathWalk {
-            start: self.root,
-            root: self.root,
-            same_mount: false,
-        };
-        traverse_path_within(&mut resolved, &walk, true, &mut Vec::new());
-        #[expect(clippy::unwrap_used)] // the walk stays below its root
-        Path::new("/").join(resolved.strip_prefix(self.root).unwrap())
     }
 }
 

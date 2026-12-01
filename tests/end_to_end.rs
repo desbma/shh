@@ -321,8 +321,8 @@ mod tests {
         for (properties, capability_lines, drop_caps) in [
             (
                 "",
-                vec!["AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH"],
-                Some("sys_ptrace,dac_read_search"),
+                vec!["AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE"],
+                Some("dac_read_search,sys_ptrace"),
             ),
             (
                 "AmbientCapabilities=CAP_SYS_PTRACE",
@@ -337,10 +337,10 @@ mod tests {
             (
                 "CapabilityBoundingSet=~CAP_SYS_PTRACE",
                 vec![
-                    "AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH",
+                    "AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE",
                     "CapabilityBoundingSet=CAP_SYS_PTRACE",
                 ],
-                Some("sys_ptrace,dac_read_search"),
+                Some("dac_read_search,sys_ptrace"),
             ),
         ] {
             fs::write(

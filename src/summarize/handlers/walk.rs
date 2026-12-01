@@ -14,6 +14,16 @@ use crate::{
     summarize::{ProcessDirs, action::ProgramAction},
 };
 
+/// Bounds of a path walk
+pub(crate) struct PathWalk<'a> {
+    /// Absolute starting directory and required prefix of the walked path
+    pub start: &'a Path,
+    /// Directory absolute symlink targets restart from, and `..` stops at
+    pub root: &'a Path,
+    /// Whether every entered path must be on the mount of the start directory
+    pub same_mount: bool,
+}
+
 /// Get the directory a relative path is looked up from
 pub(super) fn lookup_dir<'a>(relfd: Option<&'a Expression>, cwd: &'a Path) -> Option<&'a Path> {
     match relfd.and_then(Expression::metadata) {
@@ -33,16 +43,6 @@ pub(super) fn resolve_path(
         Err(_) => lookup_dir(relfd, &dirs.cwd)?.join(path),
     };
     Some(path.components().collect())
-}
-
-/// Bounds of a path walk
-pub(crate) struct PathWalk<'a> {
-    /// Absolute starting directory and required prefix of the walked path
-    pub start: &'a Path,
-    /// Directory absolute symlink targets restart from, and `..` stops at
-    pub root: &'a Path,
-    /// Whether every entered path must be on the mount of the start directory
-    pub same_mount: bool,
 }
 
 /// Resolve the path, following its final symlink only if `follow_last`, and record reads of followed symlinks and

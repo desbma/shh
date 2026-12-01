@@ -1,5 +1,7 @@
 //! Strace output parser
 
+mod combinator;
+
 use std::{
     collections::HashSet,
     fs::File,
@@ -7,13 +9,11 @@ use std::{
     path::Path,
 };
 
-use crate::strace::{Syscall, SyscallName};
-
-mod combinator;
-use combinator::parse_line;
 use nix::libc::pid_t;
 
+use self::combinator::parse_line;
 use super::{Expression, IntegerExpression};
+use crate::strace::{Syscall, SyscallName};
 
 /// Item parsed from strace output
 #[expect(clippy::large_enum_variant)]
@@ -73,11 +73,11 @@ impl LogParser {
 #[derive(Debug, PartialEq)]
 #[cfg_attr(test, derive(serde::Serialize))]
 enum ParseLineResult {
-    /// Successfully parsed trace line
-    Parsed(ParsedLine),
     /// This line was ignored
     /// (strace sometimes outputs complete garbage like '1008333      0.000045 ???( <unfinished ...>')
     Ignored,
+    /// Successfully parsed trace line
+    Parsed(ParsedLine),
 }
 
 #[derive(Debug, PartialEq)]
@@ -925,8 +925,8 @@ mod tests {
     }
 }
 
-#[cfg(all(feature = "nightly", test))]
-#[expect(clippy::tests_outside_test_module)]
+#[cfg(test)]
+#[cfg(feature = "nightly")]
 mod benchs {
     extern crate test;
 

@@ -31,11 +31,28 @@ use crate::{
     summarize::{ProgramState, SchedulingPolicy, action::ProgramAction},
 };
 
+/// Descriptor metadata labels of the namespace types other than user
+const OTHER_NAMESPACE_LABELS: [&[u8]; 7] =
+    [b"cgroup", b"ipc", b"mnt", b"net", b"pid", b"time", b"uts"];
+
+/// Scheduling policy value of `SCHED_EXT`
+const SCHED_EXT: c_int = 7;
+
+/// Scheduling policies, by name and value
+const POLICIES: [(&str, c_int, SchedulingPolicy); 6] = [
+    ("SCHED_OTHER", SCHED_OTHER, SchedulingPolicy::Normal),
+    ("SCHED_FIFO", SCHED_FIFO, SchedulingPolicy::Fifo),
+    ("SCHED_RR", SCHED_RR, SchedulingPolicy::RoundRobin),
+    ("SCHED_BATCH", SCHED_BATCH, SchedulingPolicy::Batch),
+    ("SCHED_IDLE", SCHED_IDLE, SchedulingPolicy::Idle),
+    ("SCHED_EXT", SCHED_EXT, SchedulingPolicy::Ext),
+];
+
 /// Handler for syscalls setting the root or working directory of their process, by argument index
 pub(crate) enum ChdirHandler {
     RootPath(usize),
-    WorkingPath(usize),
     WorkingFd(usize),
+    WorkingPath(usize),
 }
 
 impl SyscallHandler for ChdirHandler {
@@ -172,10 +189,6 @@ impl SyscallHandler for UnshareHandler {
         Ok(())
     }
 }
-
-/// Descriptor metadata labels of the namespace types other than user
-const OTHER_NAMESPACE_LABELS: [&[u8]; 7] =
-    [b"cgroup", b"ipc", b"mnt", b"net", b"pid", b"time", b"uts"];
 
 /// Handler for setns syscall
 pub(crate) struct SetnsHandler {
@@ -323,6 +336,41 @@ impl SyscallHandler for PidfdSendSignalHandler {
     }
 }
 
+/// Handler for `sched_setscheduler` syscall
+pub(crate) struct SetSchedulerHandler {
+    pub policy: usize,
+}
+
+impl SyscallHandler for SetSchedulerHandler {
+    fn handle(
+        &self,
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        _state: &mut ProgramState,
+    ) -> Result<(), HandlerError> {
+        let value = scheduling_policy_value(integer_arg(self.policy.extract(sc)?)?)?;
+        let code = value & !SCHED_RESET_ON_FORK;
+        let policy = POLICIES
+            .into_iter()
+            .find_map(|(_, c, policy)| (c == code).then_some(policy))
+            .ok_or_else(|| err_value!(value, SchedulingPolicy))?;
+        actions.push(ProgramAction::SetScheduler {
+            policy,
+            reset_on_fork: value & SCHED_RESET_ON_FORK != 0,
+        });
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+#[cfg_attr(test, derive(Eq, PartialEq))]
+struct ProcessUids {
+    real: uid_t,
+    effective: uid_t,
+    saved: uid_t,
+    _fs: uid_t,
+}
+
 /// Check whether a signal sent to a process ID may reach a process its sender has no evident permission to signal
 fn kill_other(sender: pid_t, target: pid_t, sig: &Expression) -> Result<bool, HandlerError> {
     let sig_name = match sig {
@@ -360,45 +408,6 @@ fn kill_other(sender: pid_t, target: pid_t, sig: &Expression) -> Result<bool, Ha
     }
     Ok(true)
 }
-
-/// Handler for `sched_setscheduler` syscall
-pub(crate) struct SetSchedulerHandler {
-    pub policy: usize,
-}
-
-impl SyscallHandler for SetSchedulerHandler {
-    fn handle(
-        &self,
-        sc: &Syscall,
-        actions: &mut Vec<ProgramAction>,
-        _state: &mut ProgramState,
-    ) -> Result<(), HandlerError> {
-        let value = scheduling_policy_value(integer_arg(self.policy.extract(sc)?)?)?;
-        let code = value & !SCHED_RESET_ON_FORK;
-        let policy = POLICIES
-            .into_iter()
-            .find_map(|(_, c, policy)| (c == code).then_some(policy))
-            .ok_or_else(|| err_value!(value, SchedulingPolicy))?;
-        actions.push(ProgramAction::SetScheduler {
-            policy,
-            reset_on_fork: value & SCHED_RESET_ON_FORK != 0,
-        });
-        Ok(())
-    }
-}
-
-/// Scheduling policy value of `SCHED_EXT`
-const SCHED_EXT: c_int = 7;
-
-/// Scheduling policies, by name and value
-const POLICIES: [(&str, c_int, SchedulingPolicy); 6] = [
-    ("SCHED_OTHER", SCHED_OTHER, SchedulingPolicy::Normal),
-    ("SCHED_FIFO", SCHED_FIFO, SchedulingPolicy::Fifo),
-    ("SCHED_RR", SCHED_RR, SchedulingPolicy::RoundRobin),
-    ("SCHED_BATCH", SCHED_BATCH, SchedulingPolicy::Batch),
-    ("SCHED_IDLE", SCHED_IDLE, SchedulingPolicy::Idle),
-    ("SCHED_EXT", SCHED_EXT, SchedulingPolicy::Ext),
-];
 
 /// Evaluate a scheduling policy argument, its policy and flag names included
 fn scheduling_policy_value(value: &IntegerExpressionValue) -> Result<c_int, HandlerError> {
@@ -449,15 +458,6 @@ fn read_shebang_interpreter(path: &Path) -> Option<PathBuf> {
         .and_then(shlex::split)
         .and_then(|a| a.first().cloned())
         .map(PathBuf::from)
-}
-
-#[derive(Debug)]
-#[cfg_attr(test, derive(Eq, PartialEq))]
-struct ProcessUids {
-    real: uid_t,
-    effective: uid_t,
-    saved: uid_t,
-    _fs: uid_t,
 }
 
 /// Get process Uid

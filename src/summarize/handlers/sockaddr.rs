@@ -28,29 +28,15 @@ use crate::{
     },
 };
 
-/// Map an activity address to its IPv4 dual-stack equivalent, `None` for an IP address other than `::` or an
-/// IPv4-mapped one
-fn ipv4_equivalent_address(address: &ActivityAddress) -> Option<ActivityAddress> {
-    match address {
-        ActivityAddress::Ip(IpAddr::V6(v6)) if v6.is_unspecified() => {
-            Some(ActivityAddress::Ip(Ipv4Addr::UNSPECIFIED.into()))
-        }
-        ActivityAddress::Ip(IpAddr::V6(v6)) => {
-            v6.to_ipv4_mapped().map(|v4| ActivityAddress::Ip(v4.into()))
-        }
-        ActivityAddress::Ip(IpAddr::V4(_)) => None,
-        ActivityAddress::None | ActivityAddress::Unknown => Some(address.clone()),
-    }
-}
-
 /// Argument holding the socket addresses of a network syscall
+#[expect(clippy::arbitrary_source_item_ordering)]
 pub(crate) enum SockaddrArg {
-    /// `sockaddr` struct
-    Sockaddr(usize),
-    /// `msghdr` struct, with the address in `msg_name`
-    MsgHdr(usize),
     /// Array of `mmsghdr` structs, with an address per message
     MmsgHdrs(usize),
+    /// `msghdr` struct, with the address in `msg_name`
+    MsgHdr(usize),
+    /// `sockaddr` struct
+    Sockaddr(usize),
     /// No address argument
     None,
 }
@@ -89,33 +75,6 @@ impl ExtractArg for SockaddrArg {
             Self::None => Ok((vec![], true, vec![])),
         }
     }
-}
-
-/// Get the socket address of a `msghdr` struct, and the descriptors passed in its `SCM_RIGHTS` control messages
-fn msg_parts(msghdr: &Expression) -> Result<(&Expression, Vec<&Expression>), HandlerError> {
-    let members = unpack_expr!(msghdr, Expression::Struct(members) => members);
-    let name = unpack_struct_member!(members, "msg_name");
-    // Absent without control data, an address when unreadable
-    let Some(Expression::Collection { values: cmsgs, .. }) = members.get("msg_control") else {
-        return Ok((name, vec![]));
-    };
-    let mut fds = vec![];
-    for (_, cmsg) in cmsgs {
-        let cmsg = unpack_expr!(cmsg, Expression::Struct(fields) => fields);
-        if matches!(
-            unpack_struct_member!(cmsg, "cmsg_type"),
-            Expression::Integer(IntegerExpression {
-                value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(t)),
-                ..
-            }) if t == "SCM_RIGHTS"
-        )
-            // Absent, or a buffer, for data shorter than a descriptor
-            && let Some(Expression::Collection { values, .. }) = cmsg.get("cmsg_data")
-        {
-            fds.extend(values.iter().map(|(_, fd)| fd));
-        }
-    }
-    Ok((name, fds))
 }
 
 /// Handler for network syscalls
@@ -184,6 +143,48 @@ impl SyscallHandler for NetworkHandler {
         }
         Ok(())
     }
+}
+
+/// Map an activity address to its IPv4 dual-stack equivalent, `None` for an IP address other than `::` or an
+/// IPv4-mapped one
+fn ipv4_equivalent_address(address: &ActivityAddress) -> Option<ActivityAddress> {
+    match address {
+        ActivityAddress::Ip(IpAddr::V6(v6)) if v6.is_unspecified() => {
+            Some(ActivityAddress::Ip(Ipv4Addr::UNSPECIFIED.into()))
+        }
+        ActivityAddress::Ip(IpAddr::V6(v6)) => {
+            v6.to_ipv4_mapped().map(|v4| ActivityAddress::Ip(v4.into()))
+        }
+        ActivityAddress::Ip(IpAddr::V4(_)) => None,
+        ActivityAddress::None | ActivityAddress::Unknown => Some(address.clone()),
+    }
+}
+
+/// Get the socket address of a `msghdr` struct, and the descriptors passed in its `SCM_RIGHTS` control messages
+fn msg_parts(msghdr: &Expression) -> Result<(&Expression, Vec<&Expression>), HandlerError> {
+    let members = unpack_expr!(msghdr, Expression::Struct(members) => members);
+    let name = unpack_struct_member!(members, "msg_name");
+    // Absent without control data, an address when unreadable
+    let Some(Expression::Collection { values: cmsgs, .. }) = members.get("msg_control") else {
+        return Ok((name, vec![]));
+    };
+    let mut fds = vec![];
+    for (_, cmsg) in cmsgs {
+        let cmsg = unpack_expr!(cmsg, Expression::Struct(fields) => fields);
+        if matches!(
+            unpack_struct_member!(cmsg, "cmsg_type"),
+            Expression::Integer(IntegerExpression {
+                value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(t)),
+                ..
+            }) if t == "SCM_RIGHTS"
+        )
+            // Absent, or a buffer, for data shorter than a descriptor
+            && let Some(Expression::Collection { values, .. }) = cmsg.get("cmsg_data")
+        {
+            fds.extend(values.iter().map(|(_, fd)| fd));
+        }
+    }
+    Ok((name, fds))
 }
 
 /// Handle a socket address of a network syscall, and return whether the trace decodes it
