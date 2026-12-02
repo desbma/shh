@@ -695,16 +695,7 @@ impl OptionUpdater for ReadOnlyPaths {
                     },
                 ]
             }
-            // Denied by the replacement options as well
-            OptionValueEffect::DenyAction(
-                DeniableAction::ExecGrantingPrivileges | DeniableAction::JoinUserNamespace,
-            ) => Vec::new(),
-            OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace) => {
-                vec![OptionWithValue {
-                    name: "PrivateMounts",
-                    value: OptionValue::Boolean(true),
-                }]
-            }
+            OptionValueEffect::DenyAction(denied) => path_option_denial_options(denied),
             _ => unreachable!(),
         }
     }
@@ -927,16 +918,7 @@ impl OptionUpdater for InaccessiblePaths {
                 }
                 new_opts
             }
-            // Denied by the replacement options as well
-            OptionValueEffect::DenyAction(
-                DeniableAction::ExecGrantingPrivileges | DeniableAction::JoinUserNamespace,
-            ) => Vec::new(),
-            OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace) => {
-                vec![OptionWithValue {
-                    name: "PrivateMounts",
-                    value: OptionValue::Boolean(true),
-                }]
-            }
+            OptionValueEffect::DenyAction(denied) => path_option_denial_options(denied),
             #[expect(clippy::unwrap_used)]
             OptionValueEffect::HiddenMount(MountedSubtree { base, exceptions }) => {
                 assert!(exceptions.is_empty());
@@ -1051,16 +1033,7 @@ impl OptionUpdater for NoExecPaths {
                     },
                 ]
             }
-            // Denied by the replacement options as well
-            OptionValueEffect::DenyAction(
-                DeniableAction::ExecGrantingPrivileges | DeniableAction::JoinUserNamespace,
-            ) => Vec::new(),
-            OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace) => {
-                vec![OptionWithValue {
-                    name: "PrivateMounts",
-                    value: OptionValue::Boolean(true),
-                }]
-            }
+            OptionValueEffect::DenyAction(denied) => path_option_denial_options(denied),
             _ => unreachable!(),
         }
     }
@@ -1658,6 +1631,21 @@ fn seccomp_effect(ctx: &OptionContext<'_>, effect: OptionValueEffect) -> OptionV
         return effect;
     }
     deny_actions(effect, &[DeniableAction::ExecGrantingPrivileges])
+}
+
+/// Get the options replacing the denial of an action by a path option
+fn path_option_denial_options(denied: &DeniableAction) -> Vec<OptionWithValue<&'static str>> {
+    match denied {
+        // Denied by the replacement options as well
+        DeniableAction::ExecGrantingPrivileges
+        | DeniableAction::InspectOtherProcess
+        | DeniableAction::JoinUserNamespace => Vec::new(),
+        DeniableAction::HostMountNamespace => vec![OptionWithValue {
+            name: "PrivateMounts",
+            value: OptionValue::Boolean(true),
+        }],
+        _ => unreachable!(),
+    }
 }
 
 #[cfg(test)]

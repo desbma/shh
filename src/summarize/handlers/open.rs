@@ -95,7 +95,14 @@ impl SyscallHandler for OpenHandler {
         };
 
         // Add actions for the path walk
-        traverse_path_within(&mut path, &walk, follow_last, actions);
+        traverse_path_within(
+            &mut path,
+            &walk,
+            Some(sc.pid),
+            &state.known_pids,
+            follow_last,
+            actions,
+        );
 
         if sc.is_successful()
             && let Some(metadata) = sc.ret_val.as_ref().and_then(|rv| rv.metadata.as_deref())

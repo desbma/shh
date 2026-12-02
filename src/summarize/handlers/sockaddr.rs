@@ -232,7 +232,7 @@ fn handle_sockaddr(
     {
         // A bind creates its last component, other calls look up the socket it names
         let bind = sc.name == "bind";
-        traverse_path(&mut path, &dirs.root, !bind, actions);
+        traverse_path(&mut path, state, sc.pid, !bind, actions);
         // A bind failing on an existing entry depends on it
         if !bind || sc.errno() == Some("EADDRINUSE") {
             actions.push(ProgramAction::Read(path.clone()));

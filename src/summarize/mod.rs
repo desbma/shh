@@ -47,6 +47,8 @@ pub(crate) struct ProgramState {
     proc_fd: ProcessFdTracker,
     /// Root and working directories of each process
     dirs: SharedByPid<ProcessDirs>,
+    /// Traced processes, except those whose items are held
+    known_pids: HashSet<pid_t>,
     /// System default for `IPV6_V6ONLY` (from net.ipv6.bindv6only sysctl)
     bindv6only_default: bool,
     /// Process created by the last handled call, not yet taken by the summarizer
@@ -64,6 +66,7 @@ impl ProgramState {
                 root: PathBuf::from("/"),
                 cwd: cur_dir.into(),
             }),
+            known_pids: HashSet::new(),
             bindv6only_default,
             spawned: None,
         }
@@ -91,9 +94,7 @@ impl HeldItem {
 /// Items held until the trace shows the creation of their process, or the summarizer stops waiting for it
 #[derive(Default)]
 struct HeldItems {
-    /// Live processes whose items are summarized as they come
-    known_pids: HashSet<pid_t>,
-    /// Items of the other processes, in trace order
+    /// Items of the processes whose creation is awaited, in trace order
     items: Vec<HeldItem>,
     /// Whether the process of the first handled item was made known
     started: bool,
@@ -109,9 +110,9 @@ impl HeldItems {
     ) -> anyhow::Result<()> {
         if !self.started {
             self.started = true;
-            self.known_pids.insert(item.pid());
+            state.known_pids.insert(item.pid());
         }
-        if !self.known_pids.contains(&item.pid()) {
+        if !state.known_pids.contains(&item.pid()) {
             self.items.push(item);
             if self.items.len() > MAX_HELD_ITEMS {
                 self.release(actions, state)?;
@@ -128,7 +129,7 @@ impl HeldItems {
                     .handle(&syscall, actions, state)
                     .with_context(|| format!("Failed to summarize syscall {syscall:?}"))?;
                 if let Some(pid) = state.spawned.take() {
-                    self.known_pids.insert(pid);
+                    state.known_pids.insert(pid);
                     let items: Vec<_> = self.items.extract_if(.., |i| i.pid() == pid).collect();
                     for i in items {
                         self.handle(i, actions, state)?;
@@ -136,7 +137,7 @@ impl HeldItems {
                 }
             }
             HeldItem::Process(ProcessEvent::Exit { pid }) => {
-                self.known_pids.remove(&pid);
+                state.known_pids.remove(&pid);
                 state.proc_fd.remove_proc(pid);
                 state.dirs.remove(pid);
             }
@@ -144,8 +145,8 @@ impl HeldItems {
                 leader_pid,
                 exec_tid,
             }) => {
-                self.known_pids.remove(&exec_tid);
-                self.known_pids.insert(leader_pid);
+                state.known_pids.remove(&exec_tid);
+                state.known_pids.insert(leader_pid);
                 state.proc_fd.supersede_proc(leader_pid, exec_tid);
                 state.dirs.supersede(leader_pid, exec_tid);
             }
@@ -166,7 +167,7 @@ impl HeldItems {
             );
         }
         for item in mem::take(&mut self.items) {
-            self.known_pids.insert(item.pid());
+            state.known_pids.insert(item.pid());
             self.handle(item, actions, state)?;
         }
         Ok(())
@@ -301,11 +302,11 @@ pub(crate) fn program_state() -> ProgramState {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::ffi::OsStrExt as _};
+    use std::{fs, os::unix::ffi::OsStrExt as _, path::Path};
 
     use super::*;
     use crate::summarize::handlers::tests::{
-        buf_expr, call_item, make_failed_syscall, make_syscall,
+        buf_expr, call_item, item_actions, make_failed_syscall, make_syscall,
     };
 
     #[test]
@@ -320,7 +321,38 @@ mod tests {
         ] {
             held.handle(item, &mut actions, &mut state).unwrap();
         }
-        assert_eq!(state, program_state());
+        let mut expected = program_state();
+        expected.known_pids.insert(1000);
+        assert_eq!(state, expected);
+    }
+
+    #[test]
+    fn other_process_inspection() {
+        // A process is outside the trace before its creation and after its exit
+        let readlink = |entry: &str| {
+            let path = format!("/proc/2000/{entry}");
+            call_item(make_syscall("readlink", vec![buf_expr(path.as_bytes())], 1))
+        };
+        let actions = item_actions([
+            call_item(make_syscall("chroot", vec![buf_expr(b"/jail")], 0)),
+            readlink("exe"),
+            call_item(make_syscall("fork", vec![], 2000)),
+            readlink("cwd"),
+            TraceItem::Process(ProcessEvent::Exit { pid: 2000 }),
+            readlink("root"),
+        ]);
+        let entry = |name| ProgramAction::Read(Path::new("/jail/proc/2000").join(name));
+        assert_eq!(
+            actions,
+            [
+                ProgramAction::Read("/jail".into()),
+                ProgramAction::InspectOtherProcess,
+                entry("exe"),
+                entry("cwd"),
+                ProgramAction::InspectOtherProcess,
+                entry("root"),
+            ]
+        );
     }
 
     fn failed(name: &str, errno: &str) -> TraceItem {
