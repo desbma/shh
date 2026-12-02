@@ -335,6 +335,16 @@ match kind:
             libc.syscall(SYS_removexattrat, AT_FDCWD, p, 0, b"user.absent"),
             errno.ENODATA,
         )
+    case "setns-mnt":
+        # The process joins its own mount namespace from a root and working directory in the directory, which moves
+        # both to the namespace root, then makes directories inside it by absolute path and relative to `/`
+        ns = os.open("/proc/self/ns/mnt", os.O_RDONLY)
+        os.chdir(path)
+        os.chroot(path)
+        os.setns(ns, os.CLONE_NEWNS)
+        for new in (path + "/abs", path.removeprefix("/") + "/rel"):
+            os.mkdir(new)
+            os.rmdir(new)
     case "setxattrat":
         value = ctypes.create_string_buffer(b"value")
         # struct xattr_args: value pointer, size, flags
