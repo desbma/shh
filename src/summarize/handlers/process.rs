@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// Descriptor metadata labels of the namespace types other than user
-const OTHER_NAMESPACE_LABELS: [&[u8]; 7] =
+const NON_USER_NAMESPACE_LABELS: [&[u8]; 7] =
     [b"cgroup", b"ipc", b"mnt", b"net", b"pid", b"time", b"uts"];
 
 /// Scheduling policy value of `SCHED_EXT`
@@ -201,21 +201,25 @@ impl SyscallHandler for SetnsHandler {
         &self,
         sc: &Syscall,
         actions: &mut Vec<ProgramAction>,
-        _state: &mut ProgramState,
+        state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
         if !sc.is_successful() {
             return Ok(());
         }
-        let fd = self.fd.extract(sc)?;
+        let label = self.fd.extract(sc)?.metadata().map(fd_label);
         let nstype = integer_arg(self.nstype.extract(sc)?)?;
         // Without a type, the namespace has the type of the descriptor, unknown for a namespace pinned at a path
+        let typed_by_fd = nstype.value() == Some(0);
         if nstype.is_flag_set("CLONE_NEWUSER")
-            || (nstype.value() == Some(0)
-                && fd
-                    .metadata()
-                    .is_none_or(|m| !OTHER_NAMESPACE_LABELS.contains(&fd_label(m))))
+            || (typed_by_fd && label.is_none_or(|l| !NON_USER_NAMESPACE_LABELS.contains(&l)))
         {
             actions.push(ProgramAction::JoinUserNamespace);
+        }
+        // Joining a mount namespace moves the root and working directory to its root
+        if nstype.is_flag_set("CLONE_NEWNS") || (typed_by_fd && label == Some(b"mnt".as_slice())) {
+            let mut dirs = state.dirs.get_mut(sc.pid);
+            dirs.root = PathBuf::from("/");
+            dirs.cwd = PathBuf::from("/");
         }
         Ok(())
     }
@@ -1158,6 +1162,49 @@ x86_Thread_features_locked:
         let mut actions = vec![];
         dispatch(&sc, &mut actions, &mut program_state());
         assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn setns_mount_namespace_join() {
+        // A mount namespace join moves the root and working directory to the namespace root
+        for (metadata, nstype, joins_user, dir) in [
+            ("mnt:[4026531841]", int_literal(0), false, "/"),
+            ("mnt:[4026531841]", named_symbol("CLONE_NEWNS"), false, "/"),
+            (
+                "pid:781",
+                binary_or_flags(&["CLONE_NEWNS", "CLONE_NEWNET"]),
+                false,
+                "/",
+            ),
+            (
+                "pid:781",
+                binary_or_flags(&["CLONE_NEWUSER", "CLONE_NEWNS"]),
+                true,
+                "/",
+            ),
+            ("net:[4026531840]", int_literal(0), false, "/jail"),
+            ("pid:781", named_symbol("CLONE_NEWNET"), false, "/jail"),
+            // A namespace pinned at a path has an unknown type
+            ("/run/mntns/pinned", int_literal(0), true, "/jail"),
+        ] {
+            let dir = Path::new(dir);
+            let mut expected = vec![ProgramAction::Read("/jail".into())];
+            expected.extend(joins_user.then_some(ProgramAction::JoinUserNamespace));
+            expected.extend([
+                ProgramAction::Create(dir.join("abs")),
+                ProgramAction::Create(dir.join("rel")),
+            ]);
+            assert_eq!(
+                actions([
+                    path_syscall(1000, "chroot", "/jail"),
+                    path_syscall(1000, "chdir", "/"),
+                    proc_syscall(1000, "setns", vec![fd_expr(3, metadata), nstype], 0),
+                    path_syscall(1000, "mkdir", "/abs"),
+                    path_syscall(1000, "mkdir", "rel"),
+                ]),
+                expected
+            );
+        }
     }
 
     #[test]

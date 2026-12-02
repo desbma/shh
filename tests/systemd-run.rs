@@ -2403,6 +2403,14 @@ else:
     }
 
     #[test]
+    fn systemd_run_setns_mount_namespace() {
+        // Make directories by absolute and relative path after a mount namespace join from a new root and working
+        // directory
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        profile_and_run(&path_syscall_cmd("setns-mnt", dir.path()), false);
+    }
+
+    #[test]
     fn systemd_run_32bit_abi() {
         // 32-bit x86 programs making one syscall named differently from its x86_64 call: writes on the tmpfs of
         // the test environment, reads on a pre-existing file hidden by PrivateTmp=, in the /tmp tmpfs for an
