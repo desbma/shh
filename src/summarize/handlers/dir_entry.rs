@@ -55,8 +55,8 @@ impl SyscallHandler for RenameHandler {
         };
 
         // A rename acts on the entries themselves, never following their final component
-        traverse_path(&mut path_src, &dirs.root, false, actions);
-        traverse_path(&mut path_dst, &dirs.root, false, actions);
+        traverse_path(&mut path_src, state, sc.pid, false, actions);
+        traverse_path(&mut path_dst, state, sc.pid, false, actions);
         let dir_src = path_src.parent().map(Path::to_path_buf);
         let dir_dst = path_dst.parent().map(Path::to_path_buf);
         // Different directories need the same mount

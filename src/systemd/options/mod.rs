@@ -452,6 +452,7 @@ pub(crate) enum DeniableAction {
     ExecGrantingPrivileges,
     HostMountNamespace,
     HugePageMemoryMapping,
+    InspectOtherProcess,
     JoinUserNamespace,
     KillOther,
     LockMemoryMapping,
@@ -474,6 +475,7 @@ pub(crate) enum DeniableAction {
 
 impl DeniableAction {
     /// Returns true if this denied action would block the given program action
+    #[expect(clippy::cognitive_complexity)] // one flat arm per variant
     pub(crate) fn denies(&self, action: &ProgramAction) -> bool {
         match self {
             Self::NetworkActivity(denied) => {
@@ -488,6 +490,7 @@ impl DeniableAction {
             Self::HugePageMemoryMapping => {
                 matches!(action, ProgramAction::HugePageMemoryMapping)
             }
+            Self::InspectOtherProcess => matches!(action, ProgramAction::InspectOtherProcess),
             Self::JoinUserNamespace => matches!(action, ProgramAction::JoinUserNamespace),
             Self::KillOther => matches!(action, ProgramAction::KillOther),
             Self::LockMemoryMapping => matches!(action, ProgramAction::LockMemoryMapping),
@@ -917,7 +920,14 @@ impl OptionContext<'_> {
             root: self.root,
             same_mount: false,
         };
-        traverse_path_within(&mut resolved, &walk, true, &mut Vec::new());
+        traverse_path_within(
+            &mut resolved,
+            &walk,
+            None,
+            &HashSet::new(),
+            true,
+            &mut Vec::new(),
+        );
         #[expect(clippy::unwrap_used)] // the walk stays below its root
         Path::new("/").join(resolved.strip_prefix(self.root).unwrap())
     }
@@ -1018,10 +1028,14 @@ pub(crate) fn build_options(ctx: &OptionContext<'_>) -> Vec<OptionDescription> {
                 if !ctx.privileges.no_new_privs && !spec.enforced_on_cgroup() {
                     denied.push(DeniableAction::ExecGrantingPrivileges);
                 }
-                // From the user namespace a user manager sets up for these options, joining a user namespace of a
-                // process outside it fails with EPERM, or with EACCES when opening its `/proc` entry
+                // From the user namespace a user manager sets up for these options, the kernel refuses ptrace access
+                // checks on processes outside it, which guard many of their procfs entries, and joins of their user
+                // namespace
                 if spec.implies_user_namespace() {
-                    denied.push(DeniableAction::JoinUserNamespace);
+                    denied.extend([
+                        DeniableAction::JoinUserNamespace,
+                        DeniableAction::InspectOtherProcess,
+                    ]);
                 }
             }
             if !denied.is_empty() {

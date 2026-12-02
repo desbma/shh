@@ -1,17 +1,19 @@
 //! Path resolution and walks
 
 use std::{
+    collections::HashSet,
     ffi::OsStr,
     os::unix::ffi::OsStrExt as _,
     path::{Component, Path, PathBuf},
     sync::LazyLock,
 };
 
+use nix::libc::pid_t;
 use path_clean::PathClean as _;
 
 use crate::{
     strace::Expression,
-    summarize::{ProcessDirs, action::ProgramAction},
+    summarize::{ProcessDirs, ProgramState, action::ProgramAction},
 };
 
 /// Bounds of a path walk
@@ -45,27 +47,38 @@ pub(super) fn resolve_path(
     Some(path.components().collect())
 }
 
-/// Resolve the path, following its final symlink only if `follow_last`, and record reads of followed symlinks and
-/// directories exited through `..`
+/// Resolve the path `caller` passed to a syscall, following its final symlink only if `follow_last`, and record the
+/// actions of the walk
 pub(super) fn traverse_path(
     in_path: &mut PathBuf,
-    root: &Path,
+    state: &ProgramState,
+    caller: pid_t,
     follow_last: bool,
     actions: &mut Vec<ProgramAction>,
 ) {
+    let dirs = state.dirs.get(caller);
     let walk = PathWalk {
         start: Path::new("/"),
-        root,
+        root: &dirs.root,
         same_mount: false,
     };
-    traverse_path_within(in_path, &walk, follow_last, actions);
+    traverse_path_within(
+        in_path,
+        &walk,
+        Some(caller),
+        &state.known_pids,
+        follow_last,
+        actions,
+    );
 }
 
-/// Resolve the path within the bounds of a walk, following its final symlink only if `follow_last`, and record
-/// reads of followed symlinks and directories exited through `..`, and the mount requirements of the walk
+/// Resolve the path within the bounds of a walk, as passed to a syscall by `caller` if a process did, following its
+/// final symlink only if `follow_last`, and record the actions of the walk
 pub(crate) fn traverse_path_within(
     in_path: &mut PathBuf,
     walk: &PathWalk<'_>,
+    caller: Option<pid_t>,
+    trace_pids: &HashSet<pid_t>,
     follow_last: bool,
     actions: &mut Vec<ProgramAction>,
 ) {
@@ -93,7 +106,15 @@ pub(crate) fn traverse_path_within(
             Component::Normal(name) => {
                 let path = resolved.join(name);
                 let follow = follow_last || !components.as_path().as_os_str().is_empty();
-                if follow && let Ok(target) = path.read_link() {
+                if caller.is_some() && is_other_process_entry(&path, walk.root, trace_pids) {
+                    walk_actions.push(ProgramAction::InspectOtherProcess);
+                }
+                // The procfs links naming the process reading them are resolved for the caller
+                if follow
+                    && let Some(target) = caller
+                        .and_then(|caller| own_proc_link_target(&path, walk.root, caller))
+                        .or_else(|| path.read_link().ok())
+                {
                     if link_count >= MAX_LINK_COUNT {
                         // A symlink loop fails the lookup
                         *in_path = in_path.clean();
@@ -123,6 +144,34 @@ pub(crate) fn traverse_path_within(
     actions.extend(walk_actions);
 }
 
+/// Get the target of the `self` or `thread-self` link of the procfs below a root, as read by a process
+fn own_proc_link_target(path: &Path, root: &Path, pid: pid_t) -> Option<PathBuf> {
+    let name = path.strip_prefix(root).ok()?.strip_prefix("proc").ok()?;
+    // A thread ID also names the entry of its thread group
+    match name.as_os_str().as_bytes() {
+        b"self" => Some(pid.to_string().into()),
+        b"thread-self" => Some(format!("{pid}/task/{pid}").into()),
+        _ => None,
+    }
+}
+
+/// Tell whether a path is an entry of the directory of a process outside the trace, in the procfs below a root
+fn is_other_process_entry(path: &Path, root: &Path, trace_pids: &HashSet<pid_t>) -> bool {
+    let Ok(mut names) = path
+        .strip_prefix(root)
+        .and_then(|p| p.strip_prefix("proc"))
+        .map(Path::iter)
+    else {
+        return false;
+    };
+    let (Some(pid), Some(_), None) = (names.next(), names.next(), names.next()) else {
+        return false;
+    };
+    pid.to_str()
+        .and_then(|pid| pid.parse().ok())
+        .is_some_and(|pid| !trace_pids.contains(&pid))
+}
+
 /// Get the path fd metadata names, unless it names no file of the filesystem tree
 pub(super) fn fd_metadata_path(metadata: &[u8]) -> Option<&Path> {
     let path = Path::new(OsStr::from_bytes(metadata));
@@ -143,6 +192,14 @@ mod tests {
     use std::{fs, fs::File, os::unix, process};
 
     use super::*;
+
+    /// Resolve a path from `/`, as the process running the tests, alone in its trace
+    fn traverse_own(in_path: &mut PathBuf, actions: &mut Vec<ProgramAction>) {
+        let pid = pid_t::try_from(process::id()).unwrap();
+        let mut state = ProgramState::new("/", false);
+        state.known_pids.insert(pid);
+        traverse_path(in_path, &state, pid, true, actions);
+    }
 
     #[test]
     fn resolve_path_from_process_dirs() {
@@ -205,7 +262,7 @@ mod tests {
 
         let mut in_path = tmp_dir.path().join("lib/x86_64-linux-gnu/libselinux.so");
         let mut actions = Vec::new();
-        traverse_path(&mut in_path, Path::new("/"), true, &mut actions);
+        traverse_own(&mut in_path, &mut actions);
         assert_eq!(
             actions,
             vec![
@@ -234,7 +291,7 @@ mod tests {
 
         let mut in_path = tmp_dir.path().join("a/b/c/e");
         let mut actions = Vec::new();
-        traverse_path(&mut in_path, Path::new("/"), true, &mut actions);
+        traverse_own(&mut in_path, &mut actions);
         assert_eq!(
             actions,
             vec![
@@ -259,7 +316,7 @@ mod tests {
 
         let mut in_path = tmp_dir.path().join("a/b/c/e");
         let mut actions = Vec::new();
-        traverse_path(&mut in_path, Path::new("/"), true, &mut actions);
+        traverse_own(&mut in_path, &mut actions);
         assert!(actions.is_empty());
         assert_eq!(in_path, tmp_dir.path().join("a/b/c/e"));
     }
@@ -284,7 +341,7 @@ mod tests {
 
         let mut in_path = tmp_dir.path().join("link0/link0");
         let mut actions = Vec::new();
-        traverse_path(&mut in_path, Path::new("/"), true, &mut actions);
+        traverse_own(&mut in_path, &mut actions);
         assert_eq!(
             actions,
             links
@@ -305,7 +362,7 @@ mod tests {
 
         let mut in_path = tmp_dir.path().join("link0/link0");
         let mut actions = Vec::new();
-        traverse_path(&mut in_path, Path::new("/"), true, &mut actions);
+        traverse_own(&mut in_path, &mut actions);
         assert!(actions.is_empty());
         assert_eq!(in_path, tmp_dir.path().join("link0/link0"));
     }
@@ -315,7 +372,7 @@ mod tests {
         let ns_path = PathBuf::from(format!("/proc/{pid}/ns/net", pid = process::id()));
         let mut in_path = PathBuf::from("/proc/self/ns/net");
         let mut actions = Vec::new();
-        traverse_path(&mut in_path, Path::new("/"), true, &mut actions);
+        traverse_own(&mut in_path, &mut actions);
         assert_eq!(
             actions,
             vec![
@@ -324,5 +381,85 @@ mod tests {
             ]
         );
         assert_eq!(in_path, ns_path);
+    }
+
+    #[test]
+    fn traverse_path_other_process_entries() {
+        // A procfs below the root, where no entry exists
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let mut state = ProgramState::new("/", false);
+        state.dirs.get_mut(1000).root = root.to_owned();
+        state.known_pids.extend([1000, 1001]);
+        for (path, inspects) in [
+            ("proc/2000/exe", true),
+            ("proc/2000/root/etc/passwd", true),
+            ("proc/2000/fd/0", true),
+            ("proc/2000/status", true),
+            ("proc/2000/task/2001/status", true),
+            ("proc/2000", false),
+            // Processes of the trace
+            ("proc/1000/exe", false),
+            ("proc/1001/environ", false),
+            // Not the procfs of the root
+            ("srv/proc/2000/exe", false),
+        ] {
+            let mut in_path = root.join(path);
+            let mut actions = Vec::new();
+            traverse_path(&mut in_path, &state, 1000, true, &mut actions);
+            let expected = inspects.then_some(ProgramAction::InspectOtherProcess);
+            assert_eq!(actions, expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn traverse_path_other_process_link() {
+        // A link entry of a process outside the trace, followed outside the procfs
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::create_dir_all(root.join("proc/2000")).unwrap();
+        unix::fs::symlink("/data", root.join("proc/2000/root")).unwrap();
+        let mut state = ProgramState::new("/", false);
+        state.dirs.get_mut(1000).root = root.to_owned();
+        state.known_pids.insert(1000);
+        let mut in_path = root.join("proc/2000/root/file");
+        let mut actions = Vec::new();
+        traverse_path(&mut in_path, &state, 1000, true, &mut actions);
+        assert_eq!(
+            actions,
+            [
+                ProgramAction::InspectOtherProcess,
+                ProgramAction::Read(root.join("proc/2000/root"))
+            ]
+        );
+        assert_eq!(in_path, root.join("data/file"));
+    }
+
+    #[test]
+    fn traverse_path_proc_self() {
+        // The root's procfs links name another process than the walking one
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let proc = root.join("proc");
+        fs::create_dir(&proc).unwrap();
+        let mut state = ProgramState::new("/", false);
+        state.dirs.get_mut(1000).root = root.to_owned();
+        state.known_pids.insert(1000);
+        for (link, target, expected) in [
+            ("self", "2000", "1000"),
+            ("thread-self", "2000/task/2000", "1000/task/1000"),
+        ] {
+            unix::fs::symlink(target, proc.join(link)).unwrap();
+            // The link itself, unfollowed
+            let mut in_path = proc.join(link);
+            let mut actions = Vec::new();
+            traverse_path(&mut in_path, &state, 1000, false, &mut actions);
+            assert!(actions.is_empty());
+            assert_eq!(in_path, proc.join(link));
+            in_path = proc.join(link).join("exe");
+            traverse_path(&mut in_path, &state, 1000, true, &mut actions);
+            assert_eq!(actions, [ProgramAction::Read(proc.join(link))]);
+            assert_eq!(in_path, proc.join(expected).join("exe"));
+        }
     }
 }

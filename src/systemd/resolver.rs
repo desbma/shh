@@ -2708,7 +2708,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_user_namespace_join() {
+    fn resolve_access_outside_user_namespace() {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let strict = HardeningOptions::strict();
@@ -2716,39 +2716,44 @@ mod tests {
             let opts = build_test_options(257, &instance, &privileges, &strict);
             resolve(&opts, actions, Path::new("/"), &strict)
         };
-        let join = [ProgramAction::JoinUserNamespace];
+        for action in [
+            ProgramAction::JoinUserNamespace,
+            ProgramAction::InspectOtherProcess,
+        ] {
+            let actions = [action];
 
-        // No user namespace in the system instance
-        let system = || systemd::InstanceKind::System;
-        assert_eq!(
-            resolve_in(system(), ProcessPrivileges::ROOT, &join),
-            resolve_in(system(), ProcessPrivileges::ROOT, &[])
-        );
-
-        // Only the options a user manager applies without the user namespace, whatever `no_new_privs`
-        for no_new_privs in [false, true] {
-            let privileges = ProcessPrivileges {
-                root: false,
-                no_new_privs,
-                ambient_sys_ptrace: false,
-            };
-            let names: Vec<_> = resolve_in(systemd::InstanceKind::User, privileges, &join)
-                .iter()
-                .map(|opt| opt.name)
-                .collect();
+            // No user namespace in the system instance
+            let system = || systemd::InstanceKind::System;
             assert_eq!(
-                names,
-                [
-                    "LockPersonality",
-                    "RestrictRealtime",
-                    "MemoryDenyWriteExecute",
-                    "SystemCallArchitectures",
-                    "RestrictAddressFamilies",
-                    "SocketBindDeny",
-                    "IPAddressDeny",
-                    "SystemCallFilter",
-                ]
+                resolve_in(system(), ProcessPrivileges::ROOT, &actions),
+                resolve_in(system(), ProcessPrivileges::ROOT, &[])
             );
+
+            // Only the options a user manager applies without the user namespace, whatever `no_new_privs`
+            for no_new_privs in [false, true] {
+                let privileges = ProcessPrivileges {
+                    root: false,
+                    no_new_privs,
+                    ambient_sys_ptrace: false,
+                };
+                let names: Vec<_> = resolve_in(systemd::InstanceKind::User, privileges, &actions)
+                    .iter()
+                    .map(|opt| opt.name)
+                    .collect();
+                assert_eq!(
+                    names,
+                    [
+                        "LockPersonality",
+                        "RestrictRealtime",
+                        "MemoryDenyWriteExecute",
+                        "SystemCallArchitectures",
+                        "RestrictAddressFamilies",
+                        "SocketBindDeny",
+                        "IPAddressDeny",
+                        "SystemCallFilter",
+                    ]
+                );
+            }
         }
     }
 

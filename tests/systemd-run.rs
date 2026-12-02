@@ -384,15 +384,12 @@ check(libc.shmctl(shmid, IPC_RMID, None))
 
     /// Run systemd-run for given command, with options
     fn systemd_run(cmd: &[&str], sd_opts: &[String], user: bool) -> Assert {
-        let mut sd_cmd = vec!["systemd-run".to_owned()];
-        if user {
-            sd_cmd.extend([
-                "--user".to_owned(),
-                "-M".to_owned(),
-                format!("{}@.host", env::var("TEST_USER").unwrap()),
-            ]);
-        }
-        sd_cmd.extend(["-P", "-G", "--wait"].into_iter().map(ToOwned::to_owned));
+        let mut sd_cmd = if user {
+            user_manager_command("systemd-run")
+        } else {
+            Command::new("systemd-run")
+        };
+        sd_cmd.args(["-P", "-G", "--wait"]);
         for sd_opt in sd_opts {
             // Some options are supported in systemd unit files but not by systemd-run, work around that
             let sd_opt = match sd_opt.as_str() {
@@ -401,22 +398,19 @@ check(libc.shmctl(shmid, IPC_RMID, None))
                 "RestrictAddressFamilies=none" => "RestrictAddressFamilies=",
                 s => s,
             };
-            sd_cmd.extend(["-p", sd_opt].into_iter().map(ToOwned::to_owned));
+            sd_cmd.args(["-p", sd_opt]);
         }
-        sd_cmd.extend(
-            ["-p", "Environment=LANG=C", "--"]
-                .into_iter()
-                .map(ToOwned::to_owned),
-        );
-        sd_cmd.extend(cmd.iter().map(|s| (*s).to_owned()));
+        sd_cmd.args(["-p", "Environment=LANG=C", "--"]).args(cmd);
         eprintln!(
             "{}",
-            shlex::try_join(sd_cmd.iter().map(AsRef::as_ref)).unwrap()
-        );
-        let assrt = Command::new(&sd_cmd[0])
-            .args(&sd_cmd[1..])
+            shlex::try_join(
+                iter::once(sd_cmd.get_program())
+                    .chain(sd_cmd.get_args())
+                    .map(|arg| arg.to_str().unwrap())
+            )
             .unwrap()
-            .assert();
+        );
+        let assrt = sd_cmd.unwrap().assert();
         // eprintln!("{}", String::from_utf8_lossy(&assrt.get_output().stdout));
         // eprintln!("{}", String::from_utf8_lossy(&assrt.get_output().stderr));
         assrt.success()
@@ -518,6 +512,28 @@ check(libc.shmctl(shmid, IPC_RMID, None))
             assert!(sd_opts.iter().any(|o| o == opt));
             let _ = systemd_run(cmd, &sd_opts, false);
         }
+    }
+
+    /// Build a command acting on the test user's manager
+    fn user_manager_command(program: &str) -> Command {
+        let mut cmd = Command::new(program);
+        let machine = format!("{}@.host", env::var("TEST_USER").unwrap());
+        cmd.args(["--user", "-M", &machine]);
+        cmd
+    }
+
+    /// Start `sleep` in a unit of the test user's manager with `systemd-run` arguments, wait for its exec, and return
+    /// its PID
+    fn start_user_sleep(unit: &str, args: &[&str]) -> String {
+        user_manager_command("systemd-run")
+            .args(["--unit", unit, "--service-type=exec"])
+            .args(args)
+            .args(["sleep", "infinity"])
+            .unwrap();
+        let show = user_manager_command("systemctl")
+            .args(["show", "-P", "MainPID", unit])
+            .unwrap();
+        str::from_utf8(&show.stdout).unwrap().trim_end().to_owned()
     }
 
     /// PID of the oldest process of the test user, kept running by lingering in the test environment
@@ -3095,21 +3111,8 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
         // Join, by pidfd and by `/proc/PID/ns/user`, the user namespace of a process of another unit of the test
         // user's manager
         const HOLDER_UNIT: &str = "shh-test-userns-holder";
-        let machine = format!("{}@.host", env::var("TEST_USER").unwrap());
-        let user_cmd = |program| {
-            let mut cmd = Command::new(program);
-            cmd.args(["--user", "-M", &machine]);
-            cmd
-        };
         // Wait for sleep to exec inside the holder's user namespace
-        user_cmd("systemd-run")
-            .args(["--unit", HOLDER_UNIT, "--service-type=exec"])
-            .args(["-p", "PrivateUsers=true", "sleep", "infinity"])
-            .unwrap();
-        let show = user_cmd("systemctl")
-            .args(["show", "-P", "MainPID", HOLDER_UNIT])
-            .unwrap();
-        let pid = str::from_utf8(&show.stdout).unwrap().trim_end().to_owned();
+        let pid = start_user_sleep(HOLDER_UNIT, &["-p", "PrivateUsers=true"]);
         let script =
             "import os, sys; os.setns(os.open(f'/proc/{sys.argv[1]}/ns/user', os.O_RDONLY), 0)";
         for cmd in [
@@ -3126,6 +3129,23 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
         ] {
             profile_and_run(cmd, true);
         }
-        user_cmd("systemctl").args(["stop", HOLDER_UNIT]).unwrap();
+        user_manager_command("systemctl")
+            .args(["stop", HOLDER_UNIT])
+            .unwrap();
+    }
+
+    #[test]
+    fn systemd_run_inspect_other_process_user_instance() {
+        // Read ptrace-guarded `/proc` entries of a process of another unit of the test user's manager
+        const HOLDER_UNIT: &str = "shh-test-inspect-holder";
+        let pid = start_user_sleep(HOLDER_UNIT, &[]);
+        let exe = format!("/proc/{pid}/exe");
+        let environ = format!("/proc/{pid}/environ");
+        for cmd in [["readlink", exe.as_str()], ["cat", environ.as_str()]] {
+            profile_and_run(&cmd, true);
+        }
+        user_manager_command("systemctl")
+            .args(["stop", HOLDER_UNIT])
+            .unwrap();
     }
 }

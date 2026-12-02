@@ -8,6 +8,7 @@ use std::{
 };
 
 use itertools::Itertools as _;
+use nix::libc::pid_t;
 
 use super::{
     ExtractArg as _, HandlerError, SyscallHandler, integer_arg, path_arg,
@@ -19,7 +20,7 @@ use crate::{
         BufferExpression, BufferType, Expression, IntegerExpression, IntegerExpressionValue,
         Syscall,
     },
-    summarize::{ProcessDirs, ProgramState, action::ProgramAction},
+    summarize::{ProgramState, action::ProgramAction},
 };
 
 /// Whether a path syscall acts on the target of the path's last component when it is a symlink
@@ -126,7 +127,7 @@ impl PathHandler {
             return Ok(None);
         };
         if traverse {
-            traverse_path(&mut path, &dirs.root, follow, actions);
+            traverse_path(&mut path, state, sc.pid, follow, actions);
         }
         if matches!(self.follow, FollowSymlink::Never) && !sc.is_successful() {
             // A call failing on an absent entry does not act on it
@@ -292,11 +293,10 @@ impl MountHandler {
         }
         // Options are separated by commas, and those taking a value hold it after an `=`; depending on the filesystem
         // and the option, a value names paths to look up or not: an existing path counts as looked up
-        let dirs = state.dirs.get(sc.pid);
         split_unescaped(data, b',')
             .filter_map(|option| option.splitn(2, |&b| b == b'=').nth(1))
             .flat_map(option_value_paths)
-            .for_each(|path| read_existing_mount_path(&path, &dirs, actions));
+            .for_each(|path| read_existing_mount_path(&path, state, sc.pid, actions));
         Ok(())
     }
 }
@@ -335,7 +335,7 @@ impl SyscallHandler for MountHandler {
         // counts as looked up
         let source = self.source.path.extract(sc)?;
         if !source.is_null() {
-            read_existing_mount_path(path_arg(source)?, &state.dirs.get(sc.pid), actions);
+            read_existing_mount_path(path_arg(source)?, state, sc.pid, actions);
         }
         self.handle_data(sc, actions, state)
     }
@@ -360,9 +360,8 @@ impl SyscallHandler for FsconfigHandler {
             // Depending on the filesystem and the key, a string value names paths to look up or not: an existing path
             // counts as looked up
             let value = path_arg(self.value.path.extract(sc)?)?;
-            let dirs = state.dirs.get(sc.pid);
             option_value_paths(value.as_os_str().as_bytes())
-                .for_each(|path| read_existing_mount_path(&path, &dirs, actions));
+                .for_each(|path| read_existing_mount_path(&path, state, sc.pid, actions));
         } else if cmd.is_any_flag_set(&["FSCONFIG_SET_PATH", "FSCONFIG_SET_PATH_EMPTY"]) {
             self.value.handle(sc, actions, state)?;
         }
@@ -432,18 +431,23 @@ fn option_value_paths(value: &[u8]) -> impl Iterator<Item = PathBuf> {
         .unique()
 }
 
-/// Push the reads of a path a mount may look up, following symlinks, if that path exists
-fn read_existing_mount_path(path: &Path, dirs: &ProcessDirs, actions: &mut Vec<ProgramAction>) {
-    let Some(mut resolved) = resolve_path(path, None, dirs) else {
+/// Record a mount's possible lookup of a path
+fn read_existing_mount_path(
+    path: &Path,
+    state: &ProgramState,
+    caller: pid_t,
+    actions: &mut Vec<ProgramAction>,
+) {
+    let Some(mut resolved) = resolve_path(path, None, &state.dirs.get(caller)) else {
         return;
     };
-    let mut reads = Vec::new();
+    let mut walk_actions = Vec::new();
     // An empty path designates the working directory, already resolved
     if !path.as_os_str().is_empty() {
-        traverse_path(&mut resolved, &dirs.root, true, &mut reads);
+        traverse_path(&mut resolved, state, caller, true, &mut walk_actions);
     }
     if resolved.exists() {
-        actions.append(&mut reads);
+        actions.append(&mut walk_actions);
         actions.push(ProgramAction::Read(resolved));
     }
 }

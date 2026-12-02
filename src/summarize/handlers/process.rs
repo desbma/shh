@@ -73,7 +73,7 @@ impl SyscallHandler for ChdirHandler {
             Self::WorkingFd(fd) => fd_path(fd.extract(sc)?),
         };
         if let Some(mut dir) = dir {
-            traverse_path(&mut dir, &dirs.root, true, actions);
+            traverse_path(&mut dir, state, sc.pid, true, actions);
             debug_assert!(dir.is_absolute());
             actions.push(ProgramAction::Read(dir.clone()));
             drop(dirs);
@@ -251,7 +251,7 @@ impl SyscallHandler for ExecHandler {
         // The process gets its credentials from the first file of the chain that is not a script
         let mut privileges_checked = !sc.is_successful();
         while let Some(mut cur_path) = next_path {
-            traverse_path(&mut cur_path, &dirs.root, true, actions);
+            traverse_path(&mut cur_path, state, sc.pid, true, actions);
             actions.push(ProgramAction::Exec(cur_path.clone()));
             let shebang_interpreter = read_shebang_interpreter(&cur_path);
             if !privileges_checked && shebang_interpreter.is_none() {
