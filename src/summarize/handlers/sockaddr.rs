@@ -1349,7 +1349,7 @@ mod tests {
             sc
         };
         let bound = "UDP:[127.0.0.1:5000]";
-        for (created, passing, used, recorded) in [
+        for (created, passing, used, recorded, inspected) in [
             // Passed by each pair of calls, in either trace order
             (
                 "socket:[7]",
@@ -1359,6 +1359,7 @@ mod tests {
                 ],
                 fd_expr(5, "socket:[7]"),
                 true,
+                None,
             ),
             (
                 "socket:[7]",
@@ -1368,6 +1369,7 @@ mod tests {
                 ],
                 fd_expr(5, "socket:[7]"),
                 true,
+                None,
             ),
             (
                 "socket:[7]",
@@ -1377,6 +1379,7 @@ mod tests {
                 ],
                 fd_expr(5, "socket:[7]"),
                 true,
+                None,
             ),
             // Passed bound, its details decoded, in either trace order
             (
@@ -1387,6 +1390,7 @@ mod tests {
                 ],
                 fd_expr(5, bound),
                 true,
+                None,
             ),
             (
                 "UDP:[7]",
@@ -1396,6 +1400,7 @@ mod tests {
                 ],
                 fd_expr(5, bound),
                 true,
+                None,
             ),
             // Duplicated before its sender's line
             (
@@ -1407,6 +1412,7 @@ mod tests {
                 ],
                 fd_expr(6, bound),
                 true,
+                None,
             ),
             // Taken from its process, unbound or bound
             (
@@ -1414,12 +1420,14 @@ mod tests {
                 vec![pidfd_getfd("pid:1000", "UDP:[7]")],
                 fd_expr(12, "UDP:[7]"),
                 true,
+                Some(ProgramAction::InspectTracedProcess),
             ),
             (
                 "UDP:[7]",
                 vec![pidfd_getfd("pid:1000", bound)],
                 fd_expr(12, bound),
                 true,
+                Some(ProgramAction::InspectTracedProcess),
             ),
             // Taken from a process outside the tracer's PID namespace
             (
@@ -1427,6 +1435,7 @@ mod tests {
                 vec![pidfd_getfd("anon_inode:[pidfd]", "UDP:[9]")],
                 fd_expr(12, "UDP:[9]"),
                 false,
+                Some(ProgramAction::InspectUntracedProcess),
             ),
             // Received under the number of an inherited socket, from outside the service
             (
@@ -1437,6 +1446,7 @@ mod tests {
                 ],
                 fd_expr(3, "UDP:[9]"),
                 false,
+                None,
             ),
             // Received without metadata under the number of an inherited socket
             (
@@ -1447,6 +1457,7 @@ mod tests {
                 ],
                 int_literal(3),
                 false,
+                None,
             ),
             // Sent through the number of a tracked socket that an untracked one reuses
             (
@@ -1457,6 +1468,7 @@ mod tests {
                 ],
                 fd_expr(5, "TCP:[10]"),
                 false,
+                None,
             ),
         ] {
             let mut activities = vec![inet_activity(
@@ -1464,6 +1476,7 @@ mod tests {
                 NetworkActivityKind::SocketCreation,
                 ActivityAddress::None,
             )];
+            activities.extend(inspected);
             if recorded {
                 activities.extend([
                     inet_activity(

@@ -1489,6 +1489,10 @@ impl OptionSpec for CapabilityBoundingSet {
                     OptionValueEffect::DenySyscalls(DenySyscalls::Single("process_vm_readv")),
                     OptionValueEffect::DenySyscalls(DenySyscalls::Single("process_vm_writev")),
                     OptionValueEffect::DenySyscalls(DenySyscalls::Single("kcmp")),
+                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("migrate_pages")),
+                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("move_pages")),
+                    OptionValueEffect::DenyAction(DeniableAction::InspectTracedProcess),
+                    OptionValueEffect::DenyAction(DeniableAction::InspectUntracedProcess),
                 ]),
             ),
             // CAP_SYS_RAWIO: too complex?
@@ -1638,7 +1642,7 @@ fn path_option_denial_options(denied: &DeniableAction) -> Vec<OptionWithValue<&'
     match denied {
         // Denied by the replacement options as well
         DeniableAction::ExecGrantingPrivileges
-        | DeniableAction::InspectOtherProcess
+        | DeniableAction::InspectUntracedProcess
         | DeniableAction::JoinUserNamespace => Vec::new(),
         DeniableAction::HostMountNamespace => vec![OptionWithValue {
             name: "PrivateMounts",

@@ -110,6 +110,17 @@ fn fd_number(fd: &Expression) -> Result<RawFd, HandlerError> {
     RawFd::try_from(value).map_err(|_| err_value!(value, i64 => RawFd))
 }
 
+/// Tell whether a descriptor argument is a pidfd
+fn is_pidfd(fd: &Expression) -> bool {
+    fd.metadata().is_some_and(|m| {
+        // strace shows the path of a pidfd whose process is outside its PID namespace, in one of two forms
+        m == b"anon_inode:[pidfd]"
+            || m.starts_with(b"pidfd:")
+            || m.strip_prefix(b"pid:")
+                .is_some_and(|pid| pid.first().is_some_and(u8::is_ascii_digit))
+    })
+}
+
 /// Get the process a pidfd argument designates, if the tracer sees it
 fn pidfd_pid(pidfd: &Expression) -> Result<Option<pid_t>, HandlerError> {
     // strace shows the path of a pidfd whose process is outside its PID namespace
@@ -254,6 +265,29 @@ pub(crate) mod tests {
             value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(name.to_owned())),
             metadata: None,
         })
+    }
+
+    /// Build a successful syscall made by a process
+    pub(crate) fn proc_syscall(
+        pid: pid_t,
+        name: &str,
+        args: Vec<Expression>,
+        ret_val: i64,
+    ) -> Syscall {
+        let mut sc = make_syscall(name, args, ret_val);
+        sc.pid = pid;
+        sc
+    }
+
+    /// Build a `clone3` call creating a child process with the given flags
+    pub(crate) fn clone3(pid: pid_t, child_pid: pid_t, flags: &[&str]) -> Syscall {
+        let args = HashMap::from([("flags".to_owned(), binary_or_flags(flags))]);
+        proc_syscall(
+            pid,
+            "clone3",
+            vec![Expression::Struct(args)],
+            i64::from(child_pid),
+        )
     }
 
     // Helper to create a BinaryOr flag expression

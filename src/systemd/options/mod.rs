@@ -452,7 +452,8 @@ pub(crate) enum DeniableAction {
     ExecGrantingPrivileges,
     HostMountNamespace,
     HugePageMemoryMapping,
-    InspectOtherProcess,
+    InspectTracedProcess,
+    InspectUntracedProcess,
     JoinUserNamespace,
     KillOther,
     LockMemoryMapping,
@@ -490,7 +491,8 @@ impl DeniableAction {
             Self::HugePageMemoryMapping => {
                 matches!(action, ProgramAction::HugePageMemoryMapping)
             }
-            Self::InspectOtherProcess => matches!(action, ProgramAction::InspectOtherProcess),
+            Self::InspectTracedProcess => matches!(action, ProgramAction::InspectTracedProcess),
+            Self::InspectUntracedProcess => matches!(action, ProgramAction::InspectUntracedProcess),
             Self::JoinUserNamespace => matches!(action, ProgramAction::JoinUserNamespace),
             Self::KillOther => matches!(action, ProgramAction::KillOther),
             Self::LockMemoryMapping => matches!(action, ProgramAction::LockMemoryMapping),
@@ -920,14 +922,7 @@ impl OptionContext<'_> {
             root: self.root,
             same_mount: false,
         };
-        traverse_path_within(
-            &mut resolved,
-            &walk,
-            None,
-            &HashSet::new(),
-            true,
-            &mut Vec::new(),
-        );
+        traverse_path_within(&mut resolved, &walk, None, true, &mut Vec::new());
         #[expect(clippy::unwrap_used)] // the walk stays below its root
         Path::new("/").join(resolved.strip_prefix(self.root).unwrap())
     }
@@ -1034,7 +1029,7 @@ pub(crate) fn build_options(ctx: &OptionContext<'_>) -> Vec<OptionDescription> {
                 if spec.implies_user_namespace() {
                     denied.extend([
                         DeniableAction::JoinUserNamespace,
-                        DeniableAction::InspectOtherProcess,
+                        DeniableAction::InspectUntracedProcess,
                     ]);
                 }
             }

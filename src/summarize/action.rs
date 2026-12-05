@@ -35,8 +35,10 @@ pub(crate) enum ProgramAction {
     HostMountNamespace,
     /// Request memory backed by huge pages
     HugePageMemoryMapping,
-    /// Access an entry of the procfs directory of a process outside the trace
-    InspectOtherProcess,
+    /// Access resources of a traced process outside the caller's thread group
+    InspectTracedProcess,
+    /// Access resources of a process outside the trace
+    InspectUntracedProcess,
     /// Join a user namespace, or a namespace of unknown type
     JoinUserNamespace,
     /// Send signal to other process ("other" being defined as requiring `CAP_KILL`)
