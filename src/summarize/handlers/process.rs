@@ -23,7 +23,7 @@ use nix::{
 use super::{
     ExtractArg as _, HandlerError, PathHandler, SyscallHandler,
     fd_fs::fd_path,
-    fd_label, integer_arg, path_arg, pidfd_pid,
+    fd_label, integer_arg, is_pidfd, path_arg, pidfd_pid,
     walk::{resolve_path, traverse_path},
 };
 use crate::{
@@ -144,20 +144,27 @@ impl SyscallHandler for SpawnHandler {
         let child_pid = TryInto::<pid_t>::try_into(child_pid)
             .map_err(|_| err_value!(child_pid, i64 => pid_t))?;
 
-        let (share_fd_table, share_dirs) = if let Some(clone_args) = self.clone_args.extract(sc)? {
-            let members = unpack_expr!(clone_args, Expression::Struct(members) => members);
-            let flags = integer_arg(unpack_struct_member!(members, "flags"))?;
-            (
-                flags.is_flag_set("CLONE_FILES"),
-                flags.is_flag_set("CLONE_FS"),
-            )
-        } else {
-            (false, false)
+        let flags = match self.clone_args.extract(sc)? {
+            Some(clone_args) => {
+                let members = unpack_expr!(clone_args, Expression::Struct(members) => members);
+                integer_arg(unpack_struct_member!(members, "flags"))?
+            }
+            // Fork-like calls set no flag
+            None => &IntegerExpressionValue::Literal(0),
         };
         state
             .proc_fd
-            .add_child_proc(sc.pid, child_pid, share_fd_table);
-        state.dirs.add_child_proc(sc.pid, child_pid, share_dirs);
+            .add_child_proc(sc.pid, child_pid, flags.is_flag_set("CLONE_FILES"));
+        state
+            .dirs
+            .add_child_proc(sc.pid, child_pid, flags.is_flag_set("CLONE_FS"));
+        let group = if flags.is_flag_set("CLONE_THREAD") {
+            // The process of a handled call is traced, its thread group known
+            state.thread_groups.get(&sc.pid).copied().unwrap_or(sc.pid)
+        } else {
+            child_pid
+        };
+        state.thread_groups.insert(child_pid, group);
         state.spawned = Some(child_pid);
         Ok(())
     }
@@ -206,7 +213,11 @@ impl SyscallHandler for SetnsHandler {
         if !sc.is_successful() {
             return Ok(());
         }
-        let label = self.fd.extract(sc)?.metadata().map(fd_label);
+        let fd = self.fd.extract(sc)?;
+        if is_pidfd(fd) {
+            actions.extend(state.process_inspection(sc.pid, pidfd_pid(fd)?));
+        }
+        let label = fd.metadata().map(fd_label);
         let nstype = integer_arg(self.nstype.extract(sc)?)?;
         // Without a type, the namespace has the type of the descriptor, unknown for a namespace pinned at a path
         let typed_by_fd = nstype.value() == Some(0);
@@ -511,8 +522,9 @@ mod tests {
         summarize::{
             MAX_HELD_ITEMS,
             handlers::tests::{
-                actions, binary_or_flags, buf_expr, call_item, dispatch, fd_expr, int_literal,
-                item_actions, make_failed_syscall, make_syscall, named_symbol, summarize_syscall,
+                actions, binary_or_flags, buf_expr, call_item, clone3, dispatch, fd_expr,
+                int_literal, item_actions, make_failed_syscall, make_syscall, named_symbol,
+                proc_syscall, summarize_syscall,
             },
             program_state,
             syscall_map::SYSCALL_MAP,
@@ -531,27 +543,9 @@ mod tests {
         "CLONE_THREAD",
     ];
 
-    /// Build a successful syscall made by a process
-    fn proc_syscall(pid: pid_t, name: &str, args: Vec<Expression>, ret_val: i64) -> Syscall {
-        let mut sc = make_syscall(name, args, ret_val);
-        sc.pid = pid;
-        sc
-    }
-
     /// Build a path syscall made by a process
     fn path_syscall(pid: pid_t, name: &str, path: impl AsRef<[u8]>) -> Syscall {
         proc_syscall(pid, name, vec![buf_expr(path.as_ref())], 0)
-    }
-
-    /// Build a `clone3` call creating a child process with the given flags
-    fn clone3(pid: pid_t, child_pid: pid_t, flags: &[&str]) -> Syscall {
-        let args = HashMap::from([("flags".to_owned(), binary_or_flags(flags))]);
-        proc_syscall(
-            pid,
-            "clone3",
-            vec![Expression::Struct(args)],
-            i64::from(child_pid),
-        )
     }
 
     /// Build a successful syscall made by the test process
@@ -1138,6 +1132,7 @@ x86_Thread_features_locked:
             (Some("cgroup:[4026531840]"), int_literal(0), false),
             (Some("ipc:[4026531840]"), int_literal(0), false),
             (Some("mnt:[4026531840]"), int_literal(0), false),
+            // A namespace descriptor names no process
             (Some("pid:[4026531840]"), int_literal(0), false),
             (Some("time:[4026531840]"), int_literal(0), false),
             (Some("uts:[4026531840]"), int_literal(0), false),
@@ -1149,8 +1144,13 @@ x86_Thread_features_locked:
             (Some("pid:781"), named_symbol("CLONE_NEWNET"), false),
         ] {
             let sc = make_syscall("setns", vec![fd(metadata), nstype], 0);
-            let expected = joins.then_some(ProgramAction::JoinUserNamespace);
-            assert_eq!(actions([sc]), expected.as_slice());
+            // The pidfd names a process outside the trace
+            let mut expected: Vec<_> = (metadata == Some("pid:781"))
+                .then_some(ProgramAction::InspectUntracedProcess)
+                .into_iter()
+                .collect();
+            expected.extend(joins.then_some(ProgramAction::JoinUserNamespace));
+            assert_eq!(actions([sc]), expected);
         }
 
         // Called directly, the summarizer dropping a failed call before its handler
@@ -1189,6 +1189,9 @@ x86_Thread_features_locked:
         ] {
             let dir = Path::new(dir);
             let mut expected = vec![ProgramAction::Read("/jail".into())];
+            // The pidfd names a process outside the trace
+            expected
+                .extend((metadata == "pid:781").then_some(ProgramAction::InspectUntracedProcess));
             expected.extend(joins_user.then_some(ProgramAction::JoinUserNamespace));
             expected.extend([
                 ProgramAction::Create(dir.join("abs")),
@@ -1205,6 +1208,98 @@ x86_Thread_features_locked:
                 expected
             );
         }
+    }
+
+    #[test]
+    fn pidfd_process_inspection() {
+        // Reaching the descriptors or namespaces of a process through its pidfd accesses it
+        let untraced = Some(ProgramAction::InspectUntracedProcess);
+        let traced = Some(ProgramAction::InspectTracedProcess);
+        for (pidfd, expected) in [
+            ("pid:3000", untraced.clone()),
+            // A process outside the tracer's PID namespace, in each pidfd path form
+            ("pidfd:[12345]", untraced.clone()),
+            ("anon_inode:[pidfd]", untraced),
+            ("pid:2000", traced),
+            // The caller's own thread group
+            ("pid:1001", None),
+            ("pid:1000", None),
+        ] {
+            for call in [
+                proc_syscall(
+                    1000,
+                    "setns",
+                    vec![fd_expr(3, pidfd), named_symbol("CLONE_NEWNET")],
+                    0,
+                ),
+                proc_syscall(
+                    1000,
+                    "pidfd_getfd",
+                    vec![fd_expr(3, pidfd), int_literal(0), int_literal(0)],
+                    4,
+                ),
+                proc_syscall(
+                    1000,
+                    "ioctl",
+                    vec![
+                        fd_expr(3, pidfd),
+                        named_symbol("PIDFD_GET_NET_NAMESPACE"),
+                        int_literal(0),
+                    ],
+                    4,
+                ),
+            ] {
+                assert_eq!(
+                    actions([
+                        clone3(1000, 1001, THREAD_FLAGS),
+                        proc_syscall(1000, "fork", vec![], 2000),
+                        call,
+                    ]),
+                    expected.as_slice()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thread_group_inspection() {
+        // A thread is in the thread group of its creator until it exits or takes the place of its leader
+        let readlink =
+            |pid, target: pid_t| path_syscall(pid, "readlink", format!("/proc/{target}/exe"));
+        let traced = ProgramAction::InspectTracedProcess;
+        assert_eq!(
+            item_actions([
+                call_item(clone3(1000, 1001, THREAD_FLAGS)),
+                call_item(clone3(1001, 1002, THREAD_FLAGS)),
+                call_item(proc_syscall(1000, "fork", vec![], 2000)),
+                call_item(readlink(1001, 1000)),
+                call_item(readlink(1002, 1001)),
+                call_item(readlink(2000, 1001)),
+                call_item(readlink(1000, 2000)),
+                // PIDs of exited or superseding threads, reused by processes
+                TraceItem::Process(ProcessEvent::Exit { pid: 1001 }),
+                TraceItem::Process(ProcessEvent::Superseded {
+                    leader_pid: 1000,
+                    exec_tid: 1002,
+                }),
+                call_item(proc_syscall(2000, "fork", vec![], 1001)),
+                call_item(proc_syscall(2000, "fork", vec![], 1002)),
+                call_item(readlink(1001, 1000)),
+                call_item(readlink(1002, 1000)),
+            ]),
+            [
+                ProgramAction::Read("/proc/1000/exe".into()),
+                ProgramAction::Read("/proc/1001/exe".into()),
+                traced.clone(),
+                ProgramAction::Read("/proc/1001/exe".into()),
+                traced.clone(),
+                ProgramAction::Read("/proc/2000/exe".into()),
+                traced.clone(),
+                ProgramAction::Read("/proc/1000/exe".into()),
+                traced,
+                ProgramAction::Read("/proc/1000/exe".into()),
+            ]
+        );
     }
 
     #[test]
@@ -1243,6 +1338,22 @@ x86_Thread_features_locked:
                 ProgramAction::Read("/a".into()),
                 ProgramAction::Read("/a/sub".into()),
                 ProgramAction::Create("/a/sub/new".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn released_thread_keeps_thread_group() {
+        // A thread created by a released call of a process of unknown creation stays in its creator's thread group
+        assert_eq!(
+            actions([
+                path_syscall(1000, "chdir", "/"),
+                clone3(2000, 2001, THREAD_FLAGS),
+                path_syscall(2001, "readlink", "/proc/2000/exe"),
+            ]),
+            [
+                ProgramAction::Read("/".into()),
+                ProgramAction::Read("/proc/2000/exe".into()),
             ]
         );
     }

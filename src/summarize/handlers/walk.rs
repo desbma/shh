@@ -1,13 +1,13 @@
 //! Path resolution and walks
 
 use std::{
-    collections::HashSet,
     ffi::OsStr,
     os::unix::ffi::OsStrExt as _,
     path::{Component, Path, PathBuf},
     sync::LazyLock,
 };
 
+use itertools::Itertools as _;
 use nix::libc::pid_t;
 use path_clean::PathClean as _;
 
@@ -62,23 +62,15 @@ pub(super) fn traverse_path(
         root: &dirs.root,
         same_mount: false,
     };
-    traverse_path_within(
-        in_path,
-        &walk,
-        Some(caller),
-        &state.known_pids,
-        follow_last,
-        actions,
-    );
+    traverse_path_within(in_path, &walk, Some((caller, state)), follow_last, actions);
 }
 
-/// Resolve the path within the bounds of a walk, as passed to a syscall by `caller` if a process did, following its
-/// final symlink only if `follow_last`, and record the actions of the walk
+/// Resolve the path within the bounds of a walk, as passed to a syscall by a traced `caller` if a process did,
+/// following its final symlink only if `follow_last`, and record the actions of the walk
 pub(crate) fn traverse_path_within(
     in_path: &mut PathBuf,
     walk: &PathWalk<'_>,
-    caller: Option<pid_t>,
-    trace_pids: &HashSet<pid_t>,
+    caller: Option<(pid_t, &ProgramState)>,
     follow_last: bool,
     actions: &mut Vec<ProgramAction>,
 ) {
@@ -106,13 +98,18 @@ pub(crate) fn traverse_path_within(
             Component::Normal(name) => {
                 let path = resolved.join(name);
                 let follow = follow_last || !components.as_path().as_os_str().is_empty();
-                if caller.is_some() && is_other_process_entry(&path, walk.root, trace_pids) {
-                    walk_actions.push(ProgramAction::InspectOtherProcess);
+                // The procfs of the caller is the one below its root, whatever bounds the walk
+                if let Some((caller, state)) = caller
+                    && let Some(pid) = process_entry_pid(&path, &state.dirs.get(caller).root)
+                {
+                    walk_actions.extend(state.process_inspection(caller, Some(pid)));
                 }
                 // The procfs links naming the process reading them are resolved for the caller
                 if follow
                     && let Some(target) = caller
-                        .and_then(|caller| own_proc_link_target(&path, walk.root, caller))
+                        .and_then(|(caller, state)| {
+                            own_proc_link_target(&path, &state.dirs.get(caller).root, caller)
+                        })
                         .or_else(|| path.read_link().ok())
                 {
                     if link_count >= MAX_LINK_COUNT {
@@ -155,21 +152,11 @@ fn own_proc_link_target(path: &Path, root: &Path, pid: pid_t) -> Option<PathBuf>
     }
 }
 
-/// Tell whether a path is an entry of the directory of a process outside the trace, in the procfs below a root
-fn is_other_process_entry(path: &Path, root: &Path, trace_pids: &HashSet<pid_t>) -> bool {
-    let Ok(mut names) = path
-        .strip_prefix(root)
-        .and_then(|p| p.strip_prefix("proc"))
-        .map(Path::iter)
-    else {
-        return false;
-    };
-    let (Some(pid), Some(_), None) = (names.next(), names.next(), names.next()) else {
-        return false;
-    };
-    pid.to_str()
-        .and_then(|pid| pid.parse().ok())
-        .is_some_and(|pid| !trace_pids.contains(&pid))
+/// Get the process whose directory a path is an entry of, in the procfs below a root
+fn process_entry_pid(path: &Path, root: &Path) -> Option<pid_t> {
+    let entry = path.strip_prefix(root).ok()?.strip_prefix("proc").ok()?;
+    let (pid, _) = entry.iter().collect_tuple()?;
+    pid.to_str()?.parse().ok()
 }
 
 /// Get the path fd metadata names, unless it names no file of the filesystem tree
@@ -197,7 +184,7 @@ mod tests {
     fn traverse_own(in_path: &mut PathBuf, actions: &mut Vec<ProgramAction>) {
         let pid = pid_t::try_from(process::id()).unwrap();
         let mut state = ProgramState::new("/", false);
-        state.known_pids.insert(pid);
+        state.thread_groups.insert(pid, pid);
         traverse_path(in_path, &state, pid, true, actions);
     }
 
@@ -389,25 +376,35 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         let mut state = ProgramState::new("/", false);
+        // 1002 is a thread of 1000, sharing its directories
+        state.dirs.add_child_proc(1000, 1002, true);
         state.dirs.get_mut(1000).root = root.to_owned();
-        state.known_pids.extend([1000, 1001]);
-        for (path, inspects) in [
-            ("proc/2000/exe", true),
-            ("proc/2000/root/etc/passwd", true),
-            ("proc/2000/fd/0", true),
-            ("proc/2000/status", true),
-            ("proc/2000/task/2001/status", true),
-            ("proc/2000", false),
-            // Processes of the trace
-            ("proc/1000/exe", false),
-            ("proc/1001/environ", false),
+        state.dirs.get_mut(1001).root = root.to_owned();
+        state
+            .thread_groups
+            .extend([(1000, 1000), (1001, 1001), (1002, 1000)]);
+        let untraced = Some(ProgramAction::InspectUntracedProcess);
+        let traced = Some(ProgramAction::InspectTracedProcess);
+        for (caller, path, expected) in [
+            (1000, "proc/2000/exe", untraced.clone()),
+            (1000, "proc/2000/root/etc/passwd", untraced.clone()),
+            (1000, "proc/2000/fd/0", untraced.clone()),
+            (1000, "proc/2000/status", untraced.clone()),
+            (1000, "proc/2000/task/2001/status", untraced.clone()),
+            (1000, "proc/2000", None),
+            (1000, "proc/1001/environ", traced.clone()),
+            (1001, "proc/1000/exe", traced.clone()),
+            (1001, "proc/1002/exe", traced.clone()),
+            // The caller's own thread group
+            (1000, "proc/1000/exe", None),
+            (1000, "proc/1002/exe", None),
+            (1002, "proc/1000/exe", None),
             // Not the procfs of the root
-            ("srv/proc/2000/exe", false),
+            (1000, "srv/proc/2000/exe", None),
         ] {
             let mut in_path = root.join(path);
             let mut actions = Vec::new();
-            traverse_path(&mut in_path, &state, 1000, true, &mut actions);
-            let expected = inspects.then_some(ProgramAction::InspectOtherProcess);
+            traverse_path(&mut in_path, &state, caller, true, &mut actions);
             assert_eq!(actions, expected.as_slice());
         }
     }
@@ -421,14 +418,14 @@ mod tests {
         unix::fs::symlink("/data", root.join("proc/2000/root")).unwrap();
         let mut state = ProgramState::new("/", false);
         state.dirs.get_mut(1000).root = root.to_owned();
-        state.known_pids.insert(1000);
+        state.thread_groups.insert(1000, 1000);
         let mut in_path = root.join("proc/2000/root/file");
         let mut actions = Vec::new();
         traverse_path(&mut in_path, &state, 1000, true, &mut actions);
         assert_eq!(
             actions,
             [
-                ProgramAction::InspectOtherProcess,
+                ProgramAction::InspectUntracedProcess,
                 ProgramAction::Read(root.join("proc/2000/root"))
             ]
         );
@@ -444,7 +441,7 @@ mod tests {
         fs::create_dir(&proc).unwrap();
         let mut state = ProgramState::new("/", false);
         state.dirs.get_mut(1000).root = root.to_owned();
-        state.known_pids.insert(1000);
+        state.thread_groups.insert(1000, 1000);
         for (link, target, expected) in [
             ("self", "2000", "1000"),
             ("thread-self", "2000/task/2000", "1000/task/1000"),
@@ -460,6 +457,48 @@ mod tests {
             traverse_path(&mut in_path, &state, 1000, true, &mut actions);
             assert_eq!(actions, [ProgramAction::Read(proc.join(link))]);
             assert_eq!(in_path, proc.join(expected).join("exe"));
+        }
+    }
+
+    #[test]
+    fn traverse_path_within_procfs_bound() {
+        // A walk bounded by the procfs of the caller's root, like openat2 with RESOLVE_IN_ROOT on its descriptor
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let proc = root.join("proc");
+        fs::create_dir(&proc).unwrap();
+        unix::fs::symlink("2000", proc.join("self")).unwrap();
+        let mut state = ProgramState::new("/", false);
+        state.dirs.get_mut(1000).root = root.to_owned();
+        state.thread_groups.insert(1000, 1000);
+        let walk = PathWalk {
+            start: &proc,
+            root: &proc,
+            same_mount: false,
+        };
+        for (path, expected, resolved) in [
+            (
+                "2000/exe",
+                vec![ProgramAction::InspectUntracedProcess],
+                "2000/exe",
+            ),
+            (
+                "self/exe",
+                vec![ProgramAction::Read(proc.join("self"))],
+                "1000/exe",
+            ),
+        ] {
+            let mut in_path = proc.join(path);
+            let mut actions = Vec::new();
+            traverse_path_within(
+                &mut in_path,
+                &walk,
+                Some((1000, &state)),
+                true,
+                &mut actions,
+            );
+            assert_eq!(actions, expected);
+            assert_eq!(in_path, proc.join(resolved));
         }
     }
 }

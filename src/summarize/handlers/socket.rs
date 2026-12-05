@@ -107,7 +107,7 @@ impl SyscallHandler for DupHandler {
     fn handle(
         &self,
         sc: &Syscall,
-        _actions: &mut Vec<ProgramAction>,
+        actions: &mut Vec<ProgramAction>,
         state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
         let new_fd = match sc.ret_val.as_ref().and_then(IntegerExpression::value) {
@@ -122,7 +122,11 @@ impl SyscallHandler for DupHandler {
                 }
                 Some(sc.pid)
             }
-            Some(DupQualifier::Pidfd(pidfd)) => pidfd_pid(pidfd.extract(sc)?)?,
+            Some(DupQualifier::Pidfd(pidfd)) => {
+                let pid = pidfd_pid(pidfd.extract(sc)?)?;
+                actions.extend(state.process_inspection(sc.pid, pid));
+                pid
+            }
             None => Some(sc.pid),
         };
         let old_fd = fd_number(self.fd.extract(sc)?)?;

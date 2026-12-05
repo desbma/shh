@@ -47,8 +47,8 @@ pub(crate) struct ProgramState {
     proc_fd: ProcessFdTracker,
     /// Root and working directories of each process
     dirs: SharedByPid<ProcessDirs>,
-    /// Traced processes, except those whose items are held
-    known_pids: HashSet<pid_t>,
+    /// Thread group leader of each traced thread, except those whose items are held
+    thread_groups: HashMap<pid_t, pid_t>,
     /// System default for `IPV6_V6ONLY` (from net.ipv6.bindv6only sysctl)
     bindv6only_default: bool,
     /// Process created by the last handled call, not yet taken by the summarizer
@@ -66,9 +66,20 @@ impl ProgramState {
                 root: PathBuf::from("/"),
                 cwd: cur_dir.into(),
             }),
-            known_pids: HashSet::new(),
+            thread_groups: HashMap::new(),
             bindv6only_default,
             spawned: None,
+        }
+    }
+
+    /// Get the action of a traced process accessing a process, if outside its thread group
+    ///
+    /// A `None` target is a process the tracer does not see.
+    fn process_inspection(&self, caller: pid_t, target: Option<pid_t>) -> Option<ProgramAction> {
+        match target.and_then(|pid| self.thread_groups.get(&pid)) {
+            Some(group) if self.thread_groups.get(&caller) == Some(group) => None,
+            Some(_) => Some(ProgramAction::InspectTracedProcess),
+            None => Some(ProgramAction::InspectUntracedProcess),
         }
     }
 }
@@ -110,9 +121,9 @@ impl HeldItems {
     ) -> anyhow::Result<()> {
         if !self.started {
             self.started = true;
-            state.known_pids.insert(item.pid());
+            state.thread_groups.insert(item.pid(), item.pid());
         }
-        if !state.known_pids.contains(&item.pid()) {
+        if !state.thread_groups.contains_key(&item.pid()) {
             self.items.push(item);
             if self.items.len() > MAX_HELD_ITEMS {
                 self.release(actions, state)?;
@@ -129,7 +140,6 @@ impl HeldItems {
                     .handle(&syscall, actions, state)
                     .with_context(|| format!("Failed to summarize syscall {syscall:?}"))?;
                 if let Some(pid) = state.spawned.take() {
-                    state.known_pids.insert(pid);
                     let items: Vec<_> = self.items.extract_if(.., |i| i.pid() == pid).collect();
                     for i in items {
                         self.handle(i, actions, state)?;
@@ -137,7 +147,7 @@ impl HeldItems {
                 }
             }
             HeldItem::Process(ProcessEvent::Exit { pid }) => {
-                state.known_pids.remove(&pid);
+                state.thread_groups.remove(&pid);
                 state.proc_fd.remove_proc(pid);
                 state.dirs.remove(pid);
             }
@@ -145,8 +155,8 @@ impl HeldItems {
                 leader_pid,
                 exec_tid,
             }) => {
-                state.known_pids.remove(&exec_tid);
-                state.known_pids.insert(leader_pid);
+                state.thread_groups.remove(&exec_tid);
+                state.thread_groups.insert(leader_pid, leader_pid);
                 state.proc_fd.supersede_proc(leader_pid, exec_tid);
                 state.dirs.supersede(leader_pid, exec_tid);
             }
@@ -167,7 +177,8 @@ impl HeldItems {
             );
         }
         for item in mem::take(&mut self.items) {
-            state.known_pids.insert(item.pid());
+            // A process created by an earlier released item keeps its thread group
+            state.thread_groups.entry(item.pid()).or_insert(item.pid());
             self.handle(item, actions, state)?;
         }
         Ok(())
@@ -306,7 +317,7 @@ mod tests {
 
     use super::*;
     use crate::summarize::handlers::tests::{
-        buf_expr, call_item, item_actions, make_failed_syscall, make_syscall,
+        buf_expr, call_item, clone3, item_actions, make_failed_syscall, make_syscall,
     };
 
     #[test]
@@ -315,14 +326,17 @@ mod tests {
         let mut actions = Vec::new();
         let mut state = program_state();
         let mut held = HeldItems::default();
+        let thread_spawn = clone3(2000, 2001, &["CLONE_VM", "CLONE_SIGHAND", "CLONE_THREAD"]);
         for item in [
             HeldItem::Call(Box::new(make_syscall("fork", vec![], 2000))),
+            HeldItem::Call(Box::new(thread_spawn)),
+            HeldItem::Process(ProcessEvent::Exit { pid: 2001 }),
             HeldItem::Process(ProcessEvent::Exit { pid: 2000 }),
         ] {
             held.handle(item, &mut actions, &mut state).unwrap();
         }
         let mut expected = program_state();
-        expected.known_pids.insert(1000);
+        expected.thread_groups.insert(1000, 1000);
         assert_eq!(state, expected);
     }
 
@@ -346,10 +360,11 @@ mod tests {
             actions,
             [
                 ProgramAction::Read("/jail".into()),
-                ProgramAction::InspectOtherProcess,
+                ProgramAction::InspectUntracedProcess,
                 entry("exe"),
+                ProgramAction::InspectTracedProcess,
                 entry("cwd"),
-                ProgramAction::InspectOtherProcess,
+                ProgramAction::InspectUntracedProcess,
                 entry("root"),
             ]
         );

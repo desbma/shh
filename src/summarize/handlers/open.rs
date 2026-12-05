@@ -98,8 +98,7 @@ impl SyscallHandler for OpenHandler {
         traverse_path_within(
             &mut path,
             &walk,
-            Some(sc.pid),
-            &state.known_pids,
+            Some((sc.pid, state)),
             follow_last,
             actions,
         );

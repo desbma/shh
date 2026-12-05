@@ -2441,10 +2441,17 @@ mod tests {
 
         let (opts, hardening_opts) = test_options_standard(&["CapabilityBoundingSet"]);
 
-        let actions = vec![ProgramAction::Syscalls(["ptrace".into()].into())];
-        let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
-        assert_eq!(candidates.len(), 1);
-        assert!(!candidates[0].to_string().contains("CAP_SYS_PTRACE"));
+        for action in [
+            ProgramAction::Syscalls(["ptrace".into()].into()),
+            ProgramAction::Syscalls(["migrate_pages".into()].into()),
+            ProgramAction::Syscalls(["move_pages".into()].into()),
+            ProgramAction::InspectTracedProcess,
+            ProgramAction::InspectUntracedProcess,
+        ] {
+            let candidates = resolve(&opts, &[action], Path::new("/"), &hardening_opts);
+            assert_eq!(candidates.len(), 1);
+            assert!(!candidates[0].to_string().contains("CAP_SYS_PTRACE"));
+        }
     }
 
     #[test]
@@ -2718,16 +2725,21 @@ mod tests {
         };
         for action in [
             ProgramAction::JoinUserNamespace,
-            ProgramAction::InspectOtherProcess,
+            ProgramAction::InspectUntracedProcess,
         ] {
             let actions = [action];
 
-            // No user namespace in the system instance
-            let system = || systemd::InstanceKind::System;
-            assert_eq!(
-                resolve_in(system(), ProcessPrivileges::ROOT, &actions),
-                resolve_in(system(), ProcessPrivileges::ROOT, &[])
-            );
+            // No user namespace in the system instance, where the capability bounding set covers access checks
+            let system_options = |actions: &[ProgramAction]| {
+                let mut opts = resolve_in(
+                    systemd::InstanceKind::System,
+                    ProcessPrivileges::ROOT,
+                    actions,
+                );
+                opts.retain(|opt| opt.name != "CapabilityBoundingSet");
+                opts
+            };
+            assert_eq!(system_options(&actions), system_options(&[]));
 
             // Only the options a user manager applies without the user namespace, whatever `no_new_privs`
             for no_new_privs in [false, true] {
@@ -2755,6 +2767,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resolve_traced_process_inspection_user_instance() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        // The processes of the trace share the user namespace of the unit
+        let strict = HardeningOptions::strict();
+        let privileges = ProcessPrivileges {
+            root: false,
+            no_new_privs: false,
+            ambient_sys_ptrace: false,
+        };
+        let opts = build_test_options(257, &systemd::InstanceKind::User, &privileges, &strict);
+        assert_eq!(
+            resolve(
+                &opts,
+                &[ProgramAction::InspectTracedProcess],
+                Path::new("/"),
+                &strict
+            ),
+            resolve(&opts, &[], Path::new("/"), &strict)
+        );
     }
 
     #[test]

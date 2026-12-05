@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{ExtractArg as _, HandlerError, SyscallHandler, integer_arg, walk::fd_metadata_path};
+use super::{
+    ExtractArg as _, HandlerError, SyscallHandler, integer_arg, pidfd_pid, walk::fd_metadata_path,
+};
 use crate::{
     strace::{Expression, Syscall},
     summarize::{ProgramState, action::ProgramAction},
@@ -57,8 +59,21 @@ impl SyscallHandler for IoctlHandler {
         &self,
         sc: &Syscall,
         actions: &mut Vec<ProgramAction>,
-        _state: &mut ProgramState,
+        state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
+        /// Requests getting a namespace of the process of a pidfd
+        const PIDFD_NAMESPACE_REQUESTS: [&str; 10] = [
+            "PIDFD_GET_CGROUP_NAMESPACE",
+            "PIDFD_GET_IPC_NAMESPACE",
+            "PIDFD_GET_MNT_NAMESPACE",
+            "PIDFD_GET_NET_NAMESPACE",
+            "PIDFD_GET_PID_FOR_CHILDREN_NAMESPACE",
+            "PIDFD_GET_PID_NAMESPACE",
+            "PIDFD_GET_TIME_FOR_CHILDREN_NAMESPACE",
+            "PIDFD_GET_TIME_NAMESPACE",
+            "PIDFD_GET_USER_NAMESPACE",
+            "PIDFD_GET_UTS_NAMESPACE",
+        ];
         /// Requests changing the attributes of the file of the descriptor
         const SET_ATTRIBUTES_REQUESTS: [&str; 7] = [
             "FS_IOC32_SETFLAGS",
@@ -124,6 +139,9 @@ impl SyscallHandler for IoctlHandler {
         }
         if request.is_any_flag_set(&VIRTUAL_CONSOLE_CONTROL_REQUESTS) {
             actions.push(ProgramAction::ControlVirtualConsole);
+        }
+        if request.is_any_flag_set(&PIDFD_NAMESPACE_REQUESTS) {
+            actions.extend(state.process_inspection(sc.pid, pidfd_pid(self.fd.extract(sc)?)?));
         }
         if request.is_any_flag_set(&SET_ATTRIBUTES_REQUESTS)
             && let Some(path) = fd_path(self.fd.extract(sc)?)

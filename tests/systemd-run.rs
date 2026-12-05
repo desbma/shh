@@ -1433,6 +1433,94 @@ ptrace(PTRACE_DETACH, target_pid)
     }
 
     #[test]
+    fn systemd_run_inspect_process() {
+        // Access other processes through ptrace access checks, requiring CAP_SYS_PTRACE for PID 1, whose permitted
+        // capabilities are full, and for a child with other user and group IDs
+        let script = r#"
+import ctypes, fcntl, os, sys
+
+# Values from x86_64 <sys/syscall.h>
+SYS_migrate_pages = 256
+SYS_move_pages = 279
+SYS_pidfd_getfd = 438
+# Value from <linux/pidfd.h>
+PIDFD_GET_NET_NAMESPACE = 0xff04
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def check(ret):
+    if ret < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return ret
+
+
+def read_entries(pid):
+    os.readlink(f"/proc/{pid}/exe")
+    with open(f"/proc/{pid}/io", "rb") as f:
+        f.read()
+
+
+kind = sys.argv[1]
+if kind == "procfs":
+    read_entries(1)
+elif kind == "child_procfs":
+    ready_r, ready_w = os.pipe()
+    done_r, done_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(done_w)
+        os.setgroups([])
+        os.setresgid(65534, 65534, 65534)
+        os.setresuid(65534, 65534, 65534)
+        os.write(ready_w, b"x")
+        # Exit once the parent closes its end
+        os.read(done_r, 1)
+        os._exit(0)
+    os.close(ready_w)
+    if os.read(ready_r, 1) != b"x":
+        raise RuntimeError("Child exited before reporting readiness")
+    read_entries(pid)
+    os.close(done_w)
+    os.waitpid(pid, 0)
+elif kind == "pidfd_getfd":
+    os.close(check(libc.syscall(SYS_pidfd_getfd, os.pidfd_open(1), 0, 0)))
+elif kind == "setns":
+    os.setns(os.pidfd_open(1), os.CLONE_NEWNET)
+elif kind == "pidfd_ioctl":
+    os.close(fcntl.ioctl(os.pidfd_open(1), PIDFD_GET_NET_NAMESPACE))
+elif kind == "migrate_pages":
+    # Move pages from and to the first node
+    nodes = ctypes.c_ulong(1)
+    check(libc.syscall(SYS_migrate_pages, 1, 2, ctypes.byref(nodes), ctypes.byref(nodes)))
+elif kind == "move_pages":
+    # Query the node of an unmapped page
+    page, status = ctypes.c_void_p(0), ctypes.c_int(0)
+    check(libc.syscall(SYS_move_pages, 1, 1, ctypes.byref(page), None, ctypes.byref(status), 0))
+else:
+    raise ValueError(kind)
+"#;
+        let mut kinds = vec![
+            "procfs",
+            "child_procfs",
+            "pidfd_getfd",
+            "setns",
+            "migrate_pages",
+            "move_pages",
+        ];
+        // Decoded by strace from 7.1
+        if kernel_version() >= (6, 11) && strace_version() >= (7, 1) {
+            kinds.push("pidfd_ioctl");
+        } else {
+            eprintln!("Kernel or strace without pidfd namespace ioctls, skipping them");
+        }
+        for kind in kinds {
+            profile_and_run(&["python3", "-c", script, kind], false);
+        }
+    }
+
+    #[test]
     fn systemd_run_wake_lock() {
         // Take and release a wake lock, requiring CAP_BLOCK_SUSPEND
         if !fs::exists("/sys/power/wake_lock").unwrap() {
