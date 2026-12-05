@@ -1350,7 +1350,7 @@ impl OptionSpec for CapabilityBoundingSet {
         ctx.is_system_instance()
     }
 
-    fn build(&self, _ctx: &OptionContext<'_>) -> OptionDescription {
+    fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
         // Note: we don't want to duplicate the kernel permission checking logic here, which would be
         // a maintenance nightmare, so in most case we over (never under!) simplify the capability's effect
         // or we don't implement it at all if too complex because the risk of breakage is too high
@@ -1450,6 +1450,7 @@ impl OptionSpec for CapabilityBoundingSet {
                 OptionValueEffect::Multiple(vec![
                     OptionValueEffect::DenySyscalls(DenySyscalls::Single("perf_event_open")),
                     OptionValueEffect::DenySyscalls(DenySyscalls::Single("bpf")),
+                    OptionValueEffect::DenyAction(DeniableAction::AdviseOnOtherProcessMemory),
                 ]),
             ),
             // CAP_SETFCAP: too complex?
@@ -1474,7 +1475,18 @@ impl OptionSpec for CapabilityBoundingSet {
             ),
             (
                 "CAP_SYS_NICE",
-                OptionValueEffect::DenySyscalls(DenySyscalls::Class("resources")),
+                OptionValueEffect::Multiple(
+                    [
+                        OptionValueEffect::DenySyscalls(DenySyscalls::Class("resources")),
+                        OptionValueEffect::DenyAction(DeniableAction::AdviseOnOtherProcessMemory),
+                    ]
+                    .into_iter()
+                    // Before 6.12, advice on the caller's own memory requires the capability too
+                    .chain((!ctx.kernel_min_version(6, 12, 0)).then_some(
+                        OptionValueEffect::DenySyscalls(DenySyscalls::Single("process_madvise")),
+                    ))
+                    .collect(),
+                ),
             ),
             (
                 "CAP_SYS_PACCT",
@@ -1493,6 +1505,7 @@ impl OptionSpec for CapabilityBoundingSet {
                     OptionValueEffect::DenySyscalls(DenySyscalls::Single("move_pages")),
                     OptionValueEffect::DenyAction(DeniableAction::InspectTracedProcess),
                     OptionValueEffect::DenyAction(DeniableAction::InspectUntracedProcess),
+                    OptionValueEffect::DenyAction(DeniableAction::AdviseOnOtherProcessMemory),
                 ]),
             ),
             // CAP_SYS_RAWIO: too complex?

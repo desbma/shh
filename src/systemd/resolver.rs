@@ -2447,11 +2447,71 @@ mod tests {
             ProgramAction::Syscalls(["move_pages".into()].into()),
             ProgramAction::InspectTracedProcess,
             ProgramAction::InspectUntracedProcess,
+            ProgramAction::AdviseOnOtherProcessMemory,
         ] {
             let candidates = resolve(&opts, &[action], Path::new("/"), &hardening_opts);
             assert_eq!(candidates.len(), 1);
             assert!(!candidates[0].to_string().contains("CAP_SYS_PTRACE"));
         }
+    }
+
+    #[test]
+    fn resolve_capability_bounding_set_nice() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let (opts, hardening_opts) = test_options_standard(&["CapabilityBoundingSet"]);
+
+        for action in [
+            ProgramAction::Syscalls(["setpriority".into()].into()),
+            ProgramAction::AdviseOnOtherProcessMemory,
+        ] {
+            let candidates = resolve(&opts, &[action], Path::new("/"), &hardening_opts);
+            assert_eq!(candidates.len(), 1);
+            assert!(!candidates[0].to_string().contains("CAP_SYS_NICE"));
+        }
+    }
+
+    #[test]
+    fn resolve_capability_bounding_set_nice_kernel_version() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let hardening_opts = HardeningOptions {
+            systemd_options: Some(vec!["CapabilityBoundingSet".to_owned()]),
+            ..HardeningOptions::standard()
+        };
+        let actions = [ProgramAction::Syscalls(["process_madvise".into()].into())];
+        for (kernel_version, drops_cap_sys_nice) in [
+            (KernelVersion::new(6, 11, 0), false),
+            (KernelVersion::new(6, 12, 0), true),
+        ] {
+            let opts = build_options(&OptionContext {
+                systemd_version: &SystemdVersion::new(257, 0),
+                kernel_version: &kernel_version,
+                sysctl_state: &sysctl::State::none(),
+                instance_kind: &systemd::InstanceKind::System,
+                privileges: &ProcessPrivileges::ROOT,
+                root: tempfile::tempdir().unwrap().path(),
+                hardening_opts: &hardening_opts,
+            });
+            let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(
+                candidates[0].to_string().contains("CAP_SYS_NICE"),
+                drops_cap_sys_nice
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_capability_bounding_set_perfmon() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let (opts, hardening_opts) = test_options_standard(&["CapabilityBoundingSet"]);
+
+        let actions = [ProgramAction::AdviseOnOtherProcessMemory];
+        let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
+        assert_eq!(candidates.len(), 1);
+        assert!(!candidates[0].to_string().contains("CAP_PERFMON"));
     }
 
     #[test]

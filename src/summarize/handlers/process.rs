@@ -5,7 +5,7 @@ use std::{
     borrow::ToOwned,
     fs::{self, File},
     io::{self, BufRead as _, BufReader, Read},
-    os::unix::fs::MetadataExt as _,
+    os::{fd::RawFd, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
 };
 
@@ -23,7 +23,7 @@ use nix::{
 use super::{
     ExtractArg as _, HandlerError, PathHandler, SyscallHandler,
     fd_fs::fd_path,
-    fd_label, integer_arg, is_pidfd, path_arg, pidfd_pid,
+    fd_label, fd_number, integer_arg, is_pidfd, path_arg, pidfd_pid,
     walk::{resolve_path, traverse_path},
 };
 use crate::{
@@ -34,6 +34,12 @@ use crate::{
 /// Descriptor metadata labels of the namespace types other than user
 const NON_USER_NAMESPACE_LABELS: [&[u8]; 7] =
     [b"cgroup", b"ipc", b"mnt", b"net", b"pid", b"time", b"uts"];
+
+/// Pidfd sentinel naming the calling thread
+const PIDFD_SELF_THREAD: RawFd = -10000;
+
+/// Pidfd sentinel naming the leader of the caller's thread group
+const PIDFD_SELF_THREAD_GROUP: RawFd = -10001;
 
 /// Scheduling policy value of `SCHED_EXT`
 const SCHED_EXT: c_int = 7;
@@ -346,6 +352,31 @@ impl SyscallHandler for PidfdSendSignalHandler {
         };
         if pid.map_or(Ok(true), |pid| kill_other(sc.pid, pid, sig))? {
             actions.push(ProgramAction::KillOther);
+        }
+        Ok(())
+    }
+}
+
+/// Handler for `process_madvise` syscall
+pub(crate) struct ProcessMadviseHandler {
+    pub pidfd: usize,
+}
+
+impl SyscallHandler for ProcessMadviseHandler {
+    fn handle(
+        &self,
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        state: &mut ProgramState,
+    ) -> Result<(), HandlerError> {
+        // A retained failure, like EAGAIN, comes after the check of the target
+        let pidfd = self.pidfd.extract(sc)?;
+        if ![PIDFD_SELF_THREAD, PIDFD_SELF_THREAD_GROUP].contains(&fd_number(pidfd)?)
+            && state
+                .process_inspection(sc.pid, pidfd_pid(pidfd)?)
+                .is_some()
+        {
+            actions.push(ProgramAction::AdviseOnOtherProcessMemory);
         }
         Ok(())
     }
@@ -1249,6 +1280,43 @@ x86_Thread_features_locked:
                     4,
                 ),
             ] {
+                assert_eq!(
+                    actions([
+                        clone3(1000, 1001, THREAD_FLAGS),
+                        proc_syscall(1000, "fork", vec![], 2000),
+                        call,
+                    ]),
+                    expected.as_slice()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn process_madvise_other_process() {
+        let advice = Some(ProgramAction::AdviseOnOtherProcessMemory);
+        for (pidfd, expected) in [
+            (fd_expr(3, "pid:3000"), advice.clone()),
+            (fd_expr(3, "pidfd:[12345]"), advice.clone()),
+            (fd_expr(3, "anon_inode:[pidfd]"), advice.clone()),
+            (fd_expr(3, "pid:2000"), advice),
+            // The caller's own thread group, by pidfd or by sentinel
+            (fd_expr(3, "pid:1001"), None),
+            (fd_expr(3, "pid:1000"), None),
+            // PIDFD_SELF_THREAD
+            (int_literal(-10000), None),
+            // PIDFD_SELF_THREAD_GROUP
+            (int_literal(-10001), None),
+        ] {
+            let args = vec![
+                pidfd,
+                named_symbol("NULL"),
+                int_literal(0),
+                named_symbol("MADV_COLD"),
+                int_literal(0),
+            ];
+            let failed = make_failed_syscall("process_madvise", args.clone(), "EAGAIN");
+            for call in [proc_syscall(1000, "process_madvise", args, 0), failed] {
                 assert_eq!(
                     actions([
                         clone3(1000, 1001, THREAD_FLAGS),
