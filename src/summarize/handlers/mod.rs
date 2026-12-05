@@ -36,7 +36,7 @@ pub(crate) use self::{
     },
     process::{
         ChdirHandler, ExecHandler, KillHandler, PidfdSendSignalHandler, PivotRootHandler,
-        SetSchedulerHandler, SetnsHandler, SpawnHandler, UnshareHandler,
+        ProcessMadviseHandler, SetSchedulerHandler, SetnsHandler, SpawnHandler, UnshareHandler,
     },
     sockaddr::{NetworkHandler, SockaddrArg},
     socket::{DupHandler, DupQualifier, SetsockoptHandler, SocketHandler},

@@ -1521,6 +1521,64 @@ else:
     }
 
     #[test]
+    fn systemd_run_process_madvise() {
+        // Advise the kernel on the use of the memory of a non-dumpable child, requiring CAP_SYS_NICE, and access to the
+        // child through CAP_SYS_PTRACE or CAP_PERFMON in a service of the test user, which lacks CAP_SYS_ADMIN
+        let script = r#"
+import ctypes, mmap, os
+
+# Values from x86_64 <sys/syscall.h>, <linux/mman.h> and <linux/prctl.h>
+SYS_process_madvise = 440
+MADV_COLD = 20
+PR_SET_DUMPABLE = 4
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def check(ret):
+    if ret < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+class Iovec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+
+# The child's copy of the page is at the same address
+page = mmap.mmap(-1, mmap.PAGESIZE)
+iov = Iovec(ctypes.addressof(ctypes.c_char.from_buffer(page)), mmap.PAGESIZE)
+ready_r, ready_w = os.pipe()
+done_r, done_w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(done_w)
+    check(libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0))
+    os.close(ready_w)
+    # Exit once the parent closes its end
+    os.read(done_r, 1)
+    os._exit(0)
+os.close(ready_w)
+os.close(done_r)
+os.read(ready_r, 1)
+check(libc.syscall(SYS_process_madvise, os.pidfd_open(pid), ctypes.byref(iov), 1, MADV_COLD, 0))
+os.close(done_w)
+os.waitpid(pid, 0)
+"#;
+        let cmd = ["python3", "-c", script];
+        profile_and_run(&cmd, false);
+        let dir = shared_tempdir();
+        for ambient_caps in [
+            "AmbientCapabilities=CAP_SYS_NICE CAP_SYS_PTRACE",
+            "AmbientCapabilities=CAP_SYS_NICE CAP_PERFMON",
+        ] {
+            for sd_opts in generate_test_user_options(dir.path(), &cmd, &[ambient_caps], &[], &[]) {
+                systemd_run(&cmd, &sd_opts, false);
+            }
+        }
+    }
+
+    #[test]
     fn systemd_run_wake_lock() {
         // Take and release a wake lock, requiring CAP_BLOCK_SUSPEND
         if !fs::exists("/sys/power/wake_lock").unwrap() {

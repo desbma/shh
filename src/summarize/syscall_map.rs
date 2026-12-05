@@ -7,10 +7,10 @@ use super::{
         FanotifyMarkHandler, FdSetAttributesHandler, FollowSymlink, FsconfigHandler,
         HugePageHandler, IoctlHandler, KillHandler, LinkHandler, MknodHandler, MmapHandler,
         MountAttrHandler, MountHandler, MoveMountHandler, NetworkHandler, OpenHandler, PathHandler,
-        PidfdSendSignalHandler, PivotRootHandler, QuotactlHandler, RemoveHandler, RenameHandler,
-        SetSchedulerHandler, SetnsHandler, SetsockoptHandler, ShmAtHandler, ShmCtlHandler,
-        SockaddrArg, SocketHandler, SpawnHandler, StatFdHandler, SyscallHandler, TimerHandler,
-        UnshareHandler, write_path_action,
+        PidfdSendSignalHandler, PivotRootHandler, ProcessMadviseHandler, QuotactlHandler,
+        RemoveHandler, RenameHandler, SetSchedulerHandler, SetnsHandler, SetsockoptHandler,
+        ShmAtHandler, ShmCtlHandler, SockaddrArg, SocketHandler, SpawnHandler, StatFdHandler,
+        SyscallHandler, TimerHandler, UnshareHandler, write_path_action,
     },
 };
 
@@ -257,6 +257,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         fd: None,
     },
     "preadv2" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::None },
+    "process_madvise" => &ProcessMadviseHandler { pidfd: 0 },
     "quotactl" => &QuotactlHandler {
         cmd: 0,
         device: PathHandler::following(1, ProgramAction::Read),
