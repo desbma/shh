@@ -514,6 +514,15 @@ check(libc.shmctl(shmid, IPC_RMID, None))
         }
     }
 
+    /// Profile a command in a system service of the test user with unit properties, and run it in one with the
+    /// options generated for every `shh run` option set
+    fn profile_and_run_as_test_user(cmd: &[&str], properties: &[&str]) {
+        let dir = shared_tempdir();
+        for sd_opts in generate_test_user_options(dir.path(), cmd, properties, &[], &[]) {
+            systemd_run(cmd, &sd_opts, false);
+        }
+    }
+
     /// Build a command acting on the test user's manager
     fn user_manager_command(program: &str) -> Command {
         let mut cmd = Command::new(program);
@@ -1567,15 +1576,76 @@ os.waitpid(pid, 0)
 "#;
         let cmd = ["python3", "-c", script];
         profile_and_run(&cmd, false);
-        let dir = shared_tempdir();
         for ambient_caps in [
             "AmbientCapabilities=CAP_SYS_NICE CAP_SYS_PTRACE",
             "AmbientCapabilities=CAP_SYS_NICE CAP_PERFMON",
         ] {
-            for sd_opts in generate_test_user_options(dir.path(), &cmd, &[ambient_caps], &[], &[]) {
-                systemd_run(&cmd, &sd_opts, false);
-            }
+            profile_and_run_as_test_user(&cmd, &[ambient_caps]);
         }
+    }
+
+    #[test]
+    fn systemd_run_perf_event_open() {
+        // Open a perf event on a non-dumpable child, requiring CAP_SYS_PTRACE in a service of the test user, which
+        // lacks CAP_SYS_ADMIN and CAP_PERFMON
+        let paranoid_path = "/proc/sys/kernel/perf_event_paranoid";
+        // Debian kernels default to level 3, refusing the call without CAP_SYS_ADMIN
+        if fs::read_to_string(paranoid_path)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap()
+            > 2
+        {
+            fs::write(paranoid_path, "2").unwrap();
+        }
+        let script = r#"
+import ctypes, os, struct
+
+# Values from x86_64 <sys/syscall.h>, <linux/perf_event.h> and <linux/prctl.h>
+SYS_perf_event_open = 298
+PERF_TYPE_SOFTWARE = 1
+PERF_COUNT_SW_TASK_CLOCK = 1
+PERF_ATTR_SIZE_VER0 = 64
+PERF_FLAG_FD_CLOEXEC = 8
+PR_SET_DUMPABLE = 4
+# Bits of the flags field of struct perf_event_attr, at offset 40
+DISABLED, EXCLUDE_KERNEL, EXCLUDE_HV = 1 << 0, 1 << 5, 1 << 6
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def check(ret):
+    if ret < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return ret
+
+
+attr = ctypes.create_string_buffer(PERF_ATTR_SIZE_VER0)
+struct.pack_into("<IIQ", attr, 0, PERF_TYPE_SOFTWARE, PERF_ATTR_SIZE_VER0, PERF_COUNT_SW_TASK_CLOCK)
+struct.pack_into("<Q", attr, 40, DISABLED | EXCLUDE_KERNEL | EXCLUDE_HV)
+ready_r, ready_w = os.pipe()
+done_r, done_w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(done_w)
+    check(libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0))
+    os.close(ready_w)
+    # Exit once the parent closes its end
+    os.read(done_r, 1)
+    os._exit(0)
+os.close(ready_w)
+os.close(done_r)
+os.read(ready_r, 1)
+os.close(check(libc.syscall(SYS_perf_event_open, attr, pid, -1, -1, PERF_FLAG_FD_CLOEXEC)))
+os.close(done_w)
+os.waitpid(pid, 0)
+"#;
+        profile_and_run_as_test_user(
+            &["python3", "-c", script],
+            &["AmbientCapabilities=CAP_SYS_PTRACE"],
+        );
     }
 
     #[test]
@@ -3218,11 +3288,7 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
     fn systemd_run_set_id_helper_untraced() {
         // A set-group-ID program in a service of the test user, profiled while strace lacks CAP_SYS_PTRACE
         let user = env::var("TEST_USER").unwrap();
-        let dir = shared_tempdir();
-        let cmd = ["/usr/sbin/unix_chkpwd", &user, "chkexpiry"];
-        for sd_opts in generate_test_user_options(dir.path(), &cmd, &[], &[], &[]) {
-            systemd_run(&cmd, &sd_opts, false);
-        }
+        profile_and_run_as_test_user(&["/usr/sbin/unix_chkpwd", &user, "chkexpiry"], &[]);
     }
 
     #[test]
