@@ -249,9 +249,12 @@ impl Service {
             .values("Service", "SystemCallFilter")
             .is_empty()
         {
-            // Allow ptracing and the capability calls of the launcher, only if a syscall filter is already in place,
+            // Allow the syscalls profiling adds to the service's, only if a syscall filter is already in place,
             // otherwise it becomes a whitelist
-            writeln!(fragment_file, "SystemCallFilter=@debug capget capset prctl")?;
+            writeln!(
+                fragment_file,
+                "SystemCallFilter=@debug capget capset prctl flock"
+            )?;
         }
         if cfg!(debug_assertions) {
             // strace parsing may slow down enough to risk reaching some service timeouts,
@@ -275,10 +278,11 @@ impl Service {
         writeln!(fragment_file, "StandardOutput=journal")?;
 
         // Profile data dir
-        // %t maps to /run for system instances or $XDG_RUNTIME_DIR (usually /run/user/[UID]) for user instance
+        // %t maps to /run for system instances or $XDG_RUNTIME_DIR (usually /run/user/[UID]) for user instances
+        // %I separates profile data by the unescaped template instance name
         let mut rng = rand::rng();
         let profile_data_dir = PathBuf::from(format!(
-            "%t/{}-profile-data_{:08x}",
+            "%t/{}-profile-data_{:08x}_%I",
             env!("CARGO_BIN_NAME"),
             rng.random::<u32>()
         ));

@@ -3,6 +3,7 @@
 #![cfg_attr(all(feature = "nightly", test), feature(test))]
 
 mod cl;
+mod profile;
 mod strace;
 mod summarize;
 mod sysctl;
@@ -14,8 +15,7 @@ mod extras;
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs::{self, File},
-    io,
+    fs, io,
     os::unix::process::CommandExt as _,
     path::Path,
     process::Command,
@@ -146,6 +146,11 @@ fn main() -> anyhow::Result<()> {
 
             let sysctl_state = sysctl::State::fetch()?;
 
+            // Lock the profile data file before the trace starts, for readers to wait for it
+            let profile_output = profile_data_path
+                .map(|path| profile::ProfileWriter::create(&path).map(|writer| (path, writer)))
+                .transpose()?;
+
             // Run strace
             if !drop_caps.is_empty() {
                 let shh_bin =
@@ -214,12 +219,10 @@ fn main() -> anyhow::Result<()> {
                 "The profiled command never started"
             );
 
-            if let Some(profile_data_path) = profile_data_path {
+            if let Some((path, profile_writer)) = profile_output {
                 // Dump profile data
-                log::info!("Writing profile data into {profile_data_path:?}...");
-                let mut file = File::create(&profile_data_path)
-                    .with_context(|| format!("Failed to create {profile_data_path:?}"))?;
-                postcard::to_io(&actions, &mut file).context("Failed to serialize profile")?;
+                log::info!("Writing profile data into {path:?}...");
+                profile_writer.write(&actions)?;
             } else {
                 // Resolve
                 let sd_opts = systemd::build_options(&systemd::OptionContext {
@@ -261,13 +264,8 @@ fn main() -> anyhow::Result<()> {
             // Load and merge profile data
             let mut actions: Vec<summarize::ProgramAction> = Vec::new();
             for path in &paths {
-                let profile_data =
-                    fs::read(path).with_context(|| format!("Failed to read {path:?}"))?;
-                let profile_actions: Vec<summarize::ProgramAction> =
-                    postcard::from_bytes(&profile_data)
-                        .with_context(|| format!("Failed to deserialize profile from {path:?}"))?;
                 actions.push(summarize::ProgramAction::CommandStart);
-                actions.extend(profile_actions);
+                actions.extend(profile::read(path)?);
             }
             log::debug!("{actions:?}");
 
