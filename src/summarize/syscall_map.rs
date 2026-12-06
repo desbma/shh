@@ -7,10 +7,10 @@ use super::{
         FanotifyMarkHandler, FdSetAttributesHandler, FollowSymlink, FsconfigHandler,
         HugePageHandler, IoctlHandler, KillHandler, LinkHandler, MknodHandler, MmapHandler,
         MountAttrHandler, MountHandler, MoveMountHandler, NetworkHandler, OpenHandler, PathHandler,
-        PidfdSendSignalHandler, PivotRootHandler, ProcessMadviseHandler, QuotactlHandler,
-        RemoveHandler, RenameHandler, SetSchedulerHandler, SetnsHandler, SetsockoptHandler,
-        ShmAtHandler, ShmCtlHandler, SockaddrArg, SocketHandler, SpawnHandler, StatFdHandler,
-        SyscallHandler, TimerHandler, UnshareHandler, write_path_action,
+        PerfEventOpenHandler, PidfdSendSignalHandler, PivotRootHandler, ProcessMadviseHandler,
+        QuotactlHandler, RemoveHandler, RenameHandler, SetSchedulerHandler, SetnsHandler,
+        SetsockoptHandler, ShmAtHandler, ShmCtlHandler, SockaddrArg, SocketHandler, SpawnHandler,
+        StatFdHandler, SyscallHandler, TimerHandler, UnshareHandler, write_path_action,
     },
 };
 
@@ -245,6 +245,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         path: 1,
         flags: Some(2),
     },
+    "perf_event_open" => &PerfEventOpenHandler { pid: 1, flags: 4 },
     "pidfd_getfd" => &DupHandler { fd: 1, qualifier: Some(DupQualifier::Pidfd(0)) },
     "pidfd_send_signal" => &PidfdSendSignalHandler { pidfd: 0, sig: 1, flags: 3 },
     "pivot_root" => &PivotRootHandler {

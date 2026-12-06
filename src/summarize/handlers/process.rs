@@ -304,18 +304,10 @@ impl SyscallHandler for KillHandler {
         actions: &mut Vec<ProgramAction>,
         _state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
-        let pid = self.pid.extract(sc)?;
+        let pid = pid_arg(self.pid.extract(sc)?)?;
         let sig = self.sig.extract(sc)?;
 
-        let pid_val = unpack_expr!(
-            pid,
-            Expression::Integer(IntegerExpression {
-                value: IntegerExpressionValue::Literal(pid_val),
-                ..
-            }) => pid_val
-        );
-        let pid_val = pid_t::try_from(*pid_val).map_err(|_| err_value!(*pid_val, i64 => pid_t))?;
-        if kill_other(sc.pid, pid_val, sig)? {
+        if kill_other(sc.pid, pid, sig)? {
             actions.push(ProgramAction::KillOther);
         }
         Ok(())
@@ -382,6 +374,32 @@ impl SyscallHandler for ProcessMadviseHandler {
     }
 }
 
+/// Handler for `perf_event_open` syscall
+pub(crate) struct PerfEventOpenHandler {
+    pub pid: usize,
+    pub flags: usize,
+}
+
+impl SyscallHandler for PerfEventOpenHandler {
+    fn handle(
+        &self,
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        state: &mut ProgramState,
+    ) -> Result<(), HandlerError> {
+        // The PID argument is a cgroup descriptor with this flag
+        if integer_arg(self.flags.extract(sc)?)?.is_flag_set("PERF_FLAG_PID_CGROUP") {
+            return Ok(());
+        }
+        let pid = pid_arg(self.pid.extract(sc)?)?;
+        // -1 watches every process on a CPU, and 0 the caller
+        if pid > 0 {
+            actions.extend(state.process_inspection(sc.pid, Some(pid)));
+        }
+        Ok(())
+    }
+}
+
 /// Handler for `sched_setscheduler` syscall
 pub(crate) struct SetSchedulerHandler {
     pub policy: usize,
@@ -415,6 +433,14 @@ struct ProcessUids {
     effective: uid_t,
     saved: uid_t,
     _fs: uid_t,
+}
+
+/// Decode a literal process ID argument
+fn pid_arg(arg: &Expression) -> Result<pid_t, HandlerError> {
+    let IntegerExpressionValue::Literal(pid) = integer_arg(arg)? else {
+        return Err(err_expr_type!(arg));
+    };
+    pid_t::try_from(*pid).map_err(|_| err_value!(*pid, i64 => pid_t))
 }
 
 /// Check whether a signal sent to a process ID may reach a process its sender has no evident permission to signal
@@ -584,6 +610,15 @@ mod tests {
         let mut sc = make_syscall(name, args, 0);
         sc.pid = unistd::getpid().as_raw();
         sc
+    }
+
+    /// Summarize a call made after process 1000 created thread 1001 and forked process 2000
+    fn inspection_actions(call: Syscall) -> Vec<ProgramAction> {
+        actions([
+            clone3(1000, 1001, THREAD_FLAGS),
+            proc_syscall(1000, "fork", vec![], 2000),
+            call,
+        ])
     }
 
     /// Build the argument lists of every signal sending syscall but `kill`, targeting a thread, and a process if
@@ -1280,14 +1315,7 @@ x86_Thread_features_locked:
                     4,
                 ),
             ] {
-                assert_eq!(
-                    actions([
-                        clone3(1000, 1001, THREAD_FLAGS),
-                        proc_syscall(1000, "fork", vec![], 2000),
-                        call,
-                    ]),
-                    expected.as_slice()
-                );
+                assert_eq!(inspection_actions(call), expected.as_slice());
             }
         }
     }
@@ -1317,15 +1345,46 @@ x86_Thread_features_locked:
             ];
             let failed = make_failed_syscall("process_madvise", args.clone(), "EAGAIN");
             for call in [proc_syscall(1000, "process_madvise", args, 0), failed] {
-                assert_eq!(
-                    actions([
-                        clone3(1000, 1001, THREAD_FLAGS),
-                        proc_syscall(1000, "fork", vec![], 2000),
-                        call,
-                    ]),
-                    expected.as_slice()
-                );
+                assert_eq!(inspection_actions(call), expected.as_slice());
             }
+        }
+    }
+
+    #[test]
+    fn perf_event_open_other_process() {
+        let cloexec = named_symbol("PERF_FLAG_FD_CLOEXEC");
+        let traced = Some(ProgramAction::InspectTracedProcess);
+        for (pid, flags, expected) in [
+            (2000, cloexec.clone(), traced.clone()),
+            (2000, int_literal(0), traced),
+            (
+                3000,
+                cloexec.clone(),
+                Some(ProgramAction::InspectUntracedProcess),
+            ),
+            // The caller's own thread group
+            (1001, cloexec.clone(), None),
+            (0, cloexec.clone(), None),
+            // Every process on the CPU
+            (-1, cloexec.clone(), None),
+            // A cgroup descriptor
+            (
+                3,
+                binary_or_flags(&["PERF_FLAG_PID_CGROUP", "PERF_FLAG_FD_CLOEXEC"]),
+                None,
+            ),
+        ] {
+            let args = vec![
+                named_symbol("NULL"),
+                int_literal(pid),
+                int_literal(0),
+                int_literal(-1),
+                flags,
+            ];
+            assert_eq!(
+                inspection_actions(proc_syscall(1000, "perf_event_open", args, 4)),
+                expected.as_slice()
+            );
         }
     }
 
