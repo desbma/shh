@@ -1576,12 +1576,52 @@ os.waitpid(pid, 0)
 "#;
         let cmd = ["python3", "-c", script];
         profile_and_run(&cmd, false);
-        for ambient_caps in [
-            "AmbientCapabilities=CAP_SYS_NICE CAP_SYS_PTRACE",
-            "AmbientCapabilities=CAP_SYS_NICE CAP_PERFMON",
-        ] {
-            profile_and_run_as_test_user(&cmd, &[ambient_caps]);
+        profile_and_run_as_test_user(&cmd, &["AmbientCapabilities=CAP_SYS_NICE CAP_SYS_PTRACE"]);
+        // CAP_PERFMON grants access to the memory of another process from 6.15
+        if kernel_version() >= (6, 15) {
+            profile_and_run_as_test_user(&cmd, &["AmbientCapabilities=CAP_SYS_NICE CAP_PERFMON"]);
         }
+    }
+
+    #[test]
+    fn systemd_run_inspect_process_perfmon() {
+        // Read the memory map of a non-dumpable child through CAP_PERFMON in a service of the test user, which lacks
+        // CAP_SYS_ADMIN
+        if kernel_version() < (6, 15) {
+            eprintln!("Kernel without CAP_PERFMON access to other process memory, skipping");
+            return;
+        }
+        let script = r#"
+import ctypes, os
+
+# Value from <linux/prctl.h>
+PR_SET_DUMPABLE = 4
+
+libc = ctypes.CDLL(None, use_errno=True)
+ready_r, ready_w = os.pipe()
+done_r, done_w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(done_w)
+    if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    os.close(ready_w)
+    # Exit once the parent closes its end
+    os.read(done_r, 1)
+    os._exit(0)
+os.close(ready_w)
+os.close(done_r)
+os.read(ready_r, 1)
+with open(f"/proc/{pid}/maps", "rb") as f:
+    f.read()
+os.close(done_w)
+os.waitpid(pid, 0)
+"#;
+        profile_and_run_as_test_user(
+            &["python3", "-c", script],
+            &["AmbientCapabilities=CAP_PERFMON"],
+        );
     }
 
     #[test]

@@ -1447,11 +1447,26 @@ impl OptionSpec for CapabilityBoundingSet {
             ),
             (
                 "CAP_PERFMON",
-                OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("perf_event_open")),
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("bpf")),
-                    OptionValueEffect::DenyAction(DeniableAction::AdviseOnOtherProcessMemory),
-                ]),
+                OptionValueEffect::Multiple(
+                    [
+                        OptionValueEffect::DenySyscalls(DenySyscalls::Single("perf_event_open")),
+                        OptionValueEffect::DenySyscalls(DenySyscalls::Single("bpf")),
+                    ]
+                    .into_iter()
+                    // Access to the memory of another process from 6.15
+                    .chain(
+                        ctx.kernel_min_version(6, 15, 0)
+                            .then_some([
+                                DeniableAction::AdviseOnOtherProcessMemory,
+                                DeniableAction::InspectTracedProcess,
+                                DeniableAction::InspectUntracedProcess,
+                            ])
+                            .into_iter()
+                            .flatten()
+                            .map(OptionValueEffect::DenyAction),
+                    )
+                    .collect(),
+                ),
             ),
             // CAP_SETFCAP: too complex?
             // TODO CAP_SETGID

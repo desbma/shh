@@ -292,6 +292,26 @@ mod tests {
         })
     }
 
+    /// Tell whether `CapabilityBoundingSet` drops a capability for program actions on a kernel version
+    fn drops_cap(kernel_version: &KernelVersion, actions: &[ProgramAction], cap: &str) -> bool {
+        let hardening_opts = HardeningOptions {
+            systemd_options: Some(vec!["CapabilityBoundingSet".to_owned()]),
+            ..HardeningOptions::standard()
+        };
+        let opts = build_options(&OptionContext {
+            systemd_version: &SystemdVersion::new(257, 0),
+            kernel_version,
+            sysctl_state: &sysctl::State::none(),
+            instance_kind: &systemd::InstanceKind::System,
+            privileges: &ProcessPrivileges::ROOT,
+            root: tempfile::tempdir().unwrap().path(),
+            hardening_opts: &hardening_opts,
+        });
+        let candidates = resolve(&opts, actions, Path::new("/"), &hardening_opts);
+        assert_eq!(candidates.len(), 1);
+        candidates[0].to_string().contains(cap)
+    }
+
     #[test]
     fn resolve_protect_system() {
         let _ = simple_logger::SimpleLogger::new().init();
@@ -2475,43 +2495,39 @@ mod tests {
     fn resolve_capability_bounding_set_nice_kernel_version() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        let hardening_opts = HardeningOptions {
-            systemd_options: Some(vec!["CapabilityBoundingSet".to_owned()]),
-            ..HardeningOptions::standard()
-        };
         let actions = [ProgramAction::Syscalls(["process_madvise".into()].into())];
-        for (kernel_version, drops_cap_sys_nice) in [
-            (KernelVersion::new(6, 11, 0), false),
-            (KernelVersion::new(6, 12, 0), true),
-        ] {
-            let opts = build_options(&OptionContext {
-                systemd_version: &SystemdVersion::new(257, 0),
-                kernel_version: &kernel_version,
-                sysctl_state: &sysctl::State::none(),
-                instance_kind: &systemd::InstanceKind::System,
-                privileges: &ProcessPrivileges::ROOT,
-                root: tempfile::tempdir().unwrap().path(),
-                hardening_opts: &hardening_opts,
-            });
-            let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
-            assert_eq!(candidates.len(), 1);
-            assert_eq!(
-                candidates[0].to_string().contains("CAP_SYS_NICE"),
-                drops_cap_sys_nice
-            );
-        }
+        assert!(!drops_cap(
+            &KernelVersion::new(6, 11, 0),
+            &actions,
+            "CAP_SYS_NICE"
+        ));
+        assert!(drops_cap(
+            &KernelVersion::new(6, 12, 0),
+            &actions,
+            "CAP_SYS_NICE"
+        ));
     }
 
     #[test]
     fn resolve_capability_bounding_set_perfmon() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        let (opts, hardening_opts) = test_options_standard(&["CapabilityBoundingSet"]);
-
-        let actions = [ProgramAction::AdviseOnOtherProcessMemory];
-        let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
-        assert_eq!(candidates.len(), 1);
-        assert!(!candidates[0].to_string().contains("CAP_PERFMON"));
+        let (before, from) = (KernelVersion::new(6, 14, 0), KernelVersion::new(6, 15, 0));
+        for action in [
+            ProgramAction::AdviseOnOtherProcessMemory,
+            ProgramAction::InspectTracedProcess,
+            ProgramAction::InspectUntracedProcess,
+        ] {
+            let actions = [action];
+            assert!(drops_cap(&before, &actions, "CAP_PERFMON"));
+            assert!(!drops_cap(&from, &actions, "CAP_PERFMON"));
+        }
+        for syscall in ["perf_event_open", "bpf"] {
+            let actions = [ProgramAction::Syscalls([syscall.into()].into())];
+            for kernel_version in [&before, &from] {
+                assert!(!drops_cap(kernel_version, &actions, "CAP_PERFMON"));
+            }
+        }
     }
 
     #[test]
