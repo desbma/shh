@@ -3387,6 +3387,38 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
     }
 
     #[test]
+    fn systemd_run_user_namespace_holder_gone_user_instance() {
+        // In a unit of the test user's manager, join the user namespace of a process of another unit, or run a
+        // set-user-ID program when that process is gone, profiled while it runs
+        const HOLDER_UNIT: &str = "shh-test-userns-gone-holder";
+        let dir = shared_tempdir();
+        let secret = dir.path().join("secret");
+        fs::write(&secret, "secret").unwrap();
+        fs::set_permissions(&secret, Permissions::from_mode(0o600)).unwrap();
+        let cat_suid = dir.path().join("cat-suid");
+        fs::copy("/usr/bin/cat", &cat_suid).unwrap();
+        fs::set_permissions(&cat_suid, Permissions::from_mode(0o4755)).unwrap();
+        let joined = dir.path().join("joined");
+        let pid = start_user_sleep(HOLDER_UNIT, &["-p", "PrivateUsers=true"]);
+        let script = format!(
+            "nsenter -U --preserve-credentials -t {pid} touch {} || exec {} {}",
+            joined.to_str().unwrap(),
+            cat_suid.to_str().unwrap(),
+            secret.to_str().unwrap()
+        );
+        let cmd = ["sh", "-c", &script];
+        let shh_opts_sets = shh_run_opts(true);
+        let all_sd_opts = generate_options(&cmd, &shh_opts_sets);
+        assert!(joined.exists());
+        user_manager_command("systemctl")
+            .args(["stop", HOLDER_UNIT])
+            .unwrap();
+        for sd_opts in all_sd_opts {
+            systemd_run(&cmd, &sd_opts, true).stdout("secret");
+        }
+    }
+
+    #[test]
     fn systemd_run_inspect_other_process_user_instance() {
         // Read ptrace-guarded `/proc` entries of a process of another unit of the test user's manager
         const HOLDER_UNIT: &str = "shh-test-inspect-holder";

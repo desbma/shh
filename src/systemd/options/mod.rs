@@ -1026,6 +1026,12 @@ pub(crate) fn build_options(ctx: &OptionContext<'_>) -> Vec<OptionDescription> {
                 // namespace, both voiding the privileges an exec grants
                 if !ctx.privileges.no_new_privs && !spec.enforced_on_cgroup() {
                     denied.push(DeniableAction::ExecGrantingPrivileges);
+                    // Under `no_new_privs`, no exec grants a helper the privileges to map IDs other than the caller's
+                    // into a new user namespace; as an approximation, a program joining a user namespace is assumed
+                    // to create one with such a helper when it finds none to join
+                    if !spec.implies_user_namespace() {
+                        denied.push(DeniableAction::JoinUserNamespace);
+                    }
                 }
                 // From the user namespace a user manager sets up for these options, the kernel refuses ptrace access
                 // checks on processes outside it, which guard many of their procfs entries, and joins of their user

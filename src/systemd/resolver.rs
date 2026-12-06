@@ -2799,9 +2799,20 @@ mod tests {
             let opts = build_test_options(257, &instance, &privileges, &strict);
             resolve(&opts, actions, Path::new("/"), &strict)
         };
-        for action in [
-            ProgramAction::JoinUserNamespace,
-            ProgramAction::InspectUntracedProcess,
+        let without_namespace = [
+            "LockPersonality",
+            "RestrictRealtime",
+            "MemoryDenyWriteExecute",
+            "SystemCallArchitectures",
+            "RestrictAddressFamilies",
+            "SocketBindDeny",
+            "IPAddressDeny",
+            "SystemCallFilter",
+        ];
+        let cgroup_only = ["SocketBindDeny", "IPAddressDeny"].as_slice();
+        for (action, without_nnp) in [
+            (ProgramAction::JoinUserNamespace, cgroup_only),
+            (ProgramAction::InspectUntracedProcess, &without_namespace),
         ] {
             let actions = [action];
 
@@ -2817,8 +2828,9 @@ mod tests {
             };
             assert_eq!(system_options(&actions), system_options(&[]));
 
-            // Only the options a user manager applies without the user namespace, whatever `no_new_privs`
-            for no_new_privs in [false, true] {
+            // Only the options a user manager applies without the user namespace, and for a join without
+            // `no_new_privs`, only those enforced on the control group
+            for (no_new_privs, expected) in [(false, without_nnp), (true, &without_namespace)] {
                 let privileges = ProcessPrivileges {
                     root: false,
                     no_new_privs,
@@ -2828,19 +2840,7 @@ mod tests {
                     .iter()
                     .map(|opt| opt.name)
                     .collect();
-                assert_eq!(
-                    names,
-                    [
-                        "LockPersonality",
-                        "RestrictRealtime",
-                        "MemoryDenyWriteExecute",
-                        "SystemCallArchitectures",
-                        "RestrictAddressFamilies",
-                        "SocketBindDeny",
-                        "IPAddressDeny",
-                        "SystemCallFilter",
-                    ]
-                );
+                assert_eq!(names, expected);
             }
         }
     }
