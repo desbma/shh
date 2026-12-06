@@ -11,6 +11,8 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use assert_cmd::assert::OutputAssertExt as _;
+
     static ALL_SHH_RUN_OPTS: LazyLock<Vec<Vec<&'static str>>> = LazyLock::new(all_shh_run_opts);
 
     const WAIT_ACTIVE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -89,6 +91,22 @@ mod tests {
         );
     }
 
+    /// Run a command acting on a service, printing the service logs if it fails
+    fn assert_service_command_succeeds(command: &mut Command, service_name: &str) {
+        let output = command.output().unwrap();
+        if !output.status.success() {
+            service_log(service_name);
+        }
+        output.assert().success();
+    }
+
+    fn daemon_reload() {
+        Command::new("systemctl")
+            .arg("daemon-reload")
+            .assert()
+            .success();
+    }
+
     /// Compute the fragment directory name for a service
     fn fragment_dir(service_name: &str) -> String {
         if let Some(base) = service_name.split_once('@').map(|(b, _)| b) {
@@ -112,28 +130,21 @@ mod tests {
             eprintln!("shh service option: {}", shh_opts.join(" "));
 
             // Start service
-            let mut status = Command::new("systemctl")
-                .args(["start", service_name])
-                .status()
-                .unwrap();
-            if !status.success() {
-                service_log(service_name);
-            }
-            assert!(status.success());
+            assert_service_command_succeeds(
+                Command::new("systemctl").args(["start", service_name]),
+                service_name,
+            );
 
             // Pre check
             checker();
 
             // Start profiling (restarts service with --no-block)
-            status = Command::new(&bin)
-                .args(["service", "start-profile", service_name])
-                .args(shh_opts)
-                .status()
-                .unwrap();
-            if !status.success() {
-                service_log(service_name);
-            }
-            assert!(status.success());
+            assert_service_command_succeeds(
+                Command::new(&bin)
+                    .args(["service", "start-profile", service_name])
+                    .args(shh_opts),
+                service_name,
+            );
             wait_active(service_name);
             eprintln!("{}", fs::read_to_string(&profiling_fragment_path).unwrap());
 
@@ -141,14 +152,10 @@ mod tests {
             checker();
 
             // Finish profiling with auto-apply (restarts service with --no-block)
-            status = Command::new(&bin)
-                .args(["service", "finish-profile", service_name, "-a"])
-                .status()
-                .unwrap();
-            if !status.success() {
-                service_log(service_name);
-            }
-            assert!(status.success());
+            assert_service_command_succeeds(
+                Command::new(&bin).args(["service", "finish-profile", service_name, "-a"]),
+                service_name,
+            );
             assert!(!fs::exists(&profiling_fragment_path).unwrap());
             eprintln!("{}", fs::read_to_string(&hardening_fragment_path).unwrap());
             wait_active(service_name);
@@ -157,7 +164,7 @@ mod tests {
             checker();
 
             // Reset service
-            status = Command::new(&bin)
+            let status = Command::new(&bin)
                 .args(["service", "reset", service_name])
                 .status()
                 .unwrap();
@@ -250,11 +257,7 @@ mod tests {
             hardening_fragment,
         )
         .unwrap();
-        let mut status = Command::new("systemctl")
-            .arg("daemon-reload")
-            .status()
-            .unwrap();
-        assert!(status.success());
+        daemon_reload();
 
         let before = jiff::Timestamp::now();
         let output = Command::new(shh_bin())
@@ -296,11 +299,7 @@ mod tests {
         fs::remove_file(&unit_path).unwrap();
         fs::remove_dir_all(&hardening_fragment_dir).unwrap();
         fs::remove_dir_all(&profiling_fragment_dir).unwrap();
-        status = Command::new("systemctl")
-            .arg("daemon-reload")
-            .status()
-            .unwrap();
-        assert!(status.success());
+        daemon_reload();
     }
 
     #[test]
@@ -309,15 +308,6 @@ mod tests {
         let service_name = "shh-caps-test";
         let unit_path = format!("/run/systemd/system/{service_name}.service");
         let profiling_fragment_dir = format!("/run/systemd/system/{service_name}.service.d");
-        let daemon_reload = || {
-            assert!(
-                Command::new("systemctl")
-                    .arg("daemon-reload")
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        };
         for (properties, capability_lines, drop_caps) in [
             (
                 "",
@@ -380,6 +370,102 @@ mod tests {
             fs::remove_dir_all(&profiling_fragment_dir).unwrap();
         }
         fs::remove_file(&unit_path).unwrap();
+        daemon_reload();
+    }
+
+    #[test]
+    fn finish_profile_notify_main_pid() {
+        // The unit's main process exits on stop before `shh run`, still tracing a child outside the unit
+        const NOTIFY_MAIN_PID_SCRIPT: &str = include_str!("notify_main_pid.sh");
+        let service_name = "shh-notify-test";
+        let unit_path = format!("/run/systemd/system/{service_name}.service");
+        let script_path = "/run/shh-notify-main-pid.sh";
+        fs::write(script_path, NOTIFY_MAIN_PID_SCRIPT).unwrap();
+        fs::write(
+            &unit_path,
+            format!("[Service]\nType=notify\nExecStart=/bin/sh {script_path}\n"),
+        )
+        .unwrap();
+        daemon_reload();
+
+        assert_service_command_succeeds(
+            Command::new(shh_bin()).args(["service", "start-profile", service_name]),
+            service_name,
+        );
+        wait_active(service_name);
+        assert_service_command_succeeds(
+            Command::new(shh_bin()).args([
+                "service",
+                "finish-profile",
+                service_name,
+                "--no-restart",
+            ]),
+            service_name,
+        );
+
+        fs::remove_file(&unit_path).unwrap();
+        fs::remove_file(script_path).unwrap();
+        daemon_reload();
+    }
+
+    #[test]
+    fn profile_template_instances() {
+        // Instances of a profiled template run at once, each with its own profile data, named with escapes
+        let unit_path = "/run/systemd/system/shh-template-test@.service";
+        let instances = [
+            "shh-template-test@a",
+            r"shh-template-test@b\x2dc",
+            r"shh-template-test@d\x2fe",
+        ];
+        // Ready only once the command runs, as it notifies itself, and killed within seconds otherwise
+        fs::write(
+            unit_path,
+            "[Service]\nType=notify\nTimeoutStartSec=5\nTimeoutStopSec=5\n\
+             ExecStart=/bin/sh -c 'systemd-notify --ready && exec sleep infinity'\n",
+        )
+        .unwrap();
+        daemon_reload();
+
+        assert_service_command_succeeds(
+            Command::new(shh_bin()).args([
+                "service",
+                "start-profile",
+                instances[0],
+                "--no-restart",
+            ]),
+            instances[0],
+        );
+        for instance in instances {
+            assert_service_command_succeeds(
+                Command::new("systemctl").args(["start", instance]),
+                instance,
+            );
+        }
+        // The other instances merge their profile data on stop, failing their unit if they cannot
+        for instance in &instances[1..] {
+            assert_service_command_succeeds(
+                Command::new("systemctl").args(["stop", instance]),
+                instance,
+            );
+            assert!(
+                !Command::new("systemctl")
+                    .args(["is-failed", "--quiet", instance])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert_service_command_succeeds(
+            Command::new(shh_bin()).args([
+                "service",
+                "finish-profile",
+                instances[0],
+                "--no-restart",
+            ]),
+            instances[0],
+        );
+
+        fs::remove_file(unit_path).unwrap();
         daemon_reload();
     }
 }

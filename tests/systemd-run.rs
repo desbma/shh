@@ -372,6 +372,10 @@ check(libc.shmctl(shmid, IPC_RMID, None))
     /// Unit property giving strace the capabilities `shh service start-profile` adds
     const TRACER_CAPS_PROPERTY: &str = "AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH";
 
+    /// Unit property relaxing a syscall filter as `shh service start-profile` does
+    const PROFILING_SYSCALL_FILTER_PROPERTY: &str =
+        "SystemCallFilter=@debug capget capset prctl flock";
+
     /// `shh run` arguments starting the command without the capabilities of `TRACER_CAPS_PROPERTY`
     const DROP_TRACER_CAPS_ARGS: [&str; 2] = ["--drop-caps", "sys_ptrace,dac_read_search"];
 
@@ -3293,11 +3297,25 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
             dir.path(),
             &cmd,
             &["SystemCallFilter=~@privileged"],
-            &[
-                "SystemCallFilter=@debug capget capset prctl",
-                TRACER_CAPS_PROPERTY,
-            ],
+            &[PROFILING_SYSCALL_FILTER_PROPERTY, TRACER_CAPS_PROPERTY],
             &DROP_TRACER_CAPS_ARGS,
+        ) {
+            systemd_run(&cmd, &sd_opts, false);
+        }
+    }
+
+    #[test]
+    fn systemd_run_profile_lock_syscall_filter() {
+        // A service of the test user whose syscall filter denies the profile data file locks, profiled with the filter
+        // relaxed as `shh service start-profile` does
+        let dir = shared_tempdir();
+        let cmd = ["true"];
+        for sd_opts in generate_test_user_options(
+            dir.path(),
+            &cmd,
+            &["SystemCallFilter=~flock"],
+            &[PROFILING_SYSCALL_FILTER_PROPERTY],
+            &[],
         ) {
             systemd_run(&cmd, &sd_opts, false);
         }
