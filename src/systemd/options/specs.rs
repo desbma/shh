@@ -1647,22 +1647,18 @@ fn cap_sys_time_effects() -> Vec<OptionValueEffect> {
 /// Add the denial of execs granting privileges to the effect of a seccomp-based option value when the system manager
 /// sets `no_new_privs` for it
 fn seccomp_effect(ctx: &OptionContext<'_>, effect: OptionValueEffect) -> OptionValueEffect {
-    let privileges = ctx.privileges;
-    let denies_capability_syscalls = effect.iter().any(|e| {
-        matches!(e, OptionValueEffect::DenySyscalls(denied)
-            if denied.syscalls().iter().any(|sc| CAPABILITY_SYSCALLS.contains(sc)))
-    });
-    // Without the capability, strace ran the profiled program without the privileges of its execs
-    if !ctx.is_system_instance()
-        || privileges.root
-        || privileges.no_new_privs
-        || (ctx.systemd_min_version(255, 0)
-            && privileges.ambient_sys_ptrace
-            && !denies_capability_syscalls)
-    {
+    if !ctx.is_system_instance() || ctx.privileges.root || ctx.privileges.no_new_privs {
         return effect;
     }
-    deny_actions(effect, &[DeniableAction::ExecGrantingPrivileges])
+    let adds_no_new_privs = !ctx.systemd_min_version(255, 0)
+        || effect.iter().any(|e| {
+            matches!(e, OptionValueEffect::DenySyscalls(denied)
+                if denied.syscalls().iter().any(|sc| CAPABILITY_SYSCALLS.contains(sc)))
+        });
+    if adds_no_new_privs {
+        return deny_actions(effect, &[DeniableAction::ExecGrantingPrivileges]);
+    }
+    effect
 }
 
 /// Get the options replacing the denial of an action by a path option

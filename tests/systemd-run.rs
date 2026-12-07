@@ -3324,15 +3324,15 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
     #[test]
     fn systemd_run_file_capabilities_unreadable() {
         // A service of the test user whose syscall filter prevents checking whether its executables grant file
-        // capabilities
+        // capabilities, profiled while strace holds the capabilities it needs
         let dir = shared_tempdir();
         let cmd = ["true"];
         let all_sd_opts = generate_test_user_options(
             dir.path(),
             &cmd,
             &["SystemCallFilter=~getxattr:EPERM"],
-            &[],
-            &[],
+            &[TRACER_CAPS_PROPERTY],
+            &DROP_TRACER_CAPS_ARGS,
         );
         for (shh_opts, sd_opts) in iter::zip(ALL_SHH_RUN_OPTS.iter(), all_sd_opts) {
             if !shh_opts.contains(&"generic") {
@@ -3343,10 +3343,27 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
     }
 
     #[test]
-    fn systemd_run_set_id_helper_untraced() {
+    fn systemd_run_set_id_helper_without_tracer_capability() {
         // A set-group-ID program in a service of the test user, profiled while strace lacks CAP_SYS_PTRACE
         let user = env::var("TEST_USER").unwrap();
-        profile_and_run_as_test_user(&["/usr/sbin/unix_chkpwd", &user, "chkexpiry"], &[]);
+        let dir = shared_tempdir();
+        let bin = dir.path().join("shh");
+        fs::copy(shh_bin(), &bin).unwrap();
+        let profile = dir.path().join("profile");
+        for run_args in [&[][..], &["-p", profile.to_str().unwrap()]] {
+            Command::new("systemd-run")
+                .args(["-P", "--wait", "-G", "-q", "-p", &format!("User={user}"), "--"])
+                .arg(&bin)
+                .arg("run")
+                .args(run_args)
+                .args(["--", "/usr/sbin/unix_chkpwd", &user, "chkexpiry"])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(
+                    r#"Executing "/usr/sbin/unix_chkpwd" may grant privileges, which a tracer lacking CAP_SYS_PTRACE voids"#,
+                ));
+        }
+        assert!(fs::read(&profile).unwrap().is_empty());
     }
 
     #[test]

@@ -490,7 +490,9 @@ impl DeniableAction {
             Self::CompatSyscall => matches!(action, ProgramAction::CompatSyscall),
             Self::ControlClock => matches!(action, ProgramAction::ControlClock),
             Self::ControlVirtualConsole => matches!(action, ProgramAction::ControlVirtualConsole),
-            Self::ExecGrantingPrivileges => matches!(action, ProgramAction::ExecGrantingPrivileges),
+            Self::ExecGrantingPrivileges => {
+                matches!(action, ProgramAction::ExecGrantingPrivileges(_))
+            }
             Self::HostMountNamespace => matches!(action, ProgramAction::HostMountNamespace),
             Self::HugePageMemoryMapping => {
                 matches!(action, ProgramAction::HugePageMemoryMapping)
@@ -876,8 +878,6 @@ pub(crate) struct ProcessPrivileges {
     /// Effective user ID is 0
     pub root: bool,
     pub no_new_privs: bool,
-    /// `CAP_SYS_PTRACE` is in the ambient capability set
-    pub ambient_sys_ptrace: bool,
 }
 
 impl ProcessPrivileges {
@@ -885,7 +885,6 @@ impl ProcessPrivileges {
     pub(crate) const ROOT: Self = Self {
         root: true,
         no_new_privs: false,
-        ambient_sys_ptrace: false,
     };
 }
 

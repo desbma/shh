@@ -280,7 +280,7 @@ impl SyscallHandler for ExecHandler {
                     true
                 });
                 if grants {
-                    actions.push(ProgramAction::ExecGrantingPrivileges);
+                    actions.push(ProgramAction::ExecGrantingPrivileges(cur_path.clone()));
                 }
             }
             next_path = shebang_interpreter
@@ -927,15 +927,11 @@ x86_Thread_features_locked:
                 Some(errno) => make_failed_syscall("execve", vec![buf_expr(path_arg)], errno),
                 None => path_syscall(1000, "execve", path_arg),
             };
-            let exec = ProgramAction::Exec(path.clone());
-            assert_eq!(
-                actions([sc]),
-                if grants {
-                    vec![exec, ProgramAction::ExecGrantingPrivileges]
-                } else {
-                    vec![exec]
-                }
-            );
+            let mut expected = vec![ProgramAction::Exec(path.clone())];
+            if grants {
+                expected.push(ProgramAction::ExecGrantingPrivileges(path));
+            }
+            assert_eq!(actions([sc]), expected);
         }
     }
 
@@ -945,8 +941,8 @@ x86_Thread_features_locked:
         assert_eq!(
             actions([path_syscall(1000, "execve", path.as_os_str().as_bytes())]),
             vec![
-                ProgramAction::Exec(path),
-                ProgramAction::ExecGrantingPrivileges
+                ProgramAction::Exec(path.clone()),
+                ProgramAction::ExecGrantingPrivileges(path)
             ]
         );
     }
@@ -967,7 +963,7 @@ x86_Thread_features_locked:
                 ProgramAction::Exec(interpreter.clone()),
             ];
             if grants {
-                expected.push(ProgramAction::ExecGrantingPrivileges);
+                expected.push(ProgramAction::ExecGrantingPrivileges(interpreter.clone()));
             }
             assert_eq!(
                 actions([path_syscall(1000, "execve", script.as_os_str().as_bytes())]),

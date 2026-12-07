@@ -32,7 +32,7 @@ pub(crate) enum ProgramAction {
     /// Exec a path
     Exec(PathBuf),
     /// Exec a file that may grant privileges
-    ExecGrantingPrivileges,
+    ExecGrantingPrivileges(PathBuf),
     /// Act on the host's mount namespace
     HostMountNamespace,
     /// Request memory backed by huge pages
