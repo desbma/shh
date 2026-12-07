@@ -2662,24 +2662,26 @@ mod tests {
             "RestrictAddressFamilies",
             "SystemCallFilter",
         ];
+        /// No privileges
+        const UNPRIVILEGED: ProcessPrivileges = ProcessPrivileges {
+            root: false,
+            no_new_privs: false,
+        };
         let _ = simple_logger::SimpleLogger::new().init();
 
         let hardening_opts = HardeningOptions {
             systemd_options: Some(SECCOMP_OPTIONS.map(ToOwned::to_owned).to_vec()),
             ..HardeningOptions::standard()
         };
-        let resolve_in = |major, instance, privileges, actions: &[ProgramAction]| {
-            let opts = build_test_options(major, &instance, &privileges, &hardening_opts);
+        let system = systemd::InstanceKind::System;
+        let resolve_in = |major, privileges, actions: &[ProgramAction]| {
+            let opts = build_test_options(major, &system, &privileges, &hardening_opts);
             resolve(&opts, actions, Path::new("/"), &hardening_opts)
         };
-        let non_root = |ambient_sys_ptrace| ProcessPrivileges {
-            root: false,
-            no_new_privs: false,
-            ambient_sys_ptrace,
-        };
-        let system = || systemd::InstanceKind::System;
-        let exec = [ProgramAction::ExecGrantingPrivileges];
-        let today = resolve_in(257, system(), ProcessPrivileges::ROOT, &[]);
+        let exec = [ProgramAction::ExecGrantingPrivileges(
+            "/usr/bin/passwd".into(),
+        )];
+        let today = resolve_in(257, ProcessPrivileges::ROOT, &[]);
         assert_eq!(today.len(), SECCOMP_OPTIONS.len());
 
         // Only the filter classes holding a syscall systemd needs to apply the filter without the flag
@@ -2695,33 +2697,29 @@ mod tests {
         }
         assert_ne!(expected, today);
         for major in [255, 257] {
-            assert_eq!(resolve_in(major, system(), non_root(true), &exec), expected);
+            assert_eq!(resolve_in(major, UNPRIVILEGED, &exec), expected);
         }
 
-        // Any seccomp filter, when the profile was taken without the capability, or before systemd 255
-        for (major, ambient_sys_ptrace) in [(257, false), (254, true)] {
-            assert!(resolve_in(major, system(), non_root(ambient_sys_ptrace), &exec).is_empty());
-        }
+        // Any seccomp filter before systemd 255
+        assert!(resolve_in(254, UNPRIVILEGED, &exec).is_empty());
 
         // No flag set by systemd, or already set
         for privileges in [
             ProcessPrivileges::ROOT,
             ProcessPrivileges {
                 no_new_privs: true,
-                ..non_root(false)
+                ..UNPRIVILEGED
             },
         ] {
-            assert_eq!(resolve_in(257, system(), privileges, &exec), today);
+            assert_eq!(resolve_in(257, privileges, &exec), today);
         }
 
         // Without the action, every context gives the same options
         for major in [254, 257] {
-            for ambient_sys_ptrace in [false, true] {
-                assert_eq!(
-                    resolve_in(major, system(), non_root(ambient_sys_ptrace), &[]),
-                    resolve_in(major, system(), ProcessPrivileges::ROOT, &[])
-                );
-            }
+            assert_eq!(
+                resolve_in(major, UNPRIVILEGED, &[]),
+                resolve_in(major, ProcessPrivileges::ROOT, &[])
+            );
         }
     }
 
@@ -2740,10 +2738,11 @@ mod tests {
         let non_root = |no_new_privs| ProcessPrivileges {
             root: false,
             no_new_privs,
-            ambient_sys_ptrace: false,
         };
         let strict = HardeningOptions::strict();
-        let exec = [ProgramAction::ExecGrantingPrivileges];
+        let exec = [ProgramAction::ExecGrantingPrivileges(
+            "/usr/bin/passwd".into(),
+        )];
 
         // Only the options enforced on the control group, whatever the privileges of the process
         for privileges in [root(), non_root(false)] {
@@ -2834,7 +2833,6 @@ mod tests {
                 let privileges = ProcessPrivileges {
                     root: false,
                     no_new_privs,
-                    ambient_sys_ptrace: false,
                 };
                 let names: Vec<_> = resolve_in(systemd::InstanceKind::User, privileges, &actions)
                     .iter()
@@ -2854,7 +2852,6 @@ mod tests {
         let privileges = ProcessPrivileges {
             root: false,
             no_new_privs: false,
-            ambient_sys_ptrace: false,
         };
         let opts = build_test_options(257, &systemd::InstanceKind::User, &privileges, &strict);
         assert_eq!(

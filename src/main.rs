@@ -39,10 +39,26 @@ fn process_privileges() -> anyhow::Result<systemd::ProcessPrivileges> {
     Ok(systemd::ProcessPrivileges {
         root: unistd::geteuid().is_root(),
         no_new_privs: prctl::get_no_new_privs().context("Failed to read no_new_privs flag")?,
-        ambient_sys_ptrace: rustix::thread::capability_is_in_ambient_set(
-            rustix::thread::CapabilitySet::SYS_PTRACE,
-        )
-        .context("Failed to read ambient capability set")?,
+    })
+}
+
+/// Find the first executed file that may grant privileges which the tracer of a system instance profile voids
+fn exec_losing_privileges<'a>(
+    actions: &'a [summarize::ProgramAction],
+    instance_kind: &systemd::InstanceKind,
+    privileges: &systemd::ProcessPrivileges,
+    ambient_sys_ptrace: bool,
+) -> Option<&'a Path> {
+    if !matches!(instance_kind, systemd::InstanceKind::System)
+        || privileges.root
+        || privileges.no_new_privs
+        || ambient_sys_ptrace
+    {
+        return None;
+    }
+    actions.iter().find_map(|action| match action {
+        summarize::ProgramAction::ExecGrantingPrivileges(path) => Some(path.as_path()),
+        _ => None,
     })
 }
 
@@ -218,6 +234,21 @@ fn main() -> anyhow::Result<()> {
                     .any(|a| matches!(a, summarize::ProgramAction::Exec(_))),
                 "The profiled command never started"
             );
+            let privileges = process_privileges()?;
+            let ambient_sys_ptrace = rustix::thread::capability_is_in_ambient_set(
+                rustix::thread::CapabilitySet::SYS_PTRACE,
+            )
+            .context("Failed to read ambient capability set")?;
+            if let Some(path) = exec_losing_privileges(
+                &actions,
+                &instance.instance,
+                &privileges,
+                ambient_sys_ptrace,
+            ) {
+                anyhow::bail!(
+                    "Executing {path:?} may grant privileges, which a tracer lacking CAP_SYS_PTRACE voids"
+                );
+            }
 
             if let Some((path, profile_writer)) = profile_output {
                 // Dump profile data
@@ -230,7 +261,7 @@ fn main() -> anyhow::Result<()> {
                     kernel_version: &kernel_version,
                     sysctl_state: &sysctl_state,
                     instance_kind: &instance.instance,
-                    privileges: &process_privileges()?,
+                    privileges: &privileges,
                     root: Path::new("/"),
                     hardening_opts: &hardening_opts,
                 });
@@ -426,4 +457,56 @@ fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn exec_losing_privileges_tracer() {
+        let path = PathBuf::from("/usr/bin/passwd");
+        let actions = [
+            summarize::ProgramAction::Exec(path.clone()),
+            summarize::ProgramAction::ExecGrantingPrivileges(path.clone()),
+            summarize::ProgramAction::ExecGrantingPrivileges("/usr/bin/su".into()),
+        ];
+        let system = systemd::InstanceKind::System;
+        let non_root = systemd::ProcessPrivileges {
+            root: false,
+            no_new_privs: false,
+        };
+        assert_eq!(
+            exec_losing_privileges(&actions, &system, &non_root, false),
+            Some(path.as_path())
+        );
+
+        // A user instance, a tracer holding the capability, or privileges voided without the tracer
+        for (instance_kind, privileges, ambient_sys_ptrace) in [
+            (systemd::InstanceKind::User, &non_root, false),
+            (system.clone(), &systemd::ProcessPrivileges::ROOT, false),
+            (
+                system.clone(),
+                &systemd::ProcessPrivileges {
+                    no_new_privs: true,
+                    ..non_root
+                },
+                false,
+            ),
+            (system.clone(), &non_root, true),
+        ] {
+            assert_eq!(
+                exec_losing_privileges(&actions, &instance_kind, privileges, ambient_sys_ptrace),
+                None
+            );
+        }
+
+        // No exec that may grant privileges
+        assert_eq!(
+            exec_losing_privileges(&actions[..1], &system, &non_root, false),
+            None
+        );
+    }
 }
