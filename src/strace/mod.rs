@@ -133,6 +133,7 @@ pub(crate) enum IntegerExpressionValue {
         shift: Box<IntegerExpressionValue>,
     },
     Literal(i64),
+    LogicalNot(Box<IntegerExpressionValue>),
     Macro {
         name: String,
         args: Vec<Expression>,
@@ -205,7 +206,9 @@ impl IntegerExpressionValue {
                 Some(bits.value()? << shift.value()?)
             }
             IntegerExpressionValue::Literal(v) => Some(*v),
-            IntegerExpressionValue::NamedSymbol(_) | IntegerExpressionValue::Macro { .. } => None,
+            IntegerExpressionValue::NamedSymbol(_)
+            | IntegerExpressionValue::LogicalNot(_)
+            | IntegerExpressionValue::Macro { .. } => None,
             IntegerExpressionValue::Negation(v) => Some(-v.value()?),
             IntegerExpressionValue::Multiplication(values) => values
                 .iter()

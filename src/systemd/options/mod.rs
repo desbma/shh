@@ -464,6 +464,7 @@ pub(crate) enum DeniableAction {
     /// Any action on a matching path, or a failing removal from a matching directory
     PathAnyAccess(PathDescription),
     Read(PathBuf),
+    RequestCapability(capctl::Cap),
     SetAlarm,
     /// Set a scheduling policy
     SetScheduler {
@@ -506,6 +507,9 @@ impl DeniableAction {
             Self::MknodSpecial => matches!(action, ProgramAction::MknodSpecial),
             Self::PathAnyAccess(paths) => accessed_path(action).is_some_and(|p| paths.matches(p)),
             Self::Read(path) => matches!(action, ProgramAction::Read(p) if p == path),
+            Self::RequestCapability(cap) => {
+                matches!(action, ProgramAction::RequestCapability(c) if c == cap)
+            }
             Self::SetAlarm => matches!(action, ProgramAction::SetAlarm),
             Self::SetScheduler {
                 allowed_without_reset_on_fork: allowed,

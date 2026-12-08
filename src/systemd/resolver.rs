@@ -2621,6 +2621,93 @@ mod tests {
     }
 
     #[test]
+    fn resolve_capability_bounding_set_requested_capabilities() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let (opts, hardening_opts) = test_options_standard(&["CapabilityBoundingSet"]);
+        let dropped_caps = |actions: &[ProgramAction]| -> Vec<capctl::Cap> {
+            let candidates = resolve(&opts, actions, Path::new("/"), &hardening_opts);
+            assert_eq!(candidates.len(), 1);
+            candidates[0]
+                .to_string()
+                .strip_prefix("CapabilityBoundingSet=~")
+                .unwrap()
+                .split(' ')
+                .map(|cap| cap.parse().unwrap())
+                .collect()
+        };
+        let all_caps = dropped_caps(&[]);
+        assert_eq!(all_caps.len(), 18);
+        for cap in &all_caps {
+            let mut expected = all_caps.clone();
+            expected.retain(|c| c != cap);
+            assert_eq!(
+                dropped_caps(&[ProgramAction::RequestCapability(*cap)]),
+                expected
+            );
+        }
+        assert_eq!(
+            dropped_caps(&[ProgramAction::RequestCapability(capctl::Cap::NET_ADMIN)]),
+            all_caps
+        );
+    }
+
+    #[test]
+    fn resolve_requested_capabilities() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let names = [
+            "PrivateDevices",
+            "ProtectKernelModules",
+            "ProtectKernelLogs",
+            "ProtectClock",
+        ];
+        let hardening_opts = HardeningOptions {
+            systemd_options: Some(names.map(str::to_owned).to_vec()),
+            ..HardeningOptions::standard()
+        };
+        for (instance_kind, privileges) in [
+            (systemd::InstanceKind::System, ProcessPrivileges::ROOT),
+            // In a user instance, whose `no_new_privs` adds no denial of execs granting privileges
+            (
+                systemd::InstanceKind::User,
+                ProcessPrivileges {
+                    root: false,
+                    no_new_privs: true,
+                },
+            ),
+        ] {
+            let opts = build_test_options(257, &instance_kind, &privileges, &hardening_opts);
+            let resolved_names = |actions: &[ProgramAction]| -> Vec<&str> {
+                resolve(&opts, actions, Path::new("/"), &hardening_opts)
+                    .iter()
+                    .map(|opt| opt.name)
+                    .collect()
+            };
+            assert_eq!(resolved_names(&[]), names);
+            assert_eq!(
+                resolved_names(&[ProgramAction::RequestCapability(capctl::Cap::NET_ADMIN)]),
+                names
+            );
+            for (cap, dropped) in [
+                (capctl::Cap::MKNOD, "PrivateDevices"),
+                (capctl::Cap::SYS_RAWIO, "PrivateDevices"),
+                (capctl::Cap::SYS_MODULE, "ProtectKernelModules"),
+                (capctl::Cap::SYSLOG, "ProtectKernelLogs"),
+                (capctl::Cap::SYS_TIME, "ProtectClock"),
+                (capctl::Cap::WAKE_ALARM, "ProtectClock"),
+            ] {
+                let mut expected = names.to_vec();
+                expected.retain(|n| *n != dropped);
+                assert_eq!(
+                    resolved_names(&[ProgramAction::RequestCapability(cap)]),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
     fn resolve_restrict_address_families_nfc_mctp() {
         let _ = simple_logger::SimpleLogger::new().init();
 

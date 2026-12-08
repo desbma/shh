@@ -537,9 +537,13 @@ fn parse_int_bit_or(i: &str) -> IResult<&str, IntegerExpression> {
     map(
         terminated(
             separated_pair(
-                alt((parse_int_left_shift, parse_int_named_unambiguous)),
+                alt((
+                    parse_int_left_shift,
+                    parse_int_logical_not,
+                    parse_int_named_unambiguous,
+                )),
                 char('|'),
-                separated_list1(char('|'), parse_int_operand),
+                separated_list1(char('|'), alt((parse_int_logical_not, parse_int_operand))),
             ),
             opt(char('|')),
         ),
@@ -749,6 +753,19 @@ fn parse_int_left_shift(i: &str) -> IResult<&str, IntegerExpression> {
             metadata: None,
         },
     )
+    .parse(i)
+    .inspect(|r| dbg_parser_success!(r))
+}
+
+#[function_name::named]
+fn parse_int_logical_not(i: &str) -> IResult<&str, IntegerExpression> {
+    dbg_parser_entry!(i);
+    map(preceded(char('!'), parse_int_named_unambiguous), |e| {
+        IntegerExpression {
+            value: IntegerExpressionValue::LogicalNot(Box::new(e.value)),
+            metadata: None,
+        }
+    })
     .parse(i)
     .inspect(|r| dbg_parser_success!(r))
 }

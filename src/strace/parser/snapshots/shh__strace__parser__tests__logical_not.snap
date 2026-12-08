@@ -1,0 +1,64 @@
+---
+source: src/strace/parser/mod.rs
+expression: "parse_line(\"3479       0.000026 prctl(PR_SET_TAGGED_ADDR_CTRL, !PR_TAGGED_ADDR_ENABLE|PR_MTE_TCF_NONE, 0, 0, 0) = -1 EINVAL (Invalid argument)\",\n&HashSet::from([\"prctl\"]),).unwrap()"
+---
+Parsed(Syscall(Syscall(
+  pid: 3479,
+  rel_ts: 2.6e-5,
+  name: "prctl",
+  args: [
+    Integer(IntegerExpression(
+      value: NamedSymbol(Unambiguous("PR_SET_TAGGED_ADDR_CTRL")),
+      metadata: None,
+    )),
+    Integer(IntegerExpression(
+      value: BinaryOr([
+        LogicalNot(NamedSymbol(Unambiguous("PR_TAGGED_ADDR_ENABLE"))),
+        NamedSymbol(Unambiguous("PR_MTE_TCF_NONE")),
+      ]),
+      metadata: None,
+    )),
+    Integer(IntegerExpression(
+      value: Literal(0),
+      metadata: None,
+    )),
+    Integer(IntegerExpression(
+      value: Literal(0),
+      metadata: None,
+    )),
+    Integer(IntegerExpression(
+      value: Literal(0),
+      metadata: None,
+    )),
+  ],
+  ret_val: Some(IntegerExpression(
+    value: Literal(-1),
+    metadata: Some([
+      69,
+      73,
+      78,
+      86,
+      65,
+      76,
+      32,
+      40,
+      73,
+      110,
+      118,
+      97,
+      108,
+      105,
+      100,
+      32,
+      97,
+      114,
+      103,
+      117,
+      109,
+      101,
+      110,
+      116,
+      41,
+    ]),
+  )),
+)))

@@ -3184,8 +3184,8 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
 
     #[test]
     fn systemd_run_set_id_helper() {
-        // Programs gaining privileges from a set-group-ID bit and a file capability, in a service of the test user,
-        // profiled while strace holds the capabilities it needs and the program does not
+        // Programs gaining privileges from a set-group-ID bit and a file capability, effective or not, in a service of
+        // the test user, profiled while strace holds the capabilities it needs and the program does not
         let user = env::var("TEST_USER").unwrap();
         let dir = shared_tempdir();
         let secret = dir.path().join("secret");
@@ -3197,6 +3197,12 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
             .arg("cap_dac_read_search+ep")
             .arg(&cat)
             .unwrap();
+        let permitted = dir.path().join("true");
+        fs::copy("/usr/bin/true", &permitted).unwrap();
+        Command::new("setcap")
+            .arg("cap_mknod+p")
+            .arg(&permitted)
+            .unwrap();
         let caps = dir.path().join("caps");
         let caps_cmd = format!(
             "grep ^CapPrm: /proc/self/status > {}",
@@ -3205,6 +3211,7 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
         for (cmd, set_id) in [
             (vec!["/usr/sbin/unix_chkpwd", &user, "chkexpiry"], true),
             (vec![cat.to_str().unwrap(), secret.to_str().unwrap()], true),
+            (vec![permitted.to_str().unwrap()], true),
             (vec!["sh", "-c", &caps_cmd], false),
         ] {
             let all_sd_opts = generate_test_user_options(
@@ -3340,6 +3347,50 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
             }
             systemd_run(&cmd, &sd_opts, false);
         }
+    }
+
+    #[test]
+    fn systemd_run_capset_request() {
+        // Programs requesting capabilities they do not exercise, including those options other than
+        // `CapabilityBoundingSet=` remove from the bounding set
+        for cmd in [
+            [
+                "capsh",
+                "--caps=cap_mknod,cap_sys_rawio,cap_sys_module,cap_syslog,cap_sys_time,cap_wake_alarm+ep",
+                "--",
+                "-c",
+                "true",
+            ]
+            .as_slice(),
+            &["capsh", "--inh=cap_sys_time", "--", "-c", "true"],
+            &["setpriv", "--inh-caps=+all", "true"],
+        ] {
+            profile_and_run(cmd, false);
+        }
+    }
+
+    #[test]
+    fn systemd_run_file_capability_exec() {
+        // Programs whose file capabilities are made effective at exec, which fails without them
+        let dir = shared_tempdir();
+        for cap in ["cap_net_raw", "cap_mknod"] {
+            let bin = dir.path().join(cap);
+            fs::copy("/usr/bin/true", &bin).unwrap();
+            Command::new("setcap")
+                .arg(format!("{cap}+ep"))
+                .arg(&bin)
+                .unwrap();
+            profile_and_run(&[bin.to_str().unwrap()], false);
+        }
+    }
+
+    #[test]
+    fn systemd_run_ambient_capability_raise() {
+        // A program raising an ambient capability the unit grants, in a service of the test user
+        profile_and_run_as_test_user(
+            &["capsh", "--addamb=cap_sys_time", "--", "-c", "true"],
+            &["AmbientCapabilities=CAP_SYS_TIME"],
+        );
     }
 
     #[test]
