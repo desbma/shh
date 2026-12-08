@@ -890,6 +890,27 @@ mod tests {
     }
 
     #[test]
+    fn logical_not() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        assert_snapshot!(
+            parse_line(
+                "3479       0.000026 prctl(PR_SET_TAGGED_ADDR_CTRL, !PR_TAGGED_ADDR_ENABLE|PR_MTE_TCF_NONE, 0, 0, 0) = -1 EINVAL (Invalid argument)",
+                &HashSet::from(["prctl"]),
+            )
+            .unwrap()
+        );
+
+        assert_snapshot!(
+            parse_line(
+                "3479       0.000023 prctl(PR_RISCV_V_SET_CONTROL, PR_RISCV_V_VSTATE_CTRL_DEFAULT|PR_RISCV_V_VSTATE_CTRL_DEFAULT<<2|!PR_RISCV_V_VSTATE_CTRL_INHERIT) = -1 EINVAL (Invalid argument)",
+                &HashSet::from(["prctl"]),
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
     fn fd_details() {
         let int_with_metadata = |value, details: &str| IntegerExpression {
             value: IntegerExpressionValue::Literal(value),

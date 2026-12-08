@@ -323,6 +323,9 @@ impl OptionSpec for PrivateDevices {
             OptionValueEffect::DenyAction(DeniableAction::MknodSpecial),
             OptionValueEffect::NoExecMount(MountedSubtree::base("/dev")),
             OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+            // https://github.com/systemd/systemd/blob/v257/src/core/unit.c#L4282
+            drop_capability(capctl::Cap::MKNOD),
+            drop_capability(capctl::Cap::SYS_RAWIO),
         ]);
         OptionDescription::boolean("PrivateDevices", seccomp_effect(ctx, effect))
     }
@@ -417,6 +420,8 @@ impl OptionSpec for ProtectKernelModules {
             )),
             OptionValueEffect::DenySyscalls(DenySyscalls::Class("module")),
             OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+            // https://github.com/systemd/systemd/blob/v257/src/core/unit.c#L4285
+            drop_capability(capctl::Cap::SYS_MODULE),
         ]);
         OptionDescription::boolean("ProtectKernelModules", seccomp_effect(ctx, effect))
     }
@@ -442,6 +447,8 @@ impl OptionSpec for ProtectKernelLogs {
             OptionValueEffect::DenySyscalls(DenySyscalls::Single("syslog")),
             // TODO figure out about this one, systemd doc says it doesn't but tests seem to say otherwise?
             OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+            // https://github.com/systemd/systemd/blob/v257/src/core/unit.c#L4288
+            drop_capability(capctl::Cap::SYSLOG),
         ]);
         OptionDescription::boolean("ProtectKernelLogs", seccomp_effect(ctx, effect))
     }
@@ -572,6 +579,8 @@ impl OptionSpec for ProtectClock {
         let mut effects = cap_sys_time_effects();
         // See handling of CAP_WAKE_ALARM
         effects.push(OptionValueEffect::DenyAction(DeniableAction::SetAlarm));
+        // https://github.com/systemd/systemd/blob/v257/src/core/unit.c#L4291
+        effects.extend([capctl::Cap::SYS_TIME, capctl::Cap::WAKE_ALARM].map(drop_capability));
         OptionDescription::boolean(
             "ProtectClock",
             seccomp_effect(ctx, OptionValueEffect::Multiple(effects)),
@@ -1357,7 +1366,7 @@ impl OptionSpec for CapabilityBoundingSet {
         let cap_effects = [
             // CAP_AUDIT_CONTROL, CAP_AUDIT_READ, CAP_AUDIT_WRITE: requires netlink socket message handling
             (
-                "CAP_BLOCK_SUSPEND",
+                capctl::Cap::BLOCK_SUSPEND,
                 OptionValueEffect::Multiple(vec![
                     // capabilities(7) mentions /proc/sys/wake_lock, but the kernel interface is the
                     // wake_{lock,unlock} files of the /sys/power directory:
@@ -1373,12 +1382,12 @@ impl OptionSpec for CapabilityBoundingSet {
                 ]),
             ),
             (
-                "CAP_BPF",
+                capctl::Cap::BPF,
                 OptionValueEffect::DenySyscalls(DenySyscalls::Single("bpf")),
             ),
             // CAP_CHECKPOINT_RESTORE: too complex?
             (
-                "CAP_CHOWN",
+                capctl::Cap::CHOWN,
                 OptionValueEffect::DenySyscalls(DenySyscalls::Class("chown")),
             ),
             // CAP_DAC_OVERRIDE: too complex?
@@ -1386,7 +1395,7 @@ impl OptionSpec for CapabilityBoundingSet {
             // CAP_FOWNER: too complex?
             // CAP_FSETID: too complex?
             (
-                "CAP_IPC_LOCK",
+                capctl::Cap::IPC_LOCK,
                 OptionValueEffect::Multiple(vec![
                     OptionValueEffect::DenySyscalls(DenySyscalls::Class("memlock")),
                     OptionValueEffect::DenyAction(DeniableAction::LockMemoryMapping),
@@ -1395,7 +1404,7 @@ impl OptionSpec for CapabilityBoundingSet {
             ),
             // CAP_IPC_OWNER: too complex?
             (
-                "CAP_KILL",
+                capctl::Cap::KILL,
                 OptionValueEffect::Multiple(vec![
                     OptionValueEffect::DenyAction(DeniableAction::KillOther),
                     OptionValueEffect::DenyAction(DeniableAction::AcceptKeyboardSignal),
@@ -1408,7 +1417,7 @@ impl OptionSpec for CapabilityBoundingSet {
             // CAP_MAC_ADMIN: too complex?
             // CAP_MAC_OVERRIDE: too complex?
             (
-                "CAP_MKNOD",
+                capctl::Cap::MKNOD,
                 OptionValueEffect::DenyAction(DeniableAction::MknodSpecial),
             ),
             // CAP_NET_ADMIN: too complex?
@@ -1417,7 +1426,7 @@ impl OptionSpec for CapabilityBoundingSet {
             // - for other socket families, rules are different
             // CAP_NET_BROADCAST: unused
             (
-                "CAP_NET_RAW",
+                capctl::Cap::NET_RAW,
                 OptionValueEffect::Multiple(vec![
                     OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
                         NetworkDenial {
@@ -1446,7 +1455,7 @@ impl OptionSpec for CapabilityBoundingSet {
                 ]),
             ),
             (
-                "CAP_PERFMON",
+                capctl::Cap::PERFMON,
                 OptionValueEffect::Multiple(
                     [
                         OptionValueEffect::DenySyscalls(DenySyscalls::Single("perf_event_open")),
@@ -1474,22 +1483,22 @@ impl OptionSpec for CapabilityBoundingSet {
             // TODO CAP_SETUID
             // CAP_SYS_ADMIN: definitely too complex
             (
-                "CAP_SYS_BOOT",
+                capctl::Cap::SYS_BOOT,
                 OptionValueEffect::DenySyscalls(DenySyscalls::Class("reboot")),
             ),
             (
-                "CAP_SYS_CHROOT",
+                capctl::Cap::SYS_CHROOT,
                 OptionValueEffect::Multiple(vec![
                     OptionValueEffect::DenySyscalls(DenySyscalls::Single("chroot")),
                     OptionValueEffect::DenySyscalls(DenySyscalls::Single("setns")),
                 ]),
             ),
             (
-                "CAP_SYS_MODULE",
+                capctl::Cap::SYS_MODULE,
                 OptionValueEffect::DenySyscalls(DenySyscalls::Class("module")),
             ),
             (
-                "CAP_SYS_NICE",
+                capctl::Cap::SYS_NICE,
                 OptionValueEffect::Multiple(
                     [
                         OptionValueEffect::DenySyscalls(DenySyscalls::Class("resources")),
@@ -1504,11 +1513,11 @@ impl OptionSpec for CapabilityBoundingSet {
                 ),
             ),
             (
-                "CAP_SYS_PACCT",
+                capctl::Cap::SYS_PACCT,
                 OptionValueEffect::DenySyscalls(DenySyscalls::Single("acct")),
             ),
             (
-                "CAP_SYS_PTRACE",
+                capctl::Cap::SYS_PTRACE,
                 OptionValueEffect::Multiple(vec![
                     // TODO distinguish other processes
                     OptionValueEffect::DenySyscalls(DenySyscalls::Single("ptrace")),
@@ -1526,11 +1535,11 @@ impl OptionSpec for CapabilityBoundingSet {
             // CAP_SYS_RAWIO: too complex?
             // CAP_SYS_RESOURCE: too complex?
             (
-                "CAP_SYS_TIME",
+                capctl::Cap::SYS_TIME,
                 OptionValueEffect::Multiple(cap_sys_time_effects()),
             ),
             (
-                "CAP_SYS_TTY_CONFIG",
+                capctl::Cap::SYS_TTY_CONFIG,
                 OptionValueEffect::Multiple(vec![
                     OptionValueEffect::DenySyscalls(DenySyscalls::Single("vhangup")),
                     OptionValueEffect::DenyAction(DeniableAction::ControlVirtualConsole),
@@ -1538,14 +1547,14 @@ impl OptionSpec for CapabilityBoundingSet {
                 ]),
             ),
             (
-                "CAP_SYSLOG",
+                capctl::Cap::SYSLOG,
                 OptionValueEffect::Multiple(vec![
                     OptionValueEffect::DenySyscalls(DenySyscalls::Single("syslog")),
                     OptionValueEffect::DenyAction(DeniableAction::Read("/dev/kmsg".into())),
                 ]),
             ),
             (
-                "CAP_WAKE_ALARM",
+                capctl::Cap::WAKE_ALARM,
                 OptionValueEffect::DenyAction(DeniableAction::SetAlarm),
             ),
         ];
@@ -1553,7 +1562,7 @@ impl OptionSpec for CapabilityBoundingSet {
             name: "CapabilityBoundingSet",
             possible_values: vec![OptionValueDescription {
                 value: OptionValue::List(Box::new(ListOptionValue {
-                    values: cap_effects.iter().map(|(c, _e)| (*c).to_owned()).collect(),
+                    values: cap_effects.iter().map(|(c, _e)| c.to_string()).collect(),
                     value_if_empty: None,
                     option_prefix: "~",
                     elem_prefix: "",
@@ -1562,7 +1571,12 @@ impl OptionSpec for CapabilityBoundingSet {
                     mode: ListMode::BlackList,
                     paths: None,
                 })),
-                desc: OptionEffect::Cumulative(cap_effects.into_iter().map(|(_c, e)| e).collect()),
+                desc: OptionEffect::Cumulative(
+                    cap_effects
+                        .into_iter()
+                        .map(|(c, e)| deny_actions(e, &[DeniableAction::RequestCapability(c)]))
+                        .collect(),
+                ),
             }],
             updater: None,
         }
@@ -1642,6 +1656,11 @@ fn cap_sys_time_effects() -> Vec<OptionValueEffect> {
             CLOCK_CONTROL_FILE_PATTERN,
         ))),
     ]
+}
+
+/// Return the denial of requests for a capability removed from the bounding set
+fn drop_capability(cap: capctl::Cap) -> OptionValueEffect {
+    OptionValueEffect::DenyAction(DeniableAction::RequestCapability(cap))
 }
 
 /// Add the denial of execs granting privileges to the effect of a seccomp-based option value when the system manager

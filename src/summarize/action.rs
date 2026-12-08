@@ -61,6 +61,8 @@ pub(crate) enum ProgramAction {
     Remove(PathBuf),
     /// Remove or move an entry of a directory, failing on its absence
     RemoveAbsentFrom(PathBuf),
+    /// Require a capability in a capability set of the process
+    RequestCapability(capctl::Cap),
     /// Path requiring no mount at or below it
     RequireNoMountWithin(PathBuf),
     /// Paths required to share a mount

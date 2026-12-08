@@ -29,6 +29,7 @@ const-gen = { version = "1.6.10", default-features = false, features = ["std", "
 
 [dependencies]
 anyhow = { version = "1.0.104", default-features = false, features = ["std", "backtrace"] }
+capctl = { version = "0.2.4", default-features = false, features = ["std", "serde"] }
 clap = { version = "4.6.7", default-features = false, features = ["std", "color", "help", "usage", "error-context", "suggestions", "derive"] }
 clap_complete = { version = "4.6.11", default-features = false, optional = true }
 clap_mangen = { version = "0.3.3", default-features = false, optional = true }

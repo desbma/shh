@@ -3,14 +3,15 @@
 use super::{
     action::ProgramAction,
     handlers::{
-        AccessHandler, ChdirHandler, DupHandler, DupQualifier, EpollCtlHandler, ExecHandler,
-        FanotifyMarkHandler, FdSetAttributesHandler, FollowSymlink, FsconfigHandler,
+        AccessHandler, CapsetHandler, ChdirHandler, DupHandler, DupQualifier, EpollCtlHandler,
+        ExecHandler, FanotifyMarkHandler, FdSetAttributesHandler, FollowSymlink, FsconfigHandler,
         HugePageHandler, IoctlHandler, KillHandler, LinkHandler, MknodHandler, MmapHandler,
         MountAttrHandler, MountHandler, MoveMountHandler, NetworkHandler, OpenHandler, PathHandler,
-        PerfEventOpenHandler, PidfdSendSignalHandler, PivotRootHandler, ProcessMadviseHandler,
-        QuotactlHandler, RemoveHandler, RenameHandler, SetSchedulerHandler, SetnsHandler,
-        SetsockoptHandler, ShmAtHandler, ShmCtlHandler, SockaddrArg, SocketHandler, SpawnHandler,
-        StatFdHandler, SyscallHandler, TimerHandler, UnshareHandler, write_path_action,
+        PerfEventOpenHandler, PidfdSendSignalHandler, PivotRootHandler, PrctlHandler,
+        ProcessMadviseHandler, QuotactlHandler, RemoveHandler, RenameHandler, SetSchedulerHandler,
+        SetnsHandler, SetsockoptHandler, ShmAtHandler, ShmCtlHandler, SockaddrArg, SocketHandler,
+        SpawnHandler, StatFdHandler, SyscallHandler, TimerHandler, UnshareHandler,
+        write_path_action,
     },
 };
 
@@ -31,6 +32,7 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
     },
     "acct" => &PathHandler::following(0, write_path_action),
     "bind" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::Sockaddr(1) },
+    "capset" => &CapsetHandler { data: 1 },
     "chdir" => &ChdirHandler::WorkingPath(0),
     "chmod" | "chown" | "chown32" => &PathHandler::following(0, ProgramAction::SetAttributes),
     "chroot" => &ChdirHandler::RootPath(0),
@@ -256,6 +258,11 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         prot: 2,
         flags: None,
         fd: None,
+    },
+    "prctl" => &PrctlHandler {
+        option: 0,
+        ambient_op: 1,
+        ambient_cap: 2,
     },
     "preadv2" => &NetworkHandler { fd: 0, sockaddr: SockaddrArg::None },
     "process_madvise" => &ProcessMadviseHandler { pidfd: 0 },

@@ -7,6 +7,7 @@ use std::{
     io::{self, BufRead as _, BufReader, Read},
     os::{fd::RawFd, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
+    slice,
 };
 
 use anyhow::Context as _;
@@ -14,8 +15,8 @@ use goblin::elf;
 use itertools::Itertools as _;
 use nix::{
     libc::{
-        PIDFD_SIGNAL_PROCESS_GROUP, S_ISGID, S_ISUID, S_IXGRP, SCHED_BATCH, SCHED_FIFO, SCHED_IDLE,
-        SCHED_OTHER, SCHED_RESET_ON_FORK, SCHED_RR, c_int, pid_t, uid_t,
+        ENOTSUP, PIDFD_SIGNAL_PROCESS_GROUP, S_ISGID, S_ISUID, S_IXGRP, SCHED_BATCH, SCHED_FIFO,
+        SCHED_IDLE, SCHED_OTHER, SCHED_RESET_ON_FORK, SCHED_RR, c_int, pid_t, uid_t,
     },
     unistd,
 };
@@ -53,6 +54,32 @@ const POLICIES: [(&str, c_int, SchedulingPolicy); 6] = [
     ("SCHED_IDLE", SCHED_IDLE, SchedulingPolicy::Idle),
     ("SCHED_EXT", SCHED_EXT, SchedulingPolicy::Ext),
 ];
+
+/// Handler for `capset` syscall
+pub(crate) struct CapsetHandler {
+    pub data: usize,
+}
+
+impl SyscallHandler for CapsetHandler {
+    fn handle(
+        &self,
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        _state: &mut ProgramState,
+    ) -> Result<(), HandlerError> {
+        let data = unpack_expr!(self.data.extract(sc)?, Expression::Struct(members) => members);
+        let mut caps = capctl::CapSet::empty();
+        for set in [
+            unpack_struct_member!(data, "effective"),
+            unpack_struct_member!(data, "permitted"),
+            unpack_struct_member!(data, "inheritable"),
+        ] {
+            caps |= capability_set_caps(set)?;
+        }
+        actions.extend(caps.iter().map(ProgramAction::RequestCapability));
+        Ok(())
+    }
+}
 
 /// Handler for syscalls setting the root or working directory of their process, by argument index
 pub(crate) enum ChdirHandler {
@@ -273,14 +300,15 @@ impl SyscallHandler for ExecHandler {
             let shebang_interpreter = read_shebang_interpreter(&cur_path);
             if !privileges_checked && shebang_interpreter.is_none() {
                 privileges_checked = true;
-                let grants = grants_privileges(&cur_path).unwrap_or_else(|err| {
+                let required_caps = exec_privileges(&cur_path).unwrap_or_else(|err| {
                     log::warn!(
                         "Failed to check whether executing {cur_path:?} grants privileges, assuming it does: {err}"
                     );
-                    true
+                    Some(capctl::Cap::iter().collect())
                 });
-                if grants {
+                if let Some(caps) = required_caps {
                     actions.push(ProgramAction::ExecGrantingPrivileges(cur_path.clone()));
+                    actions.extend(caps.iter().map(ProgramAction::RequestCapability));
                 }
             }
             next_path = shebang_interpreter
@@ -400,6 +428,38 @@ impl SyscallHandler for PerfEventOpenHandler {
     }
 }
 
+/// Handler for `prctl` syscall
+pub(crate) struct PrctlHandler {
+    pub option: usize,
+    pub ambient_op: usize,
+    pub ambient_cap: usize,
+}
+
+impl SyscallHandler for PrctlHandler {
+    fn handle(
+        &self,
+        sc: &Syscall,
+        actions: &mut Vec<ProgramAction>,
+        _state: &mut ProgramState,
+    ) -> Result<(), HandlerError> {
+        if !integer_arg(self.option.extract(sc)?)?.is_flag_set("PR_CAP_AMBIENT")
+            || !integer_arg(self.ambient_op.extract(sc)?)?.is_flag_set("PR_CAP_AMBIENT_RAISE")
+        {
+            return Ok(());
+        }
+        let cap = self.ambient_cap.extract(sc)?;
+        match integer_arg(cap)? {
+            IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(name)) => {
+                actions.extend(known_cap(name).map(ProgramAction::RequestCapability));
+            }
+            // Capability strace has no name for
+            IntegerExpressionValue::Literal(_) => {}
+            _ => return Err(err_expr_type!(cap)),
+        }
+        Ok(())
+    }
+}
+
 /// Handler for `sched_setscheduler` syscall
 pub(crate) struct SetSchedulerHandler {
     pub policy: usize,
@@ -500,17 +560,51 @@ fn scheduling_policy_value(value: &IntegerExpressionValue) -> Result<c_int, Hand
     }
 }
 
-/// Check whether executing a file sets the user or group ID of the process, or grants it file capabilities
-fn grants_privileges(path: &Path) -> io::Result<bool> {
+/// Get the capabilities a process executing a file requires, if the exec sets its user or group ID or grants it file
+/// capabilities
+fn exec_privileges(path: &Path) -> io::Result<Option<capctl::CapSet>> {
     let mode = fs::metadata(path)?.mode();
-    if mode & S_ISUID != 0 || (mode & S_ISGID != 0 && mode & S_IXGRP != 0) {
-        return Ok(true);
+    let set_id = mode & S_ISUID != 0 || (mode & S_ISGID != 0 && mode & S_IXGRP != 0);
+    let file_caps = match capctl::FileCaps::get_for_file(path) {
+        Err(err) if err.raw_os_error() == Some(ENOTSUP) => None,
+        file_caps => file_caps?,
+    };
+    Ok(match file_caps {
+        Some(file_caps) if file_caps.effective => Some(file_caps.permitted),
+        Some(_) => Some(capctl::CapSet::empty()),
+        None => set_id.then(capctl::CapSet::empty),
+    })
+}
+
+/// Get a capability by kernel name, if known
+fn known_cap(name: &str) -> Option<capctl::Cap> {
+    name.parse().ok()
+}
+
+/// Get the capabilities a member of the data argument of a `capset` call names
+fn capability_set_caps(set: &Expression) -> Result<capctl::CapSet, HandlerError> {
+    let parts = match integer_arg(set)? {
+        IntegerExpressionValue::BinaryOr(parts) => parts.as_slice(),
+        part => slice::from_ref(part),
+    };
+    let mut caps = capctl::CapSet::empty();
+    for part in parts {
+        match part {
+            IntegerExpressionValue::LeftBitShift { bits, shift }
+                if **bits == IntegerExpressionValue::Literal(1) =>
+            {
+                let IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(name)) = &**shift
+                else {
+                    return Err(err_expr_type!(set));
+                };
+                caps.add_all(known_cap(name));
+            }
+            // Bits strace has no name for
+            IntegerExpressionValue::Literal(_) => {}
+            _ => return Err(err_expr_type!(set)),
+        }
     }
-    match rustix::fs::getxattr_query(path, "security.capability") {
-        Ok(_) => Ok(true),
-        Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP) => Ok(false),
-        Err(err) => Err(err.into()),
-    }
+    Ok(caps)
 }
 
 /// Parse ELF and return interpreter path if we can
@@ -938,12 +1032,26 @@ x86_Thread_features_locked:
     #[test]
     fn exec_granting_privileges_missing_file() {
         let path = tempfile::tempdir().unwrap().path().join("missing");
+        let expected: Vec<_> = [
+            ProgramAction::Exec(path.clone()),
+            ProgramAction::ExecGrantingPrivileges(path.clone()),
+        ]
+        .into_iter()
+        .chain(capctl::Cap::iter().map(ProgramAction::RequestCapability))
+        .collect();
         assert_eq!(
             actions([path_syscall(1000, "execve", path.as_os_str().as_bytes())]),
-            vec![
-                ProgramAction::Exec(path.clone()),
-                ProgramAction::ExecGrantingPrivileges(path)
-            ]
+            expected
+        );
+    }
+
+    #[test]
+    fn exec_granting_privileges_unsupported_attributes() {
+        // A file on a filesystem supporting no extended attribute
+        let path = Path::new("/proc/version");
+        assert_eq!(
+            actions([path_syscall(1000, "execve", path.as_os_str().as_bytes())]),
+            [ProgramAction::Exec(path.to_owned())]
         );
     }
 
@@ -970,6 +1078,111 @@ x86_Thread_features_locked:
                 expected
             );
         }
+    }
+
+    /// Build a member of the data argument of a `capset` call, naming capabilities and holding unnamed bits
+    fn capability_set(names: &[&str], unnamed: Option<i64>) -> Expression {
+        let mut parts: Vec<_> = names
+            .iter()
+            .map(|name| IntegerExpressionValue::LeftBitShift {
+                bits: Box::new(IntegerExpressionValue::Literal(1)),
+                shift: Box::new(IntegerExpressionValue::NamedSymbol(
+                    NamedSymbol::Unambiguous((*name).to_owned()),
+                )),
+            })
+            .chain(unnamed.map(IntegerExpressionValue::Literal))
+            .collect();
+        let value = match parts.len() {
+            0 => IntegerExpressionValue::Literal(0),
+            1 => parts.remove(0),
+            _ => IntegerExpressionValue::BinaryOr(parts),
+        };
+        Expression::Integer(IntegerExpression {
+            value,
+            metadata: None,
+        })
+    }
+
+    /// Build the arguments of a `capset` call setting the effective, permitted and inheritable sets
+    fn capset_args(
+        effective: Expression,
+        permitted: Expression,
+        inheritable: Expression,
+    ) -> Vec<Expression> {
+        vec![
+            Expression::Struct(HashMap::from([
+                (
+                    "version".to_owned(),
+                    named_symbol("_LINUX_CAPABILITY_VERSION_3"),
+                ),
+                ("pid".to_owned(), int_literal(0)),
+            ])),
+            Expression::Struct(HashMap::from([
+                ("effective".to_owned(), effective),
+                ("permitted".to_owned(), permitted),
+                ("inheritable".to_owned(), inheritable),
+            ])),
+        ]
+    }
+
+    #[test]
+    fn capset_requests_capabilities() {
+        let args = capset_args(
+            capability_set(&["CAP_SYS_TIME"], None),
+            capability_set(&["CAP_SYS_TIME", "CAP_WAKE_ALARM"], Some(0xffff_fe00)),
+            capability_set(&["CAP_MKNOD"], None),
+        );
+        assert_eq!(
+            actions([make_syscall("capset", args.clone(), 0)]),
+            [
+                capctl::Cap::SYS_TIME,
+                capctl::Cap::MKNOD,
+                capctl::Cap::WAKE_ALARM
+            ]
+            .map(ProgramAction::RequestCapability)
+        );
+        // Refused by the kernel
+        assert!(actions([make_failed_syscall("capset", args, "EPERM")]).is_empty());
+        // Empty sets
+        let empty = || capability_set(&[], None);
+        assert!(
+            actions([make_syscall(
+                "capset",
+                capset_args(empty(), empty(), empty()),
+                0
+            )])
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn prctl_ambient_raise_requests_capability() {
+        let prctl = |args: &[Expression]| make_syscall("prctl", args.to_vec(), 0);
+        let ambient = |op| {
+            prctl(&[
+                named_symbol("PR_CAP_AMBIENT"),
+                named_symbol(op),
+                named_symbol("CAP_SYS_TIME"),
+                int_literal(0),
+                int_literal(0),
+            ])
+        };
+        assert_eq!(
+            actions([ambient("PR_CAP_AMBIENT_RAISE")]),
+            [ProgramAction::RequestCapability(capctl::Cap::SYS_TIME)]
+        );
+        assert!(
+            actions([
+                ambient("PR_CAP_AMBIENT_IS_SET"),
+                ambient("PR_CAP_AMBIENT_LOWER"),
+                prctl(&[
+                    named_symbol("PR_CAPBSET_READ"),
+                    named_symbol("CAP_SYS_TIME")
+                ]),
+                prctl(&[named_symbol("PR_SET_NAME"), buf_expr(b"name")]),
+            ])
+            .is_empty()
+        );
     }
 
     #[test]

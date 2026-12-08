@@ -35,9 +35,9 @@ pub(crate) use self::{
         MountHandler, MoveMountHandler, PathHandler, QuotactlHandler,
     },
     process::{
-        ChdirHandler, ExecHandler, KillHandler, PerfEventOpenHandler, PidfdSendSignalHandler,
-        PivotRootHandler, ProcessMadviseHandler, SetSchedulerHandler, SetnsHandler, SpawnHandler,
-        UnshareHandler,
+        CapsetHandler, ChdirHandler, ExecHandler, KillHandler, PerfEventOpenHandler,
+        PidfdSendSignalHandler, PivotRootHandler, PrctlHandler, ProcessMadviseHandler,
+        SetSchedulerHandler, SetnsHandler, SpawnHandler, UnshareHandler,
     },
     sockaddr::{NetworkHandler, SockaddrArg},
     socket::{DupHandler, DupQualifier, SetsockoptHandler, SocketHandler},
