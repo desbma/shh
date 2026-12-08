@@ -3,11 +3,11 @@
 use std::{
     fs,
     io::BufRead as _,
-    process,
     process::{Command, Stdio},
 };
 
 use anyhow::Context as _;
+use itertools::Itertools as _;
 
 use crate::systemd::{
     InstanceKind, Service, end_option_output_line, options::OptionWithValue, service::InvocationId,
@@ -64,34 +64,34 @@ impl JournalCursor {
         service: &Service,
         invocation: &InvocationId,
     ) -> Result<Vec<OptionWithValue<String>>, ProfilingLogError> {
-        // Start journalctl process
-        let mut cmd = Command::new("journalctl");
-        if matches!(service.instance, InstanceKind::User) {
-            cmd.arg("--user");
-        }
-        let output = cmd
-            .args([
-                "-o",
-                "cat",
-                "--output-fields=MESSAGE",
-                "--no-tail",
-                "--after-cursor",
-                self.as_ref(),
-                "-u",
-                &service.unit_name(),
-                // Filter to only stdout/stderr from the service process,
-                // excluding systemd's own messages about the unit (e.g. "Deactivated successfully.")
-                "_TRANSPORT=stdout",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .env("LANG", "C")
-            .output()
-            .context("Failed to start journalctl")?;
-        if !output.status.success() {
-            return Err(anyhow::anyhow!("journalctl failed: {}", output.status).into());
-        }
+        Self::stream_profiling_result(invocation, |journal_match, field| {
+            self.service_output(service, journal_match, field)
+        })
+    }
+
+    /// Get the options reported for an invocation, from the output stream reporting them
+    fn stream_profiling_result(
+        invocation: &InvocationId,
+        service_output: impl Fn(Option<&str>, &str) -> anyhow::Result<Vec<u8>>,
+    ) -> Result<Vec<OptionWithValue<String>>, ProfilingLogError> {
+        // Other commands of the unit may log while options are reported, keep only the reporting command's stream
+        let start_marker = start_option_output_line(Some(invocation));
+        let lookup = service_output(Some(&format!("MESSAGE={start_marker}")), "_STREAM_ID")?;
+        let stream_ids = str::from_utf8(&lookup).context("Failed to read journalctl output")?;
+        let stream_id = match stream_ids.lines().at_most_one() {
+            Ok(Some(stream_id)) => stream_id,
+            Ok(None) => {
+                let output = service_output(None, "MESSAGE")?;
+                return Err(ProfilingLogError::Incomplete {
+                    kind: IncompleteOutputKind::MissingStartMarker,
+                    logs: String::from_utf8_lossy(&output).into_owned(),
+                });
+            }
+            Err(_) => {
+                return Err(anyhow::anyhow!("Multiple start markers: {stream_ids:?}").into());
+            }
+        };
+        let output = service_output(Some(&format!("_STREAM_ID={stream_id}")), "MESSAGE")?;
 
         // Parse its output
         let snippet_lines = Self::parse_profiling_result(invocation, &output)?;
@@ -104,16 +104,56 @@ impl JournalCursor {
         Ok(opts)
     }
 
+    /// Get a field of the service's output entries since the cursor, one line per entry
+    fn service_output(
+        &self,
+        service: &Service,
+        journal_match: Option<&str>,
+        field: &str,
+    ) -> anyhow::Result<Vec<u8>> {
+        let mut cmd = Command::new("journalctl");
+        if matches!(service.instance, InstanceKind::User) {
+            cmd.arg("--user");
+        }
+        let output = cmd
+            .args([
+                "-o",
+                "cat",
+                &format!("--output-fields={field}"),
+                "--no-tail",
+                // Inclusive, as `--after-cursor` skips the first match before systemd 256 when the cursor does not match
+                "--cursor",
+                self.as_ref(),
+                "-u",
+                &service.unit_name(),
+                // Filter to only stdout/stderr from the service process,
+                // excluding systemd's own messages about the unit (e.g. "Deactivated successfully.")
+                "_TRANSPORT=stdout",
+            ])
+            .args(journal_match)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .env("LANG", "C")
+            .output()
+            .context("Failed to start journalctl")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "journalctl failed: {status}",
+            status = output.status
+        );
+        Ok(output.stdout)
+    }
+
     fn parse_profiling_result(
         invocation: &InvocationId,
-        output: &process::Output,
+        stdout: &[u8],
     ) -> Result<Vec<String>, ProfilingLogError> {
         let start_marker = start_option_output_line(Some(invocation));
         let end_marker = end_option_output_line(Some(invocation));
         let mut has_start_marker = false;
         let mut has_end_marker = false;
-        let snippet_lines: Vec<_> = output
-            .stdout
+        let snippet_lines: Vec<_> = stdout
             .lines()
             // Filter out delimiting lines while letting errors bubble up
             .skip_while(|r| r.as_ref().is_ok_and(|l| l != &start_marker))
@@ -132,13 +172,13 @@ impl JournalCursor {
         if !has_start_marker {
             return Err(ProfilingLogError::Incomplete {
                 kind: IncompleteOutputKind::MissingStartMarker,
-                logs: String::from_utf8_lossy(&output.stdout).into_owned(),
+                logs: String::from_utf8_lossy(stdout).into_owned(),
             });
         }
         if !has_end_marker {
             return Err(ProfilingLogError::Incomplete {
                 kind: IncompleteOutputKind::MissingStopMarker,
-                logs: String::from_utf8_lossy(&output.stdout).into_owned(),
+                logs: String::from_utf8_lossy(stdout).into_owned(),
             });
         }
         Ok(snippet_lines)
@@ -168,23 +208,10 @@ impl PartialEq for ProfilingLogError {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        os::unix::process::ExitStatusExt as _,
-        process::{ExitStatus, Output},
-    };
-
     use super::*;
 
     fn make_invocation() -> InvocationId {
         "a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8".parse().unwrap()
-    }
-
-    fn make_output(stdout: &str) -> Output {
-        Output {
-            status: ExitStatus::from_raw(0),
-            stdout: stdout.as_bytes().to_vec(),
-            stderr: Vec::new(),
-        }
     }
 
     #[test]
@@ -193,9 +220,8 @@ mod tests {
         let start = start_option_output_line(Some(&invocation));
         let end = end_option_output_line(Some(&invocation));
         let stdout = format!("{start}\nProtectHome=yes\n{end}\n");
-        let output = make_output(&stdout);
 
-        let result = JournalCursor::parse_profiling_result(&invocation, &output).unwrap();
+        let result = JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap();
         assert_eq!(result, vec!["ProtectHome=yes"]);
     }
 
@@ -206,9 +232,8 @@ mod tests {
         let end = end_option_output_line(Some(&invocation));
         let stdout =
             format!("{start}\nProtectHome=yes\nProtectSystem=strict\nNoNewPrivileges=yes\n{end}\n");
-        let output = make_output(&stdout);
 
-        let result = JournalCursor::parse_profiling_result(&invocation, &output).unwrap();
+        let result = JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap();
         assert_eq!(
             result,
             vec![
@@ -225,9 +250,8 @@ mod tests {
         let start = start_option_output_line(Some(&invocation));
         let end = end_option_output_line(Some(&invocation));
         let stdout = format!("{start}\n{end}\n");
-        let output = make_output(&stdout);
 
-        let result = JournalCursor::parse_profiling_result(&invocation, &output).unwrap();
+        let result = JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap();
         assert!(result.is_empty());
     }
 
@@ -236,9 +260,9 @@ mod tests {
         let invocation = make_invocation();
         let end = end_option_output_line(Some(&invocation));
         let stdout = format!("some random log\n{end}\n");
-        let output = make_output(&stdout);
 
-        let err = JournalCursor::parse_profiling_result(&invocation, &output).unwrap_err();
+        let err =
+            JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap_err();
         assert_eq!(
             err,
             ProfilingLogError::Incomplete {
@@ -253,9 +277,9 @@ mod tests {
         let invocation = make_invocation();
         let start = start_option_output_line(Some(&invocation));
         let stdout = format!("{start}\nProtectHome=yes\n");
-        let output = make_output(&stdout);
 
-        let err = JournalCursor::parse_profiling_result(&invocation, &output).unwrap_err();
+        let err =
+            JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap_err();
         assert_eq!(
             err,
             ProfilingLogError::Incomplete {
@@ -269,9 +293,9 @@ mod tests {
     fn parse_missing_both_markers() {
         let invocation = make_invocation();
         let stdout = "some random log line\nanother line\n";
-        let output = make_output(stdout);
 
-        let err = JournalCursor::parse_profiling_result(&invocation, &output).unwrap_err();
+        let err =
+            JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap_err();
         assert_eq!(
             err,
             ProfilingLogError::Incomplete {
@@ -284,9 +308,8 @@ mod tests {
     #[test]
     fn parse_empty_stdout() {
         let invocation = make_invocation();
-        let output = make_output("");
 
-        let err = JournalCursor::parse_profiling_result(&invocation, &output).unwrap_err();
+        let err = JournalCursor::parse_profiling_result(&invocation, b"").unwrap_err();
         assert_eq!(
             err,
             ProfilingLogError::Incomplete {
@@ -303,9 +326,8 @@ mod tests {
         let end = end_option_output_line(Some(&invocation));
         let stdout =
             format!("Started service foo\nSome log line\n{start}\nProtectHome=yes\n{end}\n");
-        let output = make_output(&stdout);
 
-        let result = JournalCursor::parse_profiling_result(&invocation, &output).unwrap();
+        let result = JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap();
         assert_eq!(result, vec!["ProtectHome=yes"]);
     }
 
@@ -315,9 +337,8 @@ mod tests {
         let start = start_option_output_line(Some(&invocation));
         let end = end_option_output_line(Some(&invocation));
         let stdout = format!("{start}\nProtectHome=yes\n{end}\nStopped service foo\nMore logs\n");
-        let output = make_output(&stdout);
 
-        let result = JournalCursor::parse_profiling_result(&invocation, &output).unwrap();
+        let result = JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap();
         assert_eq!(result, vec!["ProtectHome=yes"]);
     }
 
@@ -329,9 +350,8 @@ mod tests {
         let stdout = format!(
             "Started service\nLog before\n{start}\nProtectHome=yes\nNoNewPrivileges=yes\n{end}\nStopped service\nLog after\n"
         );
-        let output = make_output(&stdout);
 
-        let result = JournalCursor::parse_profiling_result(&invocation, &output).unwrap();
+        let result = JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap();
         assert_eq!(result, vec!["ProtectHome=yes", "NoNewPrivileges=yes"]);
     }
 
@@ -342,10 +362,10 @@ mod tests {
         let start = start_option_output_line(Some(&other_invocation));
         let end = end_option_output_line(Some(&other_invocation));
         let stdout = format!("{start}\nProtectHome=yes\n{end}\n");
-        let output = make_output(&stdout);
 
         // Markers with a different invocation ID are not recognized
-        let err = JournalCursor::parse_profiling_result(&invocation, &output).unwrap_err();
+        let err =
+            JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap_err();
         assert_eq!(
             err,
             ProfilingLogError::Incomplete {
@@ -359,9 +379,9 @@ mod tests {
     fn parse_error_logs_contain_stdout() {
         let invocation = make_invocation();
         let stdout = "line one\nline two\n";
-        let output = make_output(stdout);
 
-        let err = JournalCursor::parse_profiling_result(&invocation, &output).unwrap_err();
+        let err =
+            JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap_err();
         assert_eq!(
             err,
             ProfilingLogError::Incomplete {
@@ -376,15 +396,68 @@ mod tests {
         let invocation = make_invocation();
         let start = start_option_output_line(Some(&invocation));
         let stdout = format!("{start}\nOptionA=val\nOptionB=val\n");
-        let output = make_output(&stdout);
 
-        let err = JournalCursor::parse_profiling_result(&invocation, &output).unwrap_err();
+        let err =
+            JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap_err();
         assert_eq!(
             err,
             ProfilingLogError::Incomplete {
                 kind: IncompleteOutputKind::MissingStopMarker,
                 logs: stdout,
             }
+        );
+    }
+
+    #[test]
+    fn stream_profiling_result_missing_start_marker() {
+        let invocation = make_invocation();
+        let err = JournalCursor::stream_profiling_result(&invocation, |journal_match, _| {
+            Ok(if journal_match.is_some() {
+                ""
+            } else {
+                "Starting\n"
+            }
+            .into())
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ProfilingLogError::Incomplete {
+                kind: IncompleteOutputKind::MissingStartMarker,
+                logs: "Starting\n".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn stream_profiling_result_multiple_start_markers() {
+        let invocation = make_invocation();
+        let err = JournalCursor::stream_profiling_result(&invocation, |_, _| Ok("a\nb\n".into()))
+            .unwrap_err();
+        assert_eq!(err.to_string(), r#"Multiple start markers: "a\nb\n""#);
+    }
+
+    #[test]
+    fn stream_profiling_result_reporting_stream_only() {
+        let invocation = make_invocation();
+        let start = start_option_output_line(Some(&invocation));
+        let end = end_option_output_line(Some(&invocation));
+        let lookup = format!("MESSAGE={start}");
+        let opts = JournalCursor::stream_profiling_result(&invocation, |journal_match, field| {
+            Ok(match (journal_match, field) {
+                (Some(m), "_STREAM_ID") if m == lookup => "a\n".to_owned(),
+                (Some("_STREAM_ID=a"), "MESSAGE") => format!("{start}\nProtectHome=yes\n{end}\n"),
+                // Another command of the unit logging between the markers
+                _ => format!("{start}\nProtectHome=yes\nOther log\n{end}\n"),
+            }
+            .into_bytes())
+        })
+        .unwrap();
+        assert_eq!(
+            opts,
+            ["ProtectHome=yes"
+                .parse::<OptionWithValue<String>>()
+                .unwrap()]
         );
     }
 }
