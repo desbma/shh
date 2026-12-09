@@ -1,6 +1,10 @@
 //! Profile data files, written by a profiled command and read to merge them
 
-use std::{fs::File, io::Read as _, path::Path};
+use std::{
+    fs::File,
+    io::{self, Read as _},
+    path::Path,
+};
 
 use anyhow::Context as _;
 
@@ -25,9 +29,13 @@ impl ProfileWriter {
     }
 }
 
-/// Read the actions of a profile data file, waiting for its writer to release it
-pub(crate) fn read(path: &Path) -> anyhow::Result<Vec<ProgramAction>> {
-    let mut file = File::open(path).with_context(|| format!("Failed to open {path:?}"))?;
+/// Read the actions of a profile data file, waiting for its writer to release it, none if the file does not exist
+pub(crate) fn read(path: &Path) -> anyhow::Result<Option<Vec<ProgramAction>>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("Failed to open {path:?}")),
+    };
     file.lock_shared()
         .with_context(|| format!("Failed to lock {path:?}"))?;
     let mut profile_data = Vec::new();
@@ -36,6 +44,7 @@ pub(crate) fn read(path: &Path) -> anyhow::Result<Vec<ProgramAction>> {
     file.read_to_end(&mut profile_data)
         .with_context(|| format!("Failed to read {path:?}"))?;
     postcard::from_bytes(&profile_data)
+        .map(Some)
         .with_context(|| format!("Failed to deserialize profile from {path:?}"))
 }
 
@@ -57,6 +66,12 @@ mod tests {
         let reader = thread::spawn(move || read(&path).unwrap());
         sleep(Duration::from_millis(100));
         writer.write(&actions).unwrap();
-        assert_eq!(reader.join().unwrap(), actions);
+        assert_eq!(reader.join().unwrap(), Some(actions));
+    }
+
+    #[test]
+    fn read_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read(&dir.path().join("001")).unwrap(), None);
     }
 }
