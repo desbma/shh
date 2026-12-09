@@ -53,15 +53,16 @@ mod tests {
         combinations
     }
 
-    /// Wait for a service to be active (shh uses --no-block starts)
+    /// Wait for a service to be active with no pending job (shh uses --no-block restarts and starts)
     fn wait_active(service_name: &str) {
         let start = Instant::now();
         loop {
-            let status = Command::new("systemctl")
-                .args(["is-active", "--quiet", service_name])
-                .status()
+            // An active unit with a pending restart job still runs its previous instance
+            let output = Command::new("systemctl")
+                .args(["show", "-p", "ActiveState", "-p", "Job", service_name])
+                .output()
                 .unwrap();
-            if status.success() {
+            if output.stdout == b"ActiveState=active\nJob=\n" {
                 return;
             }
             if start.elapsed() >= WAIT_ACTIVE_TIMEOUT {
@@ -98,6 +99,11 @@ mod tests {
             service_log(service_name);
         }
         output.assert().success();
+    }
+
+    fn finish_profile_without_restart(service_name: &str) {
+        let args = ["service", "finish-profile", service_name, "--no-restart"];
+        assert_service_command_succeeds(Command::new(shh_bin()).args(args), service_name);
     }
 
     fn daemon_reload() {
@@ -393,15 +399,7 @@ mod tests {
             service_name,
         );
         wait_active(service_name);
-        assert_service_command_succeeds(
-            Command::new(shh_bin()).args([
-                "service",
-                "finish-profile",
-                service_name,
-                "--no-restart",
-            ]),
-            service_name,
-        );
+        finish_profile_without_restart(service_name);
 
         fs::remove_file(&unit_path).unwrap();
         fs::remove_file(script_path).unwrap();
@@ -455,17 +453,63 @@ mod tests {
                     .success()
             );
         }
+        finish_profile_without_restart(instances[0]);
+
+        fs::remove_file(unit_path).unwrap();
+        daemon_reload();
+    }
+
+    #[test]
+    fn start_profile_running_instances() {
+        // Instances running before profiling stop without profile data, their unit never failing
+        let instances = ["shh-running-test@a", "shh-running-test@b"];
+        let unit_path = "/run/systemd/system/shh-running-test@.service";
+        let failure_marker_name = "shh-running-test-failed";
+        let failure_marker_path = format!("/run/systemd/system/{failure_marker_name}.service");
+        fs::write(
+            &failure_marker_path,
+            "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        // Ready only once the command runs, as it notifies itself
+        fs::write(
+            unit_path,
+            format!(
+                "[Unit]\nOnFailure={failure_marker_name}.service\n\
+                 [Service]\nType=notify\n\
+                 ExecStart=/bin/sh -c 'systemd-notify --ready && exec sleep infinity'\n"
+            ),
+        )
+        .unwrap();
+        daemon_reload();
+        for instance in instances {
+            assert_service_command_succeeds(
+                Command::new("systemctl").args(["start", instance]),
+                instance,
+            );
+        }
+
         assert_service_command_succeeds(
-            Command::new(shh_bin()).args([
-                "service",
-                "finish-profile",
-                instances[0],
-                "--no-restart",
-            ]),
+            Command::new(shh_bin()).args(["service", "start-profile", instances[0]]),
             instances[0],
+        );
+        wait_active(instances[0]);
+        // The other instance stops under the profiling config
+        assert_service_command_succeeds(
+            Command::new("systemctl").args(["stop", instances[1]]),
+            instances[1],
+        );
+        finish_profile_without_restart(instances[0]);
+        assert!(
+            !Command::new("systemctl")
+                .args(["is-active", "--quiet", failure_marker_name])
+                .status()
+                .unwrap()
+                .success()
         );
 
         fs::remove_file(unit_path).unwrap();
+        fs::remove_file(&failure_marker_path).unwrap();
         daemon_reload();
     }
 }

@@ -293,10 +293,21 @@ fn main() -> anyhow::Result<()> {
             });
 
             // Load and merge profile data
+            let profiles = paths
+                .iter()
+                .map(|path| profile::read(path))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            // An instance started before its unit was profiled ran no profiled command
+            if profiles.iter().all(Option::is_none) {
+                log::info!("No profile data in {paths:?}, the service instance was not profiled");
+                return Ok(());
+            }
             let mut actions: Vec<summarize::ProgramAction> = Vec::new();
-            for path in &paths {
+            for (path, profile) in paths.iter().zip(profiles) {
                 actions.push(summarize::ProgramAction::CommandStart);
-                actions.extend(profile::read(path)?);
+                actions.extend(
+                    profile.with_context(|| format!("Missing profile data file {path:?}"))?,
+                );
             }
             log::debug!("{actions:?}");
 
