@@ -34,6 +34,7 @@ mod tests {
         unistd,
     };
     use predicates::prelude::predicate;
+    use serial_test::serial;
 
     static ALL_SHH_RUN_OPTS: LazyLock<Vec<Vec<&'static str>>> = LazyLock::new(all_shh_run_opts);
     const KERNEL_LOG_REGEX: &str = r"\[\ *[0-9]+\.[0-9]+\] ";
@@ -176,6 +177,9 @@ if ret < 0:
 
     /// C program using a socket through a copy of its descriptor
     const DUP_SOCKET_SRC: &str = include_str!("dup_socket.c");
+
+    /// C program copying a file then executing the copy
+    const COPY_EXEC_SRC: &str = include_str!("copy_exec.c");
 
     /// Python script using sockets a parent passes to its child, or takes from it
     const PASSED_SOCKET_SCRIPT: &str = include_str!("passed_socket.py");
@@ -737,6 +741,7 @@ check(libc.shmctl(shmid, IPC_RMID, None))
     }
 
     #[test]
+    #[serial(root_listing)]
     fn run_matches_merge_profile_data() {
         // Generate options with `shh run` directly, as when merging profile data, for option sets covering every
         // option kind, from a working directory the options depend on
@@ -2630,6 +2635,19 @@ else:
                 || remove_entry(&created),
             );
         }
+    }
+
+    #[test]
+    #[serial(root_listing)]
+    fn systemd_run_exec_created_in_root() {
+        // Copy a static program directly into the root then execute the copy, without reading any symlink of the
+        // root
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        let bin = dir.path().join("copy_exec");
+        compile_c(COPY_EXEC_SRC, &["-static"], &bin);
+        let bin = bin.to_str().unwrap();
+        let copy = Path::new("/shh-test-copy-exec");
+        profile_and_run_creating_paths(&[bin, bin, copy.to_str().unwrap()], &[copy]);
     }
 
     #[test]
