@@ -101,7 +101,7 @@ fn actions_compatible(
     }
 }
 
-/// Build a filtered list option and its replacements, unless filtering leaves a blacklist empty or a whitelist full
+/// Filter a list option against the actions
 fn resolve_list(
     opt_name: &'static str,
     list: &ListOptionValue,
@@ -137,7 +137,7 @@ fn resolve_list(
         ListMode::WhiteList => enabled_list_vals.len() < list.values.len(),
     };
     if !restricts {
-        return None;
+        return (!changed_options.is_empty()).then_some(changed_options);
     }
     let mut options = vec![OptionWithValue {
         name: opt_name,
@@ -205,10 +205,11 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use std::{
-        fs, iter,
+        ffi::OsStr,
+        fs,
         net::IpAddr,
         num::{NonZeroU16, NonZeroUsize},
-        os::unix,
+        os::unix::{self, ffi::OsStrExt as _},
         path::{Path, PathBuf},
         slice,
     };
@@ -227,22 +228,24 @@ mod tests {
     };
 
     fn test_options_standard(names: &[&str]) -> (Vec<OptionDescription>, HardeningOptions) {
-        test_options_standard_within(
+        test_options_within(
             tempfile::tempdir().unwrap().path(),
             &SystemdVersion::new(254, 0),
             names,
+            HardeningOptions::standard(),
         )
     }
 
-    fn test_options_standard_within(
+    fn test_options_within(
         root: &Path,
         sd_version: &SystemdVersion,
         names: &[&str],
+        base_opts: HardeningOptions,
     ) -> (Vec<OptionDescription>, HardeningOptions) {
         let kernel_version = KernelVersion::new(6, 4, 0);
         let hardening_opts = HardeningOptions {
             systemd_options: Some(names.iter().map(|n| (*n).to_owned()).collect()),
-            ..HardeningOptions::standard()
+            ..base_opts
         };
         let sysctl = sysctl::State::none();
         (
@@ -281,15 +284,34 @@ mod tests {
         privileges: &ProcessPrivileges,
         hardening_opts: &HardeningOptions,
     ) -> Vec<OptionDescription> {
+        // Top-level entries of a usual root, so that options listing it do not depend on the host's
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["dev", "etc", "opt", "proc", "run", "tmp", "usr", "var"] {
+            fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        unix::fs::symlink("usr", root.path().join("bin")).unwrap();
         build_options(&OptionContext {
             systemd_version: &SystemdVersion::new(systemd_major, 0),
             kernel_version: &KernelVersion::new(6, 4, 0),
             sysctl_state: &sysctl::State::all(),
             instance_kind,
             privileges,
-            root: tempfile::tempdir().unwrap().path(),
+            root: root.path(),
             hardening_opts,
         })
+    }
+
+    /// Resolve options, and format them
+    fn resolve_strings(
+        opts: &Vec<OptionDescription>,
+        actions: &[ProgramAction],
+        working_dir: &Path,
+        hardening_opts: &HardeningOptions,
+    ) -> Vec<String> {
+        resolve(opts, actions, working_dir, hardening_opts)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
     }
 
     /// Tell whether `CapabilityBoundingSet` drops a capability for program actions on a kernel version
@@ -547,10 +569,11 @@ mod tests {
                 OptionValue::String("disconnected".into()),
             ),
         ] {
-            let (opts, hardening_opts) = test_options_standard_within(
+            let (opts, hardening_opts) = test_options_within(
                 tempfile::tempdir().unwrap().path(),
                 &sd_version,
                 &["PrivateTmp"],
+                HardeningOptions::standard(),
             );
             let expected = [OptionWithValue {
                 name: "PrivateTmp",
@@ -618,7 +641,7 @@ mod tests {
         ] {
             unix::fs::symlink(target, root.path().join(link)).unwrap();
         }
-        let (opts, hardening_opts) = test_options_standard_within(
+        let (opts, hardening_opts) = test_options_within(
             root.path(),
             &SystemdVersion::new(254, 0),
             &[
@@ -627,6 +650,7 @@ mod tests {
                 "PrivateTmp",
                 "ProtectKernelModules",
             ],
+            HardeningOptions::standard(),
         );
 
         for (name, actions, expected) in [
@@ -1042,11 +1066,15 @@ mod tests {
             vec![ProgramAction::Write("/var/dir/data".into()), remove],
             vec![ProgramAction::RemoveAbsentFrom("/var/dir".into())],
         ] {
-            let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
-            assert_eq!(candidates.len(), 3);
-            assert_eq!(candidates[0].to_string(), "TemporaryFileSystem=/:ro");
-            assert_eq!(candidates[1].to_string(), "BindPaths=-/var/dir");
-            assert_eq!(candidates[2].to_string(), "PrivateMounts=true");
+            assert_eq!(
+                resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+                [
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
+                    "TemporaryFileSystem=/var:ro",
+                    "BindPaths=-/var/dir",
+                    "PrivateMounts=true",
+                ]
+            );
         }
     }
 
@@ -1086,7 +1114,8 @@ mod tests {
         let write = ProgramAction::WriteSpecial("/var/lib/fifo".into());
         let set_attributes = ProgramAction::SetAttributes("/var/lib/fifo".into());
         let writable = [
-            "TemporaryFileSystem=/:ro",
+            "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
+            "TemporaryFileSystem=/var:ro",
             "BindPaths=-/var/lib/fifo",
             "PrivateMounts=true",
         ];
@@ -1094,7 +1123,8 @@ mod tests {
             (
                 vec![write.clone()],
                 [
-                    "TemporaryFileSystem=/:ro",
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
+                    "TemporaryFileSystem=/var:ro",
                     "BindReadOnlyPaths=-/var/lib/fifo",
                     "PrivateMounts=true",
                 ],
@@ -1103,11 +1133,10 @@ mod tests {
             (vec![write.clone(), set_attributes.clone()], writable),
             (vec![set_attributes, write], writable),
         ] {
-            let candidates: Vec<_> = resolve(&opts, &actions, Path::new("/"), &hardening_opts)
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            assert_eq!(candidates, expected);
+            assert_eq!(
+                resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+                expected
+            );
         }
     }
 
@@ -1133,18 +1162,18 @@ mod tests {
             (
                 "InaccessiblePaths",
                 &[
-                    "TemporaryFileSystem=/:ro",
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
+                    "TemporaryFileSystem=/var:ro",
                     "BindPaths=-/var/lib",
                     "PrivateMounts=true",
                 ],
             ),
         ] {
             let (opts, hardening_opts) = test_options_strict(&[name]);
-            let candidates: Vec<_> = resolve(&opts, &actions, Path::new("/"), &hardening_opts)
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            assert_eq!(candidates, expected);
+            assert_eq!(
+                resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+                expected
+            );
         }
     }
 
@@ -1157,23 +1186,24 @@ mod tests {
         for (name, expected) in [
             (
                 "ReadOnlyPaths",
-                [
+                &[
                     "ReadOnlyPaths=-/",
                     "ReadWritePaths=-/var/lib/jail",
                     "PrivateMounts=true",
-                ],
+                ][..],
             ),
             (
                 "InaccessiblePaths",
-                [
-                    "TemporaryFileSystem=/:ro",
+                &[
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
+                    "TemporaryFileSystem=/var:ro",
                     "BindPaths=-/var/lib/jail",
                     "PrivateMounts=true",
                 ],
             ),
             (
                 "NoExecPaths",
-                [
+                &[
                     "NoExecPaths=-/",
                     "ExecPaths=-/var/lib/jail",
                     "PrivateMounts=true",
@@ -1181,11 +1211,10 @@ mod tests {
             ),
         ] {
             let (opts, hardening_opts) = test_options_strict(&[name]);
-            let candidates: Vec<_> = resolve(&opts, &actions, Path::new("/"), &hardening_opts)
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            assert_eq!(candidates, expected);
+            assert_eq!(
+                resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+                expected
+            );
         }
     }
 
@@ -1264,7 +1293,8 @@ mod tests {
                 &["InaccessiblePaths"],
                 &link("/tmp/tree/source/f", "/tmp/tree/destination/f"),
                 &[
-                    "TemporaryFileSystem=/:ro",
+                    "InaccessiblePaths=-/dev -/etc -/opt -/usr -/var",
+                    "TemporaryFileSystem=/tmp:ro",
                     "BindPaths=-/tmp/tree",
                     "PrivateMounts=true",
                 ],
@@ -1298,10 +1328,7 @@ mod tests {
                 test_options_strict(names)
             };
             assert_eq!(
-                resolve(&opts, actions, Path::new("/"), &hardening_opts)
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>(),
+                resolve_strings(&opts, actions, Path::new("/"), &hardening_opts),
                 expected
             );
         }
@@ -1391,46 +1418,55 @@ mod tests {
         }
     }
 
-    /// Check that options resolve to a read-only root tmpfs with the given mounts on it
-    fn assert_tmpfs_root(candidates: &[OptionWithValue<&'static str>], mounts: &[&str]) {
-        let expected: Vec<_> = iter::once("TemporaryFileSystem=/:ro")
-            .chain(mounts.iter().copied())
-            .chain(iter::once("PrivateMounts=true"))
-            .collect();
-        assert_eq!(
-            candidates
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            expected
-        );
-    }
-
     #[test]
     fn resolve_inaccessible_paths() {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let (opts, hardening_opts) = test_options_strict(&["InaccessiblePaths"]);
 
-        for (actions, mounts) in [
-            (vec![], [].as_slice()),
+        let writable = [
+            "InaccessiblePaths=-/dev -/etc -/opt -/tmp",
+            "TemporaryFileSystem=/usr:ro /var:ro",
+            "BindReadOnlyPaths=-/usr/bin/prog",
+            "PrivateMounts=true",
+            "BindPaths=-/var/data",
+        ];
+        for (actions, expected) in [
+            (
+                vec![ProgramAction::Read("/usr".into())],
+                ["InaccessiblePaths=-/dev -/etc -/opt -/tmp -/var"].as_slice(),
+            ),
+            (
+                vec![ProgramAction::Read("/".into())],
+                &["InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr -/var"],
+            ),
             (
                 vec![ProgramAction::Read("/var/data".into())],
-                &["BindReadOnlyPaths=-/var/data"],
+                &[
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
+                    "TemporaryFileSystem=/var:ro",
+                    "BindReadOnlyPaths=-/var/data",
+                    "PrivateMounts=true",
+                ],
             ),
             (
                 vec![
                     ProgramAction::Exec("/usr/bin/prog".into()),
                     ProgramAction::Read("/var/data".into()),
                 ],
-                &["BindReadOnlyPaths=-/usr/bin/prog -/var/data"],
+                &[
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp",
+                    "TemporaryFileSystem=/usr:ro /var:ro",
+                    "BindReadOnlyPaths=-/usr/bin/prog -/var/data",
+                    "PrivateMounts=true",
+                ],
             ),
             (
                 vec![
                     ProgramAction::Exec("/usr/bin/prog".into()),
                     ProgramAction::Write("/var/data".into()),
                 ],
-                &["BindReadOnlyPaths=-/usr/bin/prog", "BindPaths=-/var/data"],
+                &writable,
             ),
             (
                 vec![
@@ -1438,7 +1474,12 @@ mod tests {
                     ProgramAction::Create("/var/data".into()),
                     ProgramAction::Write("/var/data".into()),
                 ],
-                &["BindReadOnlyPaths=-/usr/bin/prog", "BindPaths=-/var"],
+                &[
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp",
+                    "TemporaryFileSystem=/usr:ro",
+                    "BindReadOnlyPaths=-/usr/bin/prog",
+                    "PrivateMounts=true",
+                ],
             ),
             (
                 vec![
@@ -1446,7 +1487,13 @@ mod tests {
                     ProgramAction::Create("/var/dir/data".into()),
                     ProgramAction::Write("/var/dir/data".into()),
                 ],
-                &["BindReadOnlyPaths=-/usr/bin/prog", "BindPaths=-/var/dir"],
+                &[
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp",
+                    "TemporaryFileSystem=/usr:ro /var:ro",
+                    "BindReadOnlyPaths=-/usr/bin/prog",
+                    "PrivateMounts=true",
+                    "BindPaths=-/var/dir",
+                ],
             ),
             (
                 vec![
@@ -1454,29 +1501,90 @@ mod tests {
                     ProgramAction::Read("/var/data".into()),
                     ProgramAction::Write("/var/data".into()),
                 ],
-                &["BindReadOnlyPaths=-/usr/bin/prog", "BindPaths=-/var/data"],
+                &writable,
             ),
         ] {
-            assert_tmpfs_root(
-                &resolve(&opts, &actions, Path::new("/"), &hardening_opts),
-                mounts,
+            assert_eq!(
+                resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+                expected
             );
         }
+    }
 
-        let actions = vec![ProgramAction::Read("/".into())];
-        let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
-        assert_eq!(
-            candidates,
-            [OptionWithValue {
-                name: "InaccessiblePaths",
-                value: opts[0].possible_values[0].value.clone(),
-            }]
+    #[test]
+    fn resolve_inaccessible_paths_root_entry_created() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        // The mount points of other options stay visible when an entry is created directly in the root
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["etc", "usr"] {
+            fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        // The created entry exists when options are generated after profiling
+        fs::write(root.path().join("x"), []).unwrap();
+        let (opts, hardening_opts) = test_options_within(
+            root.path(),
+            &SystemdVersion::new(254, 0),
+            &["ProtectSystem", "InaccessiblePaths"],
+            HardeningOptions::strict(),
         );
-        let OptionValue::List(opt_list) = &candidates[0].value else {
-            panic!();
-        };
-        assert!(!opt_list.values.contains(&"/proc".to_owned()));
-        assert!(!opt_list.values.contains(&"/run".to_owned()));
+        assert_eq!(
+            resolve_strings(&opts, &[], Path::new("/"), &hardening_opts),
+            ["ProtectSystem=strict", "InaccessiblePaths=-/etc -/usr -/x"]
+        );
+        let actions = [
+            ProgramAction::Read("/usr/bin/prog".into()),
+            ProgramAction::Create("/x".into()),
+            ProgramAction::Write("/x".into()),
+            ProgramAction::Exec("/x".into()),
+        ];
+        assert_eq!(
+            resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+            [
+                "ProtectSystem=full",
+                "InaccessiblePaths=-/etc",
+                "TemporaryFileSystem=/usr:ro",
+                "BindReadOnlyPaths=-/usr/bin/prog",
+                "PrivateMounts=true",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_inaccessible_paths_every_entry_accessed() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        // Every entry of the root gets its own empty mount, leaving none to hide
+        let (opts, hardening_opts) = test_options_strict(&["InaccessiblePaths"]);
+        let actions: Vec<_> = ["dev", "etc", "opt", "tmp", "usr", "var"]
+            .iter()
+            .map(|d| ProgramAction::Read(Path::new("/").join(d).join("f")))
+            .collect();
+        assert_eq!(
+            resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+            [
+                "TemporaryFileSystem=/dev:ro /etc:ro /opt:ro /tmp:ro /usr:ro /var:ro",
+                "BindReadOnlyPaths=-/dev/f -/etc/f -/opt/f -/tmp/f -/usr/f -/var/f",
+                "PrivateMounts=true",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_inaccessible_paths_root_entry_not_utf8() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        // An entry of the root whose name is not UTF-8 leaves no value
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("usr")).unwrap();
+        fs::write(root.path().join(OsStr::from_bytes(b"\xff")), []).unwrap();
+        let (opts, hardening_opts) = test_options_within(
+            root.path(),
+            &SystemdVersion::new(254, 0),
+            &["InaccessiblePaths"],
+            HardeningOptions::strict(),
+        );
+        assert!(resolve(&opts, &[], Path::new("/"), &hardening_opts).is_empty());
     }
 
     #[test]
@@ -1506,69 +1614,81 @@ mod tests {
 
         // An exception mounted at or below the directory keeps it, unless no action shows its host entry exists
         let (opts, hardening_opts) = test_options_strict(&["InaccessiblePaths"]);
-        for (dirs, actions, mounts) in [
-            (["/"].as_slice(), vec![], [].as_slice()),
+        for (dirs, actions, expected) in [
+            (
+                ["/"].as_slice(),
+                vec![],
+                ["InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr -/var"].as_slice(),
+            ),
             (
                 &["/var/lib/app"],
                 vec![],
-                &["BindReadOnlyPaths=-/var/lib/app"],
+                &[
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
+                    "TemporaryFileSystem=/var:ro",
+                    "BindReadOnlyPaths=-/var/lib/app",
+                    "PrivateMounts=true",
+                ],
             ),
             (
                 &["/var/lib/app", "/var/lib", "/var/lib/app/conf/sub"],
                 vec![ProgramAction::Read("/var/lib/app/conf".into())],
-                &["BindReadOnlyPaths=-/var/lib/app/conf"],
+                &[
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
+                    "TemporaryFileSystem=/var:ro",
+                    "BindReadOnlyPaths=-/var/lib/app/conf",
+                    "PrivateMounts=true",
+                ],
             ),
             (
                 &["/var/lib/app"],
                 vec![ProgramAction::RemoveAbsentFrom("/var/lib/app/cache".into())],
                 &[
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
+                    "TemporaryFileSystem=/var:ro",
                     "BindReadOnlyPaths=-/var/lib/app",
                     "BindPaths=-/var/lib/app/cache",
+                    "PrivateMounts=true",
                 ],
             ),
             (
                 &["/var/lib/app"],
                 vec![ProgramAction::Create("/var/lib/app/data/new".into())],
-                &["BindPaths=-/var/lib/app/data"],
+                &[
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
+                    "TemporaryFileSystem=/var:ro",
+                    "BindPaths=-/var/lib/app/data",
+                    "PrivateMounts=true",
+                ],
             ),
         ] {
             for dir in dirs {
-                assert_tmpfs_root(
-                    &resolve(&opts, &actions, Path::new(dir), &hardening_opts),
-                    mounts,
+                assert_eq!(
+                    resolve_strings(&opts, &actions, Path::new(dir), &hardening_opts),
+                    expected
                 );
             }
         }
         assert!(resolve(&opts, &[], Path::new("/dev/shm"), &hardening_opts).is_empty());
         // A directory directly under the root leaves the value hiding it for an empty mount
-        let actions = [ProgramAction::Read("/".into())];
-        let candidates = resolve(&opts, &actions, Path::new("/usr"), &hardening_opts);
-        let OptionValue::List(opt_list) = &candidates[0].value else {
-            panic!();
-        };
-        assert!(!opt_list.values.contains(&"/usr".to_owned()));
         assert_eq!(
-            candidates[1..]
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            ["TemporaryFileSystem=/usr:ro", "PrivateMounts=true"]
+            resolve_strings(&opts, &[], Path::new("/usr"), &hardening_opts),
+            [
+                "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/var",
+                "TemporaryFileSystem=/usr:ro",
+                "PrivateMounts=true",
+            ]
         );
     }
 
-    /// Resolve the named options with a merge threshold of 2, and return them except the host dependent
-    /// `InaccessiblePaths`
+    /// Resolve the named options with a merge threshold of 2, and format them
     fn resolve_merged_paths(names: &[&str], actions: &[ProgramAction]) -> Vec<String> {
         let (opts, hardening_opts) = test_options_strict(names);
         let hardening_opts = HardeningOptions {
             merge_paths_threshold: NonZeroUsize::new(2).unwrap(),
             ..hardening_opts
         };
-        resolve(&opts, actions, Path::new("/"), &hardening_opts)
-            .iter()
-            .filter(|o| o.name != "InaccessiblePaths")
-            .map(ToString::to_string)
-            .collect()
+        resolve_strings(&opts, actions, Path::new("/"), &hardening_opts)
     }
 
     #[test]
@@ -1576,7 +1696,6 @@ mod tests {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let actions = [
-            ProgramAction::Read("/".into()),
             ProgramAction::Read("/etc/a".into()),
             ProgramAction::Read("/etc/b".into()),
             ProgramAction::Read("/usr/c".into()),
@@ -1589,6 +1708,7 @@ mod tests {
                 "ReadOnlyPaths=-/",
                 "ReadWritePaths=-/tmp",
                 "PrivateMounts=true",
+                "InaccessiblePaths=-/dev -/opt -/var",
                 "TemporaryFileSystem=/etc:ro /usr:ro",
                 "BindReadOnlyPaths=-/etc -/tmp/src -/usr",
                 "TemporaryFileSystem=/tmp",
@@ -1601,7 +1721,6 @@ mod tests {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let actions = [
-            ProgramAction::Read("/".into()),
             ProgramAction::Create("/tmp/a/1/f".into()),
             ProgramAction::Create("/tmp/a/2/f".into()),
             ProgramAction::Create("/tmp/a/3/f".into()),
@@ -1614,6 +1733,7 @@ mod tests {
                 "ReadOnlyPaths=-/",
                 "ReadWritePaths=-/tmp/a -/tmp/b -/tmp/c",
                 "PrivateMounts=true",
+                "InaccessiblePaths=-/dev -/etc -/opt -/usr -/var",
                 "TemporaryFileSystem=/tmp:ro",
                 "BindPaths=-/tmp/a -/tmp/b -/tmp/c",
             ]
@@ -1625,7 +1745,6 @@ mod tests {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let actions = [
-            ProgramAction::Read("/".into()),
             ProgramAction::Read("/tmp/d".into()),
             ProgramAction::Create("/tmp/d/1/f".into()),
             ProgramAction::Create("/tmp/d/2/f".into()),
@@ -1637,6 +1756,7 @@ mod tests {
                 "ReadOnlyPaths=-/",
                 "ReadWritePaths=-/tmp/d/1 -/tmp/d/2 -/tmp/d/3",
                 "PrivateMounts=true",
+                "InaccessiblePaths=-/dev -/etc -/opt -/usr -/var",
                 "TemporaryFileSystem=/tmp:ro",
                 "BindReadOnlyPaths=-/tmp/d",
                 "BindPaths=-/tmp/d/1 -/tmp/d/2 -/tmp/d/3",
@@ -1649,7 +1769,6 @@ mod tests {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let actions = [
-            ProgramAction::Read("/".into()),
             ProgramAction::Read("/tmp/d".into()),
             ProgramAction::Create("/tmp/f".into()),
             ProgramAction::Create("/tmp/d/1/f".into()),
@@ -1663,6 +1782,7 @@ mod tests {
                 "ReadOnlyPaths=-/",
                 "ReadWritePaths=-/tmp",
                 "PrivateMounts=true",
+                "InaccessiblePaths=-/dev -/etc -/opt -/usr -/var",
                 "TemporaryFileSystem=/tmp",
                 "BindReadOnlyPaths=-/tmp/d",
                 "BindPaths=-/tmp/d/1 -/tmp/e -/tmp/g",
@@ -1675,7 +1795,6 @@ mod tests {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let actions = [
-            ProgramAction::Read("/".into()),
             ProgramAction::Read("/tmp/d/x".into()),
             ProgramAction::Create("/tmp/f".into()),
             ProgramAction::Read("/tmp/d/y".into()),
@@ -1691,6 +1810,7 @@ mod tests {
                 "ReadOnlyPaths=-/",
                 "ReadWritePaths=-/tmp",
                 "PrivateMounts=true",
+                "InaccessiblePaths=-/dev -/etc -/opt -/usr -/var",
                 "TemporaryFileSystem=/tmp",
                 "BindReadOnlyPaths=-/tmp/d/x -/tmp/d/y -/tmp/d/z",
                 "BindPaths=-/tmp",
@@ -1703,7 +1823,6 @@ mod tests {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let actions = [
-            ProgramAction::Read("/".into()),
             ProgramAction::Read("/tmp/s/a".into()),
             ProgramAction::Read("/tmp/s/b".into()),
             ProgramAction::Read("/tmp/s/c".into()),
@@ -1717,6 +1836,7 @@ mod tests {
                 "ReadOnlyPaths=-/",
                 "ReadWritePaths=-/tmp/s/d",
                 "PrivateMounts=true",
+                "InaccessiblePaths=-/dev -/etc -/opt -/usr -/var",
                 "TemporaryFileSystem=/tmp:ro",
                 "BindReadOnlyPaths=-/tmp/s",
                 "BindPaths=-/tmp/s/d",
@@ -1828,28 +1948,36 @@ mod tests {
         for (access, expected) in [
             (
                 ProgramAction::Read as fn(PathBuf) -> ProgramAction,
-                "BindReadOnlyPaths=-/tree/source/a -/tree/source/b -/tree/source/c",
+                "BindReadOnlyPaths=-/var/tree/source/a -/var/tree/source/b -/var/tree/source/c",
             ),
-            (
-                ProgramAction::Write,
-                "BindPaths=-/tree/source/a -/tree/source/b -/tree/source/c",
-            ),
+            (ProgramAction::Write, "BindPaths=-/var"),
         ] {
             let mut actions: Vec<_> = ["a", "b", "c"]
                 .iter()
-                .map(|n| access(Path::new("/tree/source").join(n)))
+                .map(|n| access(Path::new("/var/tree/source").join(n)))
                 .collect();
             actions.extend(
-                ["/tree", "/tree/source", "/out", "/tree/source/f", "/out/f"]
-                    .map(|p| ProgramAction::Create(p.into())),
+                [
+                    "/var/tree",
+                    "/var/tree/source",
+                    "/var/out",
+                    "/var/tree/source/f",
+                    "/var/out/f",
+                ]
+                .map(|p| ProgramAction::Create(p.into())),
             );
             actions.push(ProgramAction::RequireSameMount(
-                "/tree/source/f".into(),
-                "/out".into(),
+                "/var/tree/source/f".into(),
+                "/var/out".into(),
             ));
             assert_eq!(
                 resolve_merged_paths(&["InaccessiblePaths"], &actions),
-                ["TemporaryFileSystem=/", expected, "PrivateMounts=true"]
+                [
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
+                    "TemporaryFileSystem=/var",
+                    expected,
+                    "PrivateMounts=true",
+                ]
             );
         }
     }
@@ -1859,12 +1987,14 @@ mod tests {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let actions = [
-            ProgramAction::Read("/".into()),
             ProgramAction::Read("/tmp/source".into()),
             ProgramAction::Create("/tmp/link".into()),
             ProgramAction::RequireSameMount("/tmp/source".into(), "/tmp".into()),
         ];
-        assert!(resolve_merged_paths(&["InaccessiblePaths"], &actions).is_empty());
+        assert_eq!(
+            resolve_merged_paths(&["InaccessiblePaths"], &actions),
+            ["InaccessiblePaths=-/dev -/etc -/opt -/usr -/var"]
+        );
     }
 
     #[test]
@@ -1873,7 +2003,6 @@ mod tests {
 
         // An entry read before its creation exists, and is mounted when it still does
         let actions = [
-            ProgramAction::Read("/".into()),
             ProgramAction::Read("/tmp/data".into()),
             ProgramAction::Create("/tmp/data".into()),
             ProgramAction::Write("/tmp/data".into()),
@@ -1881,6 +2010,7 @@ mod tests {
         assert_eq!(
             resolve_merged_paths(&["InaccessiblePaths"], &actions),
             [
+                "InaccessiblePaths=-/dev -/etc -/opt -/usr -/var",
                 "TemporaryFileSystem=/tmp",
                 "BindPaths=-/tmp/data",
                 "PrivateMounts=true"
@@ -1888,7 +2018,6 @@ mod tests {
         );
 
         let actions = [
-            ProgramAction::Read("/".into()),
             ProgramAction::Read("/tmp/lock".into()),
             ProgramAction::Create("/tmp/lock".into()),
             ProgramAction::Write("/tmp/lock".into()),
@@ -1896,10 +2025,12 @@ mod tests {
             ProgramAction::Create("/tmp/lock".into()),
             ProgramAction::Write("/tmp/lock".into()),
         ];
-        assert!(resolve_merged_paths(&["InaccessiblePaths"], &actions).is_empty());
+        assert_eq!(
+            resolve_merged_paths(&["InaccessiblePaths"], &actions),
+            ["InaccessiblePaths=-/dev -/etc -/opt -/usr -/var"]
+        );
 
         let actions = [
-            ProgramAction::Read("/".into()),
             ProgramAction::Read("/tmp/dir".into()),
             ProgramAction::Create("/tmp/dir".into()),
             ProgramAction::Create("/tmp/dir/file".into()),
@@ -1908,6 +2039,7 @@ mod tests {
         assert_eq!(
             resolve_merged_paths(&["InaccessiblePaths"], &actions),
             [
+                "InaccessiblePaths=-/dev -/etc -/opt -/usr -/var",
                 "TemporaryFileSystem=/tmp",
                 "BindPaths=-/tmp/dir",
                 "PrivateMounts=true"
@@ -1916,20 +2048,24 @@ mod tests {
 
         // A failing removal from a directory does not show it exists
         let actions = [
-            ProgramAction::Read("/".into()),
             ProgramAction::RemoveAbsentFrom("/tmp/dir".into()),
             ProgramAction::Create("/tmp/dir".into()),
         ];
-        assert!(resolve_merged_paths(&["InaccessiblePaths"], &actions).is_empty());
+        assert_eq!(
+            resolve_merged_paths(&["InaccessiblePaths"], &actions),
+            ["InaccessiblePaths=-/dev -/etc -/opt -/usr -/var"]
+        );
 
         // An entry read below a directory created on the base was created outside the trace, away from the host
         let actions = [
-            ProgramAction::Read("/".into()),
             ProgramAction::Read("/tmp/existing".into()),
             ProgramAction::Create("/tmp/dir".into()),
             ProgramAction::Read("/tmp/dir/file".into()),
         ];
-        assert!(resolve_merged_paths(&["InaccessiblePaths"], &actions).is_empty());
+        assert_eq!(
+            resolve_merged_paths(&["InaccessiblePaths"], &actions),
+            ["InaccessiblePaths=-/dev -/etc -/opt -/usr -/var"]
+        );
     }
 
     #[test]
@@ -1938,23 +2074,27 @@ mod tests {
 
         let read_tmp = ProgramAction::Read("/tmp/existing".into());
         let host_options = [
+            "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
             "TemporaryFileSystem=/var:ro",
             "BindPaths=-/var/lib/app",
             "PrivateMounts=true",
         ];
         for (sock, prev_actions, expected) in [
             // A socket bound on the empty base, or in a directory created on it, is out of reach of the host
-            ("/tmp/sock", vec![read_tmp.clone()], &[][..]),
+            (
+                "/tmp/sock",
+                vec![read_tmp.clone()],
+                &["InaccessiblePaths=-/dev -/etc -/opt -/usr -/var"][..],
+            ),
             (
                 "/tmp/dir/sock",
                 vec![read_tmp, ProgramAction::Create("/tmp/dir".into())],
-                &[],
+                &["InaccessiblePaths=-/dev -/etc -/opt -/usr -/var"],
             ),
             // A socket bound in a host directory
             ("/var/lib/app/sock", vec![], &host_options),
         ] {
-            let mut actions = vec![ProgramAction::Read("/".into())];
-            actions.extend(prev_actions);
+            let mut actions = prev_actions;
             actions.extend([
                 ProgramAction::Create(sock.into()),
                 ProgramAction::BindUnixSocket(sock.into()),
@@ -1980,7 +2120,6 @@ mod tests {
         ] {
             let mut actions = vec![
                 ProgramAction::CommandStart,
-                ProgramAction::Read("/".into()),
                 ProgramAction::Read("/tmp/existing".into()),
                 ProgramAction::Create("/tmp/data".into()),
                 ProgramAction::Create("/tmp/data/file".into()),
@@ -1989,22 +2128,28 @@ mod tests {
             assert_eq!(
                 resolve_merged_paths(&["InaccessiblePaths"], &actions),
                 [
+                    "InaccessiblePaths=-/dev -/etc -/opt -/usr -/var",
                     "TemporaryFileSystem=/tmp",
                     "BindReadOnlyPaths=-/tmp/existing",
                     "PrivateMounts=true"
                 ]
             );
             actions.insert(actions.len() - 1, ProgramAction::CommandStart);
-            assert!(resolve_merged_paths(&["InaccessiblePaths"], &actions).is_empty());
+            assert_eq!(
+                resolve_merged_paths(&["InaccessiblePaths"], &actions),
+                ["InaccessiblePaths=-/dev -/etc -/opt -/usr -/var"]
+            );
             // A creation may open the entry of the earlier command
             actions.insert(actions.len() - 1, ProgramAction::Create("/tmp/data".into()));
-            assert!(resolve_merged_paths(&["InaccessiblePaths"], &actions).is_empty());
+            assert_eq!(
+                resolve_merged_paths(&["InaccessiblePaths"], &actions),
+                ["InaccessiblePaths=-/dev -/etc -/opt -/usr -/var"]
+            );
         }
 
         // An entry read before its creation exists on the host
         let actions = [
             ProgramAction::CommandStart,
-            ProgramAction::Read("/".into()),
             ProgramAction::Read("/tmp/data".into()),
             ProgramAction::Create("/tmp/data".into()),
             ProgramAction::CommandStart,
@@ -2014,6 +2159,7 @@ mod tests {
         assert_eq!(
             resolve_merged_paths(&["InaccessiblePaths"], &actions),
             [
+                "InaccessiblePaths=-/dev -/etc -/opt -/usr -/var",
                 "TemporaryFileSystem=/tmp",
                 "BindPaths=-/tmp/data",
                 "PrivateMounts=true"
@@ -2023,7 +2169,6 @@ mod tests {
         // A creation elsewhere on the base by an earlier command keeps the host entries
         let actions = [
             ProgramAction::CommandStart,
-            ProgramAction::Read("/".into()),
             ProgramAction::Read("/tmp/existing".into()),
             ProgramAction::Create("/tmp/unrelated".into()),
             ProgramAction::CommandStart,
@@ -2032,6 +2177,7 @@ mod tests {
         assert_eq!(
             resolve_merged_paths(&["InaccessiblePaths"], &actions),
             [
+                "InaccessiblePaths=-/dev -/etc -/opt -/usr -/var",
                 "TemporaryFileSystem=/tmp",
                 "BindPaths=-/tmp/existing",
                 "PrivateMounts=true"
@@ -2041,7 +2187,6 @@ mod tests {
         // An entry created in an existing directory is on the host
         let actions = [
             ProgramAction::CommandStart,
-            ProgramAction::Read("/".into()),
             ProgramAction::Create("/var/lib/app/data".into()),
             ProgramAction::CommandStart,
             ProgramAction::Read("/var/lib/app/data".into()),
@@ -2050,6 +2195,7 @@ mod tests {
         assert_eq!(
             resolve_merged_paths(&["InaccessiblePaths"], &actions),
             [
+                "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
                 "TemporaryFileSystem=/var:ro",
                 "BindPaths=-/var/lib/app",
                 "PrivateMounts=true"
@@ -2058,6 +2204,7 @@ mod tests {
 
         // An entry another command accesses exists at service start only if its creating command accessed it before
         let app_dir = [
+            "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
             "TemporaryFileSystem=/var:ro",
             "BindPaths=-/var/lib/app",
             "PrivateMounts=true",
@@ -2066,49 +2213,44 @@ mod tests {
             (
                 vec![
                     ProgramAction::CommandStart,
-                    ProgramAction::Read("/".into()),
                     ProgramAction::Read("/tmp/data".into()),
                     ProgramAction::CommandStart,
                     ProgramAction::Create("/tmp/data".into()),
                     ProgramAction::Write("/tmp/data".into()),
                 ],
-                &[][..],
+                &["InaccessiblePaths=-/dev -/etc -/opt -/usr -/var"][..],
             ),
             (
                 vec![
                     ProgramAction::CommandStart,
-                    ProgramAction::Read("/".into()),
                     ProgramAction::Write("/tmp/data".into()),
                     ProgramAction::CommandStart,
                     ProgramAction::Create("/tmp/data".into()),
                 ],
-                &[],
+                &["InaccessiblePaths=-/dev -/etc -/opt -/usr -/var"],
             ),
             (
                 vec![
                     ProgramAction::CommandStart,
-                    ProgramAction::Read("/".into()),
                     ProgramAction::Read("/tmp/dir/file".into()),
                     ProgramAction::CommandStart,
                     ProgramAction::Create("/tmp/dir".into()),
                     ProgramAction::Create("/tmp/dir/file".into()),
                 ],
-                &[],
+                &["InaccessiblePaths=-/dev -/etc -/opt -/usr -/var"],
             ),
             (
                 vec![
                     ProgramAction::CommandStart,
-                    ProgramAction::Read("/".into()),
                     ProgramAction::Create("/tmp/dir/file".into()),
                     ProgramAction::CommandStart,
                     ProgramAction::Create("/tmp/dir".into()),
                 ],
-                &[],
+                &["InaccessiblePaths=-/dev -/etc -/opt -/usr -/var"],
             ),
             (
                 vec![
                     ProgramAction::CommandStart,
-                    ProgramAction::Read("/".into()),
                     ProgramAction::Write("/var/lib/app/data".into()),
                     ProgramAction::CommandStart,
                     ProgramAction::Create("/var/lib/app/data".into()),
@@ -2118,7 +2260,6 @@ mod tests {
             (
                 vec![
                     ProgramAction::CommandStart,
-                    ProgramAction::Read("/".into()),
                     ProgramAction::Read("/var/lib/app/data".into()),
                     ProgramAction::CommandStart,
                     ProgramAction::Create("/var/lib/app/data".into()),
@@ -2128,13 +2269,13 @@ mod tests {
             (
                 vec![
                     ProgramAction::CommandStart,
-                    ProgramAction::Read("/".into()),
                     ProgramAction::Read("/tmp/data".into()),
                     ProgramAction::CommandStart,
                     ProgramAction::Read("/tmp/data".into()),
                     ProgramAction::Create("/tmp/data".into()),
                 ],
                 &[
+                    "InaccessiblePaths=-/dev -/etc -/opt -/usr -/var",
                     "TemporaryFileSystem=/tmp",
                     "BindReadOnlyPaths=-/tmp/data",
                     "PrivateMounts=true",
@@ -2406,6 +2547,47 @@ mod tests {
                 assert_eq!(candidates, expected);
             }
         }
+    }
+
+    #[test]
+    fn resolve_socket_bind_deny_every_rule_excepted() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        // Binds on a fixed port in every family and protocol, like a dual-stack DNS server
+        let (opts, hardening_opts) = test_options_strict(&["SocketBindDeny"]);
+        let actions: Vec<_> = [
+            (SocketFamily::Ipv4, "127.0.0.1"),
+            (SocketFamily::Ipv6, "::1"),
+        ]
+        .into_iter()
+        .flat_map(|(af, address)| {
+            [SocketType::Stream, SocketType::Datagram].map(|socket_type| {
+                ProgramAction::NetworkActivity(
+                    NetworkActivity {
+                        af: af.clone(),
+                        socket_type,
+                        kind: NetworkActivityKind::Bind,
+                        local_port: Some(LocalPort::Fixed(NonZeroU16::new(53).unwrap())),
+                        address: ActivityAddress::Ip(address.parse().unwrap()),
+                    }
+                    .into(),
+                )
+            })
+        })
+        .collect();
+        assert_eq!(
+            resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+            [
+                "SocketBindDeny=ipv4:tcp",
+                "SocketBindAllow=ipv4:tcp:53",
+                "SocketBindDeny=ipv4:udp",
+                "SocketBindAllow=ipv4:udp:53",
+                "SocketBindDeny=ipv6:tcp",
+                "SocketBindAllow=ipv6:tcp:53",
+                "SocketBindDeny=ipv6:udp",
+                "SocketBindAllow=ipv6:udp:53",
+            ]
+        );
     }
 
     #[test]

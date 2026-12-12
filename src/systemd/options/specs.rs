@@ -9,6 +9,7 @@ use std::{
     sync::LazyLock,
 };
 
+use anyhow::Context as _;
 use itertools::Itertools as _;
 
 use crate::{
@@ -718,6 +719,22 @@ impl OptionUpdater for ReadOnlyPaths {
 #[derive(Debug)]
 struct InaccessiblePaths;
 
+impl InaccessiblePaths {
+    /// Convert a hidden mount into a read-only empty mount, or copy an empty mount
+    fn to_empty_mount(effect: &OptionValueEffect) -> Option<EmptyPathDescription> {
+        match effect {
+            OptionValueEffect::HiddenMount(MountedSubtree { base, exceptions }) => {
+                // This will be reached only when first transforming an initial InaccessiblePaths option (HiddenMount) into
+                // less restrictive EmptyMount + exceptions
+                assert!(exceptions.is_empty());
+                Some(EmptyPathDescription::base_ro(base))
+            }
+            OptionValueEffect::EmptyMount(empty_paths) => Some(empty_paths.to_owned()),
+            _ => None,
+        }
+    }
+}
+
 impl OptionSpec for InaccessiblePaths {
     fn implies_user_namespace(&self) -> bool {
         true
@@ -727,62 +744,36 @@ impl OptionSpec for InaccessiblePaths {
         ctx.can_use_namespaces() && ctx.hardening_opts.filesystem_whitelisting
     }
 
-    fn build(&'static self, _ctx: &OptionContext<'_>) -> OptionDescription {
-        let mut possible_values = vec![OptionValueDescription {
-            value: OptionValue::path_list(
-                vec!["/".to_owned()],
-                ListMode::BlackList,
-                PathMount::Other,
-            ),
-            desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
-                OptionValueEffect::HiddenMount(MountedSubtree::base("/")),
-                OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
-            ])),
-        }];
-        // To avoid InaccessiblePaths being completely disabled simply because of the equivalent of 'ls /',
-        // we set another option value for each dir directly under /
-        let base_paths: Option<Vec<String>> = fs::read_dir("/")
-            .ok()
-            .and_then(|i| i.collect::<Result<Vec<_>, _>>().ok())
-            .and_then(|v| {
-                // Don't make those inaccessible, systemd won't be able to start anything
-                let excluded_run_dirs = [Path::new("/run"), Path::new("/proc")];
-                v.into_iter()
-                    .filter(|e| !excluded_run_dirs.contains(&e.path().as_ref()))
-                    // systemd follows symlinks when applying option, so exclude them
-                    .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
-                    .map(|e| e.path().to_str().map(ToOwned::to_owned))
-                    .collect()
-            })
-            .map(|mut v: Vec<_>| {
-                v.sort_unstable();
-                v
-            });
-        if let Some(base_paths) = base_paths {
-            possible_values.insert(
-                0,
-                OptionValueDescription {
+    fn build(&'static self, ctx: &OptionContext<'_>) -> OptionDescription {
+        // One entry for each entry of /, so that the equivalent of 'ls /' leaves the others hidden
+        let possible_values = match root_entries(ctx.root) {
+            Ok(base_paths) => {
+                let effects = base_paths
+                    .iter()
+                    .map(|p| {
+                        OptionValueEffect::Multiple(vec![
+                            OptionValueEffect::HiddenMount(MountedSubtree::base(p)),
+                            OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+                        ])
+                    })
+                    .collect();
+                vec![OptionValueDescription {
                     value: OptionValue::path_list(
-                        base_paths.clone(),
+                        base_paths,
                         ListMode::BlackList,
                         PathMount::Other,
                     ),
-                    desc: OptionEffect::Cumulative(
-                        base_paths
-                            .iter()
-                            .map(|p| {
-                                OptionValueEffect::Multiple(vec![
-                                    OptionValueEffect::HiddenMount(MountedSubtree::base(p)),
-                                    OptionValueEffect::DenyAction(
-                                        DeniableAction::HostMountNamespace,
-                                    ),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                },
-            );
-        }
+                    desc: OptionEffect::Cumulative(effects),
+                }]
+            }
+            Err(err) => {
+                log::warn!(
+                    "Unable to list the entries of {root:?}, disabling InaccessiblePaths: {err:#}",
+                    root = ctx.root
+                );
+                Vec::new()
+            }
+        };
         OptionDescription {
             name: "InaccessiblePaths",
             possible_values,
@@ -817,16 +808,7 @@ impl OptionUpdater for InaccessiblePaths {
             }
             _ => return None,
         };
-        let mut empty_paths = match cur_effect {
-            OptionValueEffect::HiddenMount(MountedSubtree { base, exceptions }) => {
-                // This will be reached only when first transforming an initial InaccessiblePaths option (HiddenMount) into
-                // less restrictive EmptyMount + exceptions
-                assert!(exceptions.is_empty());
-                EmptyPathDescription::base_ro(base)
-            }
-            OptionValueEffect::EmptyMount(empty_paths) => empty_paths.to_owned(),
-            _ => return None,
-        };
+        let mut empty_paths = Self::to_empty_mount(cur_effect)?;
         let new_exception_path = action_path_exception(action_path);
         // An entry an earlier command created on its own empty base has no host entry to mount; only a writable
         // base holds such entries
@@ -871,14 +853,7 @@ impl OptionUpdater for InaccessiblePaths {
         cur_effect: &OptionValueEffect,
         working_dir: &Path,
     ) -> Option<OptionValueEffect> {
-        let mut empty_paths = match cur_effect {
-            OptionValueEffect::HiddenMount(MountedSubtree { base, exceptions }) => {
-                assert!(exceptions.is_empty());
-                EmptyPathDescription::base_ro(base)
-            }
-            OptionValueEffect::EmptyMount(empty_paths) => empty_paths.to_owned(),
-            _ => return None,
-        };
+        let mut empty_paths = Self::to_empty_mount(cur_effect)?;
         if working_dir != empty_paths.base {
             empty_paths.exceptions_ro.push(working_dir.to_owned());
         }
@@ -928,18 +903,6 @@ impl OptionUpdater for InaccessiblePaths {
                 new_opts
             }
             OptionValueEffect::DenyAction(denied) => path_option_denial_options(denied),
-            #[expect(clippy::unwrap_used)]
-            OptionValueEffect::HiddenMount(MountedSubtree { base, exceptions }) => {
-                assert!(exceptions.is_empty());
-                vec![OptionWithValue {
-                    name: "InaccessiblePaths",
-                    value: OptionValue::path_list(
-                        vec![base.to_str().unwrap().to_owned()],
-                        ListMode::BlackList,
-                        PathMount::Other,
-                    ),
-                }]
-            }
             _ => unreachable!(),
         }
     }
@@ -1693,6 +1656,33 @@ fn path_option_denial_options(denied: &DeniableAction) -> Vec<OptionWithValue<&'
         }],
         _ => unreachable!(),
     }
+}
+
+/// List entries of `root` eligible for hiding as paths rooted at `/`
+fn root_entries(root: &Path) -> anyhow::Result<Vec<String>> {
+    // Don't make those inaccessible, systemd won't be able to start anything
+    let excluded_run_dirs = [Path::new("/run"), Path::new("/proc")];
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = Path::new("/").join(entry.file_name());
+        // systemd follows symlinks when applying option, so exclude them
+        if excluded_run_dirs.contains(&path.as_path())
+            || entry
+                .file_type()
+                .with_context(|| format!("Failed to get the type of {:?}", entry.path()))?
+                .is_symlink()
+        {
+            continue;
+        }
+        paths.push(
+            path.into_os_string()
+                .into_string()
+                .map_err(|p| anyhow::anyhow!("Non UTF-8 path {p:?}"))?,
+        );
+    }
+    paths.sort_unstable();
+    Ok(paths)
 }
 
 #[cfg(test)]
