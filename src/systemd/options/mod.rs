@@ -514,7 +514,7 @@ impl DeniableAction {
             Self::LockMemoryMapping => matches!(action, ProgramAction::LockMemoryMapping),
             Self::MakeMemoryExecutable => matches!(action, ProgramAction::MakeMemoryExecutable),
             Self::MknodSpecial => matches!(action, ProgramAction::MknodSpecial),
-            Self::PathAnyAccess(paths) => accessed_path(action).is_some_and(|p| paths.matches(p)),
+            Self::PathAnyAccess(paths) => action.accessed_path().is_some_and(|p| paths.matches(p)),
             Self::Read(path) => matches!(action, ProgramAction::Read(p) if p == path),
             Self::RequestCapability(cap) => {
                 matches!(action, ProgramAction::RequestCapability(c) if c == cap)
@@ -688,9 +688,9 @@ impl OptionValueEffect {
                     _ => true,
                 }
             }
-            OptionValueEffect::HiddenMount(removed_paths) => {
-                accessed_path(action).is_none_or(|p| !removed_paths.matches(p))
-            }
+            OptionValueEffect::HiddenMount(removed_paths) => action
+                .accessed_path()
+                .is_none_or(|p| !removed_paths.matches(p)),
             OptionValueEffect::DenySyscalls(denied) => match action {
                 ProgramAction::Syscalls(syscalls) => {
                     let denied_syscalls = denied.syscalls();
@@ -954,26 +954,10 @@ fn protect_read_only_paths() -> impl Iterator<Item = &'static str> {
         .chain(PROTECT_HOME_PATHS)
 }
 
-/// Get the path an action accesses, if any
-fn accessed_path(action: &ProgramAction) -> Option<&Path> {
-    match action {
-        ProgramAction::Read(p)
-        | ProgramAction::Write(p)
-        | ProgramAction::WriteSpecial(p)
-        | ProgramAction::SetAttributes(p)
-        | ProgramAction::Exec(p)
-        | ProgramAction::Create(p)
-        | ProgramAction::Remove(p)
-        | ProgramAction::RemoveAbsentFrom(p)
-        | ProgramAction::PivotRoot(p) => Some(p),
-        _ => None,
-    }
-}
-
 /// Check whether an action shows a host entry exists at or below a path
 fn shows_entry_within(action: &ProgramAction, path: &Path) -> bool {
     !matches!(action, ProgramAction::RemoveAbsentFrom(_))
-        && accessed_path(action).is_some_and(|p| p.starts_with(path))
+        && action.accessed_path().is_some_and(|p| p.starts_with(path))
 }
 
 /// Check whether a created path holds an exception at or below it, with no earlier action of the creating command

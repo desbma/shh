@@ -1603,6 +1603,9 @@ x86_Thread_features_locked:
         let readlink =
             |pid, target: pid_t| path_syscall(pid, "readlink", format!("/proc/{target}/exe"));
         let traced = ProgramAction::InspectTracedProcess;
+        let exe = |pid: pid_t| PathBuf::from(format!("/proc/{pid}/exe"));
+        let read = |pid| ProgramAction::Read(exe(pid));
+        let same_mount = |pid| ProgramAction::RequireSameMount(exe(pid), "/proc".into());
         assert_eq!(
             item_actions([
                 call_item(clone3(1000, 1001, THREAD_FLAGS)),
@@ -1624,16 +1627,22 @@ x86_Thread_features_locked:
                 call_item(readlink(1002, 1000)),
             ]),
             [
-                ProgramAction::Read("/proc/1000/exe".into()),
-                ProgramAction::Read("/proc/1001/exe".into()),
+                read(1000),
+                same_mount(1000),
+                read(1001),
+                same_mount(1001),
                 traced.clone(),
-                ProgramAction::Read("/proc/1001/exe".into()),
+                read(1001),
+                same_mount(1001),
                 traced.clone(),
-                ProgramAction::Read("/proc/2000/exe".into()),
+                read(2000),
+                same_mount(2000),
                 traced.clone(),
-                ProgramAction::Read("/proc/1000/exe".into()),
+                read(1000),
+                same_mount(1000),
                 traced,
-                ProgramAction::Read("/proc/1000/exe".into()),
+                read(1000),
+                same_mount(1000),
             ]
         );
     }
@@ -1690,6 +1699,7 @@ x86_Thread_features_locked:
             [
                 ProgramAction::Read("/".into()),
                 ProgramAction::Read("/proc/2000/exe".into()),
+                ProgramAction::RequireSameMount("/proc/2000/exe".into(), "/proc".into()),
             ]
         );
     }

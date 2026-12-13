@@ -513,6 +513,25 @@ check(libc.shmctl(shmid, IPC_RMID, None))
         }
     }
 
+    /// Profile a command, and run it as a system or user service with the options generated for each `shh run`
+    /// option set and for `ReadOnlyPaths` alone, the latter checked to make `path` writable
+    fn profile_and_run_with_writable_path(cmd: &[&str], path: &str, user: bool) {
+        let mut shh_opts_sets = shh_run_opts(user);
+        let mut read_only_paths = vec!["-w", "--systemd-options", "ReadOnlyPaths"];
+        if user {
+            read_only_paths.extend(["-i", "user"]);
+        }
+        shh_opts_sets.push(read_only_paths);
+        let writable = format!("ReadWritePaths=-{path}");
+        for (shh_opts, sd_opts) in iter::zip(&shh_opts_sets, generate_options(cmd, &shh_opts_sets))
+        {
+            if shh_opts.contains(&"ReadOnlyPaths") {
+                assert!(sd_opts.contains(&writable));
+            }
+            let _ = systemd_run(cmd, &sd_opts, user);
+        }
+    }
+
     /// Profile a command, and run it as a system service with the options generated for every `shh run` option
     /// set, each checked to include `opt`
     fn profile_and_run_requiring(cmd: &[&str], opt: &str) {
@@ -864,23 +883,42 @@ check(libc.shmctl(shmid, IPC_RMID, None))
             "import os; m, s = os.openpty(); os.chmod(os.ttyname(s), 0o600); os.fchmod(s, 0o640)",
         ];
         for user in [false, true] {
-            let mut shh_opts_sets = shh_run_opts(user);
             // Without the options that leave /dev writable under a read-only root
-            let mut read_only_paths = vec!["-w", "--systemd-options", "ReadOnlyPaths"];
-            if user {
-                read_only_paths.extend(["-i", "user"]);
-            }
-            shh_opts_sets.push(read_only_paths);
-            for (shh_opts, sd_opts) in
-                iter::zip(&shh_opts_sets, generate_options(&cmd, &shh_opts_sets))
-            {
-                // The exception covers the directory of the slave, which exists when the unit starts
-                if shh_opts.contains(&"ReadOnlyPaths") {
-                    assert!(sd_opts.contains(&"ReadWritePaths=-/dev/pts".to_owned()));
-                }
-                let _ = systemd_run(&cmd, &sd_opts, user);
+            // The exception covers the directory of the slave, which exists when the unit starts
+            profile_and_run_with_writable_path(&cmd, "/dev/pts", user);
+        }
+    }
+
+    #[test]
+    fn systemd_run_proc_self_write() {
+        // Write back the OOM score adjustment of the process from a thread other than its leader, with and without a
+        // creation flag
+        for flags in ["os.O_WRONLY", "os.O_WRONLY | os.O_CREAT"] {
+            let script = format!(
+                "import concurrent.futures, os; p = '/proc/self/oom_score_adj'; \
+                 concurrent.futures.ThreadPoolExecutor().submit(\
+                 lambda: os.write(os.open(p, {flags}), open(p, 'rb').read())).result()"
+            );
+            let cmd = ["python3", "-c", script.as_str()];
+            for user in [false, true] {
+                // Without the options that leave /proc writable under a read-only root
+                // The exception covers the procfs, whose process entries differ in every run
+                profile_and_run_with_writable_path(&cmd, "/proc", user);
             }
         }
+    }
+
+    #[test]
+    fn systemd_run_proc_fd_write_chroot() {
+        // Write back the OOM score adjustment of the process through a procfs descriptor opened before a chroot
+        let cmd = [
+            "python3",
+            "-c",
+            "import os; p = f'{os.getpid()}/oom_score_adj'; fd = os.open('/proc', os.O_DIRECTORY); os.chroot('/usr'); \
+             v = os.read(os.open(p, os.O_RDONLY, dir_fd=fd), 16); os.write(os.open(p, os.O_WRONLY, dir_fd=fd), v)",
+        ];
+        // Only root can chroot
+        profile_and_run_with_writable_path(&cmd, "/proc", false);
     }
 
     #[test]

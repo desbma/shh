@@ -9,7 +9,7 @@ mod syscall_map;
 use std::{
     collections::{HashMap, HashSet},
     mem,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use anyhow::Context as _;
@@ -136,9 +136,26 @@ impl HeldItems {
                     return Ok(());
                 };
                 log::trace!("{syscall:?}");
+                // The paths of a call resolve from the root of before the call
+                let root = state.dirs.get(syscall.pid).root.clone();
+                let first_new = actions.len();
                 handler
                     .handle(&syscall, actions, state)
                     .with_context(|| format!("Failed to summarize syscall {syscall:?}"))?;
+                // An access at or below a process directory shares the mount of its procfs
+                let same_mounts: Vec<_> = actions
+                    .iter()
+                    .skip(first_new)
+                    .filter_map(|action| {
+                        let path = action.accessed_path()?;
+                        let (procfs, below) = split_procfs_path(path, &root)?;
+                        let pid = below.iter().next()?.to_str()?;
+                        pid.parse::<pid_t>()
+                            .is_ok()
+                            .then(|| ProgramAction::RequireSameMount(path.to_owned(), procfs))
+                    })
+                    .collect();
+                actions.extend(same_mounts);
                 if let Some(pid) = state.spawned.take() {
                     let items: Vec<_> = self.items.extract_if(.., |i| i.pid() == pid).collect();
                     for i in items {
@@ -183,6 +200,15 @@ impl HeldItems {
         }
         Ok(())
     }
+}
+
+/// Split a path below the procfs of a root, or of the host for a path outside the root, into that procfs and the
+/// path below it
+fn split_procfs_path<'a>(path: &'a Path, root: &Path) -> Option<(PathBuf, &'a Path)> {
+    [root, Path::new("/")].into_iter().find_map(|root| {
+        let below = path.strip_prefix(root).ok()?.strip_prefix("proc").ok()?;
+        Some((root.join("proc"), below))
+    })
 }
 
 /// Returns the set of syscall names that have handlers
@@ -313,11 +339,12 @@ pub(crate) fn program_state() -> ProgramState {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::ffi::OsStrExt as _, path::Path};
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt as _, path::Path};
 
     use super::*;
     use crate::summarize::handlers::tests::{
-        buf_expr, call_item, clone3, item_actions, make_failed_syscall, make_syscall,
+        actions, binary_or_flags, buf_expr, call_item, clone3, fd_expr, int_literal, item_actions,
+        make_failed_syscall, make_syscall, named_symbol, proc_syscall,
     };
 
     #[test]
@@ -355,17 +382,170 @@ mod tests {
             TraceItem::Process(ProcessEvent::Exit { pid: 2000 }),
             readlink("root"),
         ]);
-        let entry = |name| ProgramAction::Read(Path::new("/jail/proc/2000").join(name));
+        let entry = |name| Path::new("/jail/proc/2000").join(name);
+        let same_mount = |name| ProgramAction::RequireSameMount(entry(name), "/jail/proc".into());
         assert_eq!(
             actions,
             [
                 ProgramAction::Read("/jail".into()),
                 ProgramAction::InspectUntracedProcess,
-                entry("exe"),
+                ProgramAction::Read(entry("exe")),
+                same_mount("exe"),
                 ProgramAction::InspectTracedProcess,
-                entry("cwd"),
+                ProgramAction::Read(entry("cwd")),
+                same_mount("cwd"),
                 ProgramAction::InspectUntracedProcess,
-                entry("root"),
+                ProgramAction::Read(entry("root")),
+                same_mount("root"),
+            ]
+        );
+    }
+
+    /// Build an `openat` call opening an absolute path for writing
+    fn write_open(pid: pid_t, path: &str) -> Syscall {
+        let args = vec![
+            named_symbol("AT_FDCWD"),
+            buf_expr(path.as_bytes()),
+            binary_or_flags(&["O_WRONLY", "O_CLOEXEC"]),
+        ];
+        proc_syscall(pid, "openat", args, 3)
+    }
+
+    #[test]
+    fn thread_process_entry_same_mount() {
+        // A thread opening its own entry gets the entry of its thread group, named by the returned descriptor
+        let mut open = write_open(1001, "/proc/self/oom_score_adj");
+        open.ret_val.as_mut().unwrap().metadata = Some(b"/proc/1000/oom_score_adj".to_vec());
+        let entry = PathBuf::from("/proc/1000/oom_score_adj");
+        assert_eq!(
+            actions([
+                clone3(1000, 1001, &["CLONE_VM", "CLONE_SIGHAND", "CLONE_THREAD"]),
+                open,
+            ]),
+            [
+                ProgramAction::Read("/proc/self".into()),
+                ProgramAction::Write(entry.clone()),
+                ProgramAction::RequireSameMount(entry, "/proc".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn fd_process_entry_same_mount() {
+        let entry = PathBuf::from("/proc/1000/comm");
+        assert_eq!(
+            actions([make_syscall(
+                "fchown",
+                vec![fd_expr(3, &entry), int_literal(-1), int_literal(-1)],
+                0
+            )]),
+            [
+                ProgramAction::SetAttributes(entry.clone()),
+                ProgramAction::RequireSameMount(entry, "/proc".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn chroot_process_entry_same_mount() {
+        // The process entries of a caller with another root are those of the procfs below its root
+        let entry = PathBuf::from("/jail/proc/2000/oom_score_adj");
+        assert_eq!(
+            actions([
+                make_syscall("chroot", vec![buf_expr(b"/jail")], 0),
+                write_open(1000, "/proc/2000/oom_score_adj"),
+            ]),
+            [
+                ProgramAction::Read("/jail".into()),
+                ProgramAction::InspectUntracedProcess,
+                ProgramAction::Write(entry.clone()),
+                ProgramAction::RequireSameMount(entry, "/jail/proc".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn chroot_retained_procfs_same_mount() {
+        // A procfs descriptor opened before a chroot names entries of the host's procfs
+        let open_at = |path: &str| {
+            let args = vec![
+                fd_expr(3, "/proc"),
+                buf_expr(path.as_bytes()),
+                binary_or_flags(&["O_WRONLY"]),
+            ];
+            make_syscall("openat", args, 4)
+        };
+        let [own, other] =
+            ["/proc/1000/oom_score_adj", "/proc/2000/oom_score_adj"].map(PathBuf::from);
+        assert_eq!(
+            actions([
+                make_syscall("chroot", vec![buf_expr(b"/jail")], 0),
+                open_at("self/oom_score_adj"),
+                open_at("2000/oom_score_adj"),
+            ]),
+            [
+                ProgramAction::Read("/jail".into()),
+                ProgramAction::Read("/proc/self".into()),
+                ProgramAction::Write(own.clone()),
+                ProgramAction::RequireSameMount(own, "/proc".into()),
+                ProgramAction::InspectUntracedProcess,
+                ProgramAction::Write(other.clone()),
+                ProgramAction::RequireSameMount(other, "/proc".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn outside_process_dir_no_same_mount() {
+        assert_eq!(
+            actions([
+                write_open(1000, "/proc/sys/kernel/hostname"),
+                make_syscall("lstat", vec![buf_expr(b"/proc/self")], 0),
+                make_syscall("fstat", vec![fd_expr(3, "/srv/proc/2000/status")], 0),
+            ]),
+            [
+                ProgramAction::Write("/proc/sys/kernel/hostname".into()),
+                ProgramAction::Read("/proc/self".into()),
+                ProgramAction::Read("/srv/proc/2000/status".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_absent_proc_entries() {
+        let unlink = |path| make_failed_syscall("unlink", vec![buf_expr(path)], "ENOENT");
+        assert_eq!(
+            actions([
+                unlink(b"/proc/missing"),
+                unlink(b"/proc/\xff/missing"),
+                unlink(b"/proc/1000/missing"),
+            ]),
+            [
+                ProgramAction::RemoveAbsentFrom("/proc".into()),
+                ProgramAction::RemoveAbsentFrom(OsStr::from_bytes(b"/proc/\xff").into()),
+                ProgramAction::RemoveAbsentFrom("/proc/1000".into()),
+                ProgramAction::RequireSameMount("/proc/1000".into(), "/proc".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn chroot_uses_previous_procfs() {
+        // The paths of a call changing the root are in the procfs of the previous root
+        let thread = PathBuf::from("/jail/proc/1000/task/1000");
+        let task = PathBuf::from("/jail/proc/1000/task");
+        assert_eq!(
+            actions([
+                make_syscall("chroot", vec![buf_expr(b"/jail")], 0),
+                make_syscall("chroot", vec![buf_expr(b"/proc/thread-self/..")], 0),
+            ]),
+            [
+                ProgramAction::Read("/jail".into()),
+                ProgramAction::Read("/jail/proc/thread-self".into()),
+                ProgramAction::Read(thread.clone()),
+                ProgramAction::Read(task.clone()),
+                ProgramAction::RequireSameMount(thread, "/jail/proc".into()),
+                ProgramAction::RequireSameMount(task, "/jail/proc".into()),
             ]
         );
     }

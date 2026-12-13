@@ -1,7 +1,11 @@
 //! Program runtime actions
 
 use std::{
-    collections::HashSet, convert::Infallible, net::IpAddr, num::NonZeroU16, path::PathBuf,
+    collections::HashSet,
+    convert::Infallible,
+    net::IpAddr,
+    num::NonZeroU16,
+    path::{Path, PathBuf},
     str::FromStr,
 };
 
@@ -86,6 +90,24 @@ pub(crate) enum ProgramAction {
     WriteExecuteMemoryMapping,
     /// Open a device, FIFO or socket for writing, or check write access to it
     WriteSpecial(PathBuf),
+}
+
+impl ProgramAction {
+    /// Get the path the action accesses, if any
+    pub(crate) fn accessed_path(&self) -> Option<&Path> {
+        match self {
+            Self::Read(p)
+            | Self::Write(p)
+            | Self::WriteSpecial(p)
+            | Self::SetAttributes(p)
+            | Self::Exec(p)
+            | Self::Create(p)
+            | Self::Remove(p)
+            | Self::RemoveAbsentFrom(p)
+            | Self::PivotRoot(p) => Some(p),
+            _ => None,
+        }
+    }
 }
 
 /// Network (socket) activity
