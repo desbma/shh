@@ -856,6 +856,34 @@ check(libc.shmctl(shmid, IPC_RMID, None))
     }
 
     #[test]
+    fn systemd_run_pty_slave_mode_change() {
+        // Change the mode of the slave of an allocated pty, by path then through a descriptor
+        let cmd = [
+            "python3",
+            "-c",
+            "import os; m, s = os.openpty(); os.chmod(os.ttyname(s), 0o600); os.fchmod(s, 0o640)",
+        ];
+        for user in [false, true] {
+            let mut shh_opts_sets = shh_run_opts(user);
+            // Without the options that leave /dev writable under a read-only root
+            let mut read_only_paths = vec!["-w", "--systemd-options", "ReadOnlyPaths"];
+            if user {
+                read_only_paths.extend(["-i", "user"]);
+            }
+            shh_opts_sets.push(read_only_paths);
+            for (shh_opts, sd_opts) in
+                iter::zip(&shh_opts_sets, generate_options(&cmd, &shh_opts_sets))
+            {
+                // The exception covers the directory of the slave, which exists when the unit starts
+                if shh_opts.contains(&"ReadOnlyPaths") {
+                    assert!(sd_opts.contains(&"ReadWritePaths=-/dev/pts".to_owned()));
+                }
+                let _ = systemd_run(&cmd, &sd_opts, user);
+            }
+        }
+    }
+
+    #[test]
     fn systemd_run_write_dev_kmsg() {
         // Only root can open /dev/kmsg for writing, which unlike reading needs no CAP_SYSLOG
         let cmd = [
