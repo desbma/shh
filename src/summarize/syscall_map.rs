@@ -125,7 +125,11 @@ pub(super) static SYSCALL_MAP: phf::Map<&'static str, &'static dyn SyscallHandle
         follow: FollowSymlink::UnlessNoFollowFlag(2, "IN_DONT_FOLLOW"),
         action: ProgramAction::Read,
     },
-    "ioctl" => &IoctlHandler { fd: 0, request: 1 },
+    "ioctl" => &IoctlHandler {
+        fd: 0,
+        request: 1,
+        arg: 2,
+    },
     "kill" => &KillHandler { pid: 0, sig: 1 },
     "lchown" | "lchown32" => &PathHandler::on_trailing_slash(ProgramAction::SetAttributes),
     "lgetxattr" => &PathHandler::on_trailing_slash(ProgramAction::Read),

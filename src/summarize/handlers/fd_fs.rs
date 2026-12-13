@@ -1,6 +1,9 @@
 //! Syscall handlers acting on the filesystem entry a descriptor refers to
 
-use std::path::{Path, PathBuf};
+use std::{
+    any::{type_name, type_name_of_val},
+    path::{Path, PathBuf},
+};
 
 use super::{
     ExtractArg as _, HandlerError, SyscallHandler, integer_arg, pidfd_pid, walk::fd_metadata_path,
@@ -52,6 +55,7 @@ impl SyscallHandler for FdSetAttributesHandler {
 pub(crate) struct IoctlHandler {
     pub fd: usize,
     pub request: usize,
+    pub arg: usize,
 }
 
 impl SyscallHandler for IoctlHandler {
@@ -148,16 +152,44 @@ impl SyscallHandler for IoctlHandler {
         {
             actions.push(ProgramAction::SetAttributes(path));
         }
-        // Requests only a pseudo-terminal multiplexer accepts: its allocation finds the pseudo-terminal file system
-        // from the directory of the multiplexer, through the mount the multiplexer was opened in
+        // Requests only a pseudo-terminal multiplexer accepts: the multiplexer, and the slave named after the returned
+        // index in the directory of the multiplexer or in its `pts` entry, share a mount with their directory
         if request.is_any_flag_set(&["TIOCGPTN", "TIOCGPTPEER"])
             && let Some(path) = fd_path(self.fd.extract(sc)?)
             && let Some(dir) = path.parent().map(Path::to_path_buf)
         {
+            if request.is_flag_set("TIOCGPTN") {
+                let index = pty_index(self.arg.extract(sc)?)?;
+                for slave_dir in [dir.clone(), dir.join("pts")] {
+                    actions.push(ProgramAction::RequireSameMount(
+                        slave_dir.join(index.to_string()),
+                        slave_dir,
+                    ));
+                }
+            }
             actions.push(ProgramAction::RequireSameMount(path, dir));
         }
         Ok(())
     }
+}
+
+/// Get the pseudo-terminal index a multiplexer request returned in its argument
+fn pty_index(arg: &Expression) -> Result<u32, HandlerError> {
+    let values = unpack_expr!(
+        arg,
+        Expression::Collection {
+            complement: false,
+            values,
+            truncated: false,
+        } => values
+    );
+    let [(None, Expression::Integer(index))] = values.as_slice() else {
+        return Err(err_expr_type!(arg));
+    };
+    index
+        .value()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| err_value!(index, u32))
 }
 
 /// Get the path of a file descriptor
@@ -360,7 +392,6 @@ mod tests {
     fn ioctl_requests() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        let ptmx_same_mount = Some(RequireSameMount("/dev/ptmx".into(), "/dev".into()));
         for (device, request, action) in [
             ("/dev/rtc0", "RTC_SET_TIME", Some(ControlClock)),
             ("/dev/rtc0", "RTC_EPOCH_SET", Some(ControlClock)),
@@ -381,12 +412,10 @@ mod tests {
             ("/dev/tty0", "GIO_UNIMAP", Some(ControlVirtualConsole)),
             ("/dev/tty0", "KDGKBMODE", None),
             ("/dev/pts/0", "TCGETS", None),
-            ("/dev/ptmx", "TIOCGPTN", ptmx_same_mount.clone()),
-            ("/dev/ptmx", "TIOCGPTPEER", ptmx_same_mount),
             (
-                "/dev/pts/ptmx",
-                "TIOCGPTN",
-                Some(RequireSameMount("/dev/pts/ptmx".into(), "/dev/pts".into())),
+                "/dev/ptmx",
+                "TIOCGPTPEER",
+                Some(RequireSameMount("/dev/ptmx".into(), "/dev".into())),
             ),
             (
                 "/srv/jail/dev/mux",
@@ -402,6 +431,56 @@ mod tests {
             let mut expected: Vec<_> = action.into_iter().collect();
             expected.push(ProgramAction::Syscalls(["ioctl".into()].into()));
             assert_eq!(summarize_syscall(make_syscall("ioctl", args, 0)), expected);
+        }
+    }
+
+    #[test]
+    fn ioctl_pty_index_slave_same_mount() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let index = Expression::Collection {
+            complement: false,
+            values: vec![(None, int_literal(3))],
+            truncated: false,
+        };
+        let same_mount_as_parent = |path: &str| {
+            RequireSameMount(path.into(), Path::new(path).parent().unwrap().to_owned())
+        };
+        for (mux, sibling, nested) in [
+            ("/dev/ptmx", "/dev/3", "/dev/pts/3"),
+            ("/dev/pts/ptmx", "/dev/pts/3", "/dev/pts/pts/3"),
+        ] {
+            let args = vec![fd_expr(7, mux), named_symbol("TIOCGPTN"), index.clone()];
+            assert_eq!(
+                summarize_syscall(make_syscall("ioctl", args, 0)),
+                [
+                    same_mount_as_parent(sibling),
+                    same_mount_as_parent(nested),
+                    same_mount_as_parent(mux),
+                    ProgramAction::Syscalls(["ioctl".into()].into()),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn pty_index_invalid_output() {
+        let collection = |values: &[i64]| Expression::Collection {
+            complement: false,
+            values: values.iter().map(|&v| (None, int_literal(v))).collect(),
+            truncated: false,
+        };
+        for arg in [int_literal(3), collection(&[3, 4])] {
+            assert!(matches!(
+                pty_index(&arg),
+                Err(HandlerError::ExpressionTypeMismatch { .. })
+            ));
+        }
+        for value in [-1, 1 << 32] {
+            assert!(matches!(
+                pty_index(&collection(&[value])),
+                Err(HandlerError::ValueInterpretationFailed { .. })
+            ));
         }
     }
 }
