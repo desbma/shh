@@ -843,6 +843,19 @@ check(libc.shmctl(shmid, IPC_RMID, None))
     }
 
     #[test]
+    fn systemd_run_pty_allocation() {
+        // A pty allocated through the multiplexer, then its slave opened by path
+        let cmd = [
+            "python3",
+            "-c",
+            "import os; m, s = os.openpty(); os.close(os.open(os.ttyname(s), os.O_RDWR | os.O_NOCTTY))",
+        ];
+        // The system manager creates the device nodes of its private /dev
+        profile_and_run_requiring(&cmd, "PrivateDevices=true");
+        profile_and_run(&cmd, true);
+    }
+
+    #[test]
     fn systemd_run_write_dev_kmsg() {
         // Only root can open /dev/kmsg for writing, which unlike reading needs no CAP_SYSLOG
         let cmd = [

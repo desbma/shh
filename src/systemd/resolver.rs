@@ -832,51 +832,110 @@ mod tests {
     fn resolve_private_devices() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        let (opts, hardening_opts) = test_options_standard(&["PrivateDevices"]);
+        let hardening_opts = HardeningOptions {
+            systemd_options: Some(vec!["PrivateDevices".to_owned()]),
+            ..HardeningOptions::standard()
+        };
         let expected = [OptionWithValue {
             name: "PrivateDevices",
             value: OptionValue::Boolean(true),
         }];
-        for action in [
-            ProgramAction::Read("/dev/null".into()),
-            ProgramAction::Read("/dev/zero".into()),
-            ProgramAction::Read("/dev/full".into()),
-            ProgramAction::Read("/dev/random".into()),
-            ProgramAction::Read("/dev/urandom".into()),
-            ProgramAction::Read("/dev/tty".into()),
-            ProgramAction::Read("/dev/ptmx".into()),
-            ProgramAction::Read("/dev/log".into()),
-            ProgramAction::WriteSpecial("/dev/null".into()),
-            ProgramAction::WriteSpecial("/dev/log".into()),
-            ProgramAction::Write("/dev/pts/0".into()),
-            ProgramAction::Write("/dev/shm".into()),
-            ProgramAction::Write("/dev/mqueue".into()),
-            ProgramAction::Write("/dev/hugepages".into()),
-            ProgramAction::Create("/dev/shm/data".into()),
-            ProgramAction::Write("/dev/shm/data".into()),
-            ProgramAction::Remove("/dev/shm/data".into()),
+        for (instance, systemd_major, privileges) in [
+            (systemd::InstanceKind::System, 254, ProcessPrivileges::ROOT),
+            (
+                systemd::InstanceKind::System,
+                257,
+                ProcessPrivileges {
+                    root: false,
+                    no_new_privs: false,
+                },
+            ),
+            (
+                systemd::InstanceKind::User,
+                257,
+                ProcessPrivileges {
+                    root: false,
+                    no_new_privs: false,
+                },
+            ),
         ] {
+            let opts = build_test_options(systemd_major, &instance, &privileges, &hardening_opts);
+            let resolved = |action| resolve(&opts, &[action], Path::new("/"), &hardening_opts);
+            for action in [
+                ProgramAction::Read("/dev/null".into()),
+                ProgramAction::Read("/dev/zero".into()),
+                ProgramAction::Read("/dev/full".into()),
+                ProgramAction::Read("/dev/random".into()),
+                ProgramAction::Read("/dev/urandom".into()),
+                ProgramAction::Read("/dev/tty".into()),
+                ProgramAction::Read("/dev/ptmx".into()),
+                ProgramAction::Read("/dev/log".into()),
+                ProgramAction::WriteSpecial("/dev/null".into()),
+                ProgramAction::WriteSpecial("/dev/log".into()),
+                ProgramAction::Write("/dev/pts/0".into()),
+                ProgramAction::Write("/dev/shm".into()),
+                ProgramAction::Write("/dev/mqueue".into()),
+                ProgramAction::Write("/dev/hugepages".into()),
+                ProgramAction::Create("/dev/shm/data".into()),
+                ProgramAction::Write("/dev/shm/data".into()),
+                ProgramAction::Remove("/dev/shm/data".into()),
+                ProgramAction::RequireSameMount("/dev/pts/ptmx".into(), "/dev/pts".into()),
+                ProgramAction::RequireSameMount("/dev/log".into(), "/dev".into()),
+            ] {
+                assert_eq!(resolved(action), expected);
+            }
+            // The user manager mounts the host's device nodes
+            let ptmx_expected: &[_] = match instance {
+                systemd::InstanceKind::System => &expected,
+                systemd::InstanceKind::User => &[],
+            };
             assert_eq!(
-                resolve(&opts, &[action], Path::new("/"), &hardening_opts),
-                expected
+                resolved(ProgramAction::RequireSameMount(
+                    "/dev/ptmx".into(),
+                    "/dev".into()
+                )),
+                ptmx_expected
             );
+            // Writes on the read only /dev outside the host mounts kept below it, and accesses to removed paths
+            for action in [
+                ProgramAction::Write("/dev".into()),
+                ProgramAction::Write("/dev/null".into()),
+                ProgramAction::Write("/dev/log".into()),
+                ProgramAction::SetAttributes("/dev/null".into()),
+                ProgramAction::WriteSpecial("/dev/sda".into()),
+                ProgramAction::RemoveAbsentFrom("/dev".into()),
+                ProgramAction::Create("/dev/null".into()),
+                ProgramAction::Remove("/dev/null".into()),
+                ProgramAction::Remove("/dev/shm".into()),
+                ProgramAction::Read("/dev/kmsg".into()),
+                ProgramAction::Create("/dev/data".into()),
+            ] {
+                assert!(resolved(action).is_empty());
+            }
         }
-        // Writes on the read only /dev outside the host mounts kept below it, and accesses to removed paths
-        for action in [
-            ProgramAction::Write("/dev".into()),
-            ProgramAction::Write("/dev/null".into()),
-            ProgramAction::Write("/dev/log".into()),
-            ProgramAction::SetAttributes("/dev/null".into()),
-            ProgramAction::WriteSpecial("/dev/sda".into()),
-            ProgramAction::RemoveAbsentFrom("/dev".into()),
-            ProgramAction::Create("/dev/null".into()),
-            ProgramAction::Remove("/dev/null".into()),
-            ProgramAction::Remove("/dev/shm".into()),
-            ProgramAction::Read("/dev/kmsg".into()),
-            ProgramAction::Create("/dev/data".into()),
-        ] {
-            assert!(resolve(&opts, &[action], Path::new("/"), &hardening_opts).is_empty());
-        }
+    }
+
+    #[test]
+    fn resolve_inaccessible_paths_pty_allocation() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let (opts, hardening_opts) = test_options_strict(&["InaccessiblePaths"]);
+        let actions = [
+            ProgramAction::Read("/dev/null".into()),
+            ProgramAction::Read("/dev/pts/ptmx".into()),
+            ProgramAction::RequireSameMount("/dev/pts/ptmx".into(), "/dev/pts".into()),
+            ProgramAction::Read("/dev/pts/0".into()),
+        ];
+        assert_eq!(
+            resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+            [
+                "InaccessiblePaths=-/etc -/opt -/tmp -/usr -/var",
+                "TemporaryFileSystem=/dev:ro",
+                "BindReadOnlyPaths=-/dev/null",
+                "BindPaths=-/dev/pts",
+                "PrivateMounts=true",
+            ]
+        );
     }
 
     #[test]
