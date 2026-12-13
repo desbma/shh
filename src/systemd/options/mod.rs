@@ -246,11 +246,14 @@ pub(crate) enum OptionEffect {
     Cumulative(Vec<OptionValueEffect>),
 }
 
-/// Subtree of a base path that a mount covers, except the subtrees of exception paths mounted over it
+/// Base path a mount effect applies to, and the subtrees it skips
 #[derive(Debug, Clone)]
 pub(crate) struct MountedSubtree {
     pub base: PathBuf,
+    /// Skipped subtrees with a mount of their own over the base
     pub exceptions: Vec<PathBuf>,
+    /// Skipped subtrees left on the base mount
+    pub unmounted_exceptions: Vec<PathBuf>,
 }
 
 impl MountedSubtree {
@@ -261,12 +264,18 @@ impl MountedSubtree {
         Self {
             base: base.into(),
             exceptions: vec![],
+            unmounted_exceptions: vec![],
         }
     }
 
     pub(crate) fn matches(&self, path: &Path) -> bool {
         assert!(path.is_absolute(), "{path:?}");
-        path.starts_with(&self.base) && !self.exceptions.iter().any(|e| path.starts_with(e))
+        path.starts_with(&self.base)
+            && !self
+                .exceptions
+                .iter()
+                .chain(&self.unmounted_exceptions)
+                .any(|e| path.starts_with(e))
     }
 
     /// Build a copy with one more exception

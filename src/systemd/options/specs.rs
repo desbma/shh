@@ -162,6 +162,7 @@ impl OptionSpec for ProtectSystem {
                                 .chain(PROTECT_HOME_PATHS)
                                 .map(|p| ctx.mount_path(p))
                                 .collect(),
+                            unmounted_exceptions: vec![],
                         }),
                         OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
                     ])),
@@ -303,22 +304,28 @@ impl OptionSpec for PrivateDevices {
     fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
         let host_mounts =
             ["pts/", "shm/", "mqueue/", "hugepages/"].map(|p| PathBuf::from("/dev/").join(p));
+        let device_nodes = ["null", "zero", "full", "random", "urandom", "tty", "ptmx"]
+            .map(|p| PathBuf::from("/dev/").join(p));
+        let mut exceptions = host_mounts.to_vec();
+        let mut unmounted_exceptions = vec![PathBuf::from("/dev/log")];
+        // The user manager, which cannot create device nodes, mounts the host's ones
+        if ctx.is_system_instance() {
+            unmounted_exceptions.extend(device_nodes);
+        } else {
+            exceptions.extend(device_nodes);
+        }
         let effect = OptionValueEffect::Multiple(vec![
             // https://github.com/systemd/systemd/blob/v254/src/core/namespace.c#L912
             OptionValueEffect::HiddenMount(MountedSubtree {
                 base: "/dev/".into(),
-                exceptions: [
-                    "null", "zero", "full", "random", "urandom", "tty", "ptmx", "log",
-                ]
-                .iter()
-                .map(|p| PathBuf::from("/dev/").join(p))
-                .chain(host_mounts.clone())
-                .collect(),
+                exceptions,
+                unmounted_exceptions,
             }),
             // The new /dev is read only, unlike the host mounts kept below it
             OptionValueEffect::ReadOnlyMount(MountedSubtree {
                 base: "/dev/".into(),
                 exceptions: host_mounts.into(),
+                unmounted_exceptions: vec![],
             }),
             OptionValueEffect::DenySyscalls(DenySyscalls::Class("raw-io")),
             OptionValueEffect::DenyAction(DeniableAction::MknodSpecial),
@@ -681,7 +688,9 @@ impl OptionUpdater for ReadOnlyPaths {
 
     fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
         match effect {
-            OptionValueEffect::ReadOnlyMount(MountedSubtree { base, exceptions }) => {
+            OptionValueEffect::ReadOnlyMount(MountedSubtree {
+                base, exceptions, ..
+            }) => {
                 vec![
                     OptionWithValue {
                         name: "ReadOnlyPaths",
@@ -723,7 +732,9 @@ impl InaccessiblePaths {
     /// Convert a hidden mount into a read-only empty mount, or copy an empty mount
     fn to_empty_mount(effect: &OptionValueEffect) -> Option<EmptyPathDescription> {
         match effect {
-            OptionValueEffect::HiddenMount(MountedSubtree { base, exceptions }) => {
+            OptionValueEffect::HiddenMount(MountedSubtree {
+                base, exceptions, ..
+            }) => {
                 // This will be reached only when first transforming an initial InaccessiblePaths option (HiddenMount) into
                 // less restrictive EmptyMount + exceptions
                 assert!(exceptions.is_empty());
@@ -981,7 +992,9 @@ impl OptionUpdater for NoExecPaths {
 
     fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
         match effect {
-            OptionValueEffect::NoExecMount(MountedSubtree { base, exceptions }) => {
+            OptionValueEffect::NoExecMount(MountedSubtree {
+                base, exceptions, ..
+            }) => {
                 vec![
                     OptionWithValue {
                         name: "NoExecPaths",

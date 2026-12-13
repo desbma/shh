@@ -148,6 +148,14 @@ impl SyscallHandler for IoctlHandler {
         {
             actions.push(ProgramAction::SetAttributes(path));
         }
+        // Requests only a pseudo-terminal multiplexer accepts: its allocation finds the pseudo-terminal file system
+        // from the directory of the multiplexer, through the mount the multiplexer was opened in
+        if request.is_any_flag_set(&["TIOCGPTN", "TIOCGPTPEER"])
+            && let Some(path) = fd_path(self.fd.extract(sc)?)
+            && let Some(dir) = path.parent().map(Path::to_path_buf)
+        {
+            actions.push(ProgramAction::RequireSameMount(path, dir));
+        }
         Ok(())
     }
 }
@@ -164,7 +172,9 @@ mod tests {
 
     use super::*;
     use crate::summarize::{
-        action::ProgramAction::{AcceptKeyboardSignal, ControlClock, ControlVirtualConsole},
+        action::ProgramAction::{
+            AcceptKeyboardSignal, ControlClock, ControlVirtualConsole, RequireSameMount,
+        },
         handlers::tests::{
             actions, binary_or_flags, buf_expr, fd_expr, int_literal, make_failed_syscall,
             make_syscall, named_symbol, summarize_syscall,
@@ -350,6 +360,7 @@ mod tests {
     fn ioctl_requests() {
         let _ = simple_logger::SimpleLogger::new().init();
 
+        let ptmx_same_mount = Some(RequireSameMount("/dev/ptmx".into(), "/dev".into()));
         for (device, request, action) in [
             ("/dev/rtc0", "RTC_SET_TIME", Some(ControlClock)),
             ("/dev/rtc0", "RTC_EPOCH_SET", Some(ControlClock)),
@@ -370,6 +381,22 @@ mod tests {
             ("/dev/tty0", "GIO_UNIMAP", Some(ControlVirtualConsole)),
             ("/dev/tty0", "KDGKBMODE", None),
             ("/dev/pts/0", "TCGETS", None),
+            ("/dev/ptmx", "TIOCGPTN", ptmx_same_mount.clone()),
+            ("/dev/ptmx", "TIOCGPTPEER", ptmx_same_mount),
+            (
+                "/dev/pts/ptmx",
+                "TIOCGPTN",
+                Some(RequireSameMount("/dev/pts/ptmx".into(), "/dev/pts".into())),
+            ),
+            (
+                "/srv/jail/dev/mux",
+                "TIOCGPTPEER",
+                Some(RequireSameMount(
+                    "/srv/jail/dev/mux".into(),
+                    "/srv/jail/dev".into(),
+                )),
+            ),
+            ("/dev/ptmx", "TIOCSPTLCK", None),
         ] {
             let args = vec![fd_expr(3, device), named_symbol(request), int_literal(0)];
             let mut expected: Vec<_> = action.into_iter().collect();
