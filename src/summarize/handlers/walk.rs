@@ -13,7 +13,7 @@ use path_clean::PathClean as _;
 
 use crate::{
     strace::Expression,
-    summarize::{ProcessDirs, ProgramState, action::ProgramAction, split_procfs_path},
+    summarize::{ProcessDirs, ProgramState, action::ProgramAction, strip_procfs_path},
 };
 
 /// Bounds of a path walk
@@ -143,7 +143,7 @@ pub(crate) fn traverse_path_within(
 
 /// Get the target of the `self` or `thread-self` link of the procfs below a root or the host's, as read by a process
 fn own_proc_link_target(path: &Path, root: &Path, pid: pid_t) -> Option<PathBuf> {
-    let (_, name) = split_procfs_path(path, root)?;
+    let name = strip_procfs_path(path, root)?;
     // A thread ID also names the entry of its thread group
     match name.as_os_str().as_bytes() {
         b"self" => Some(pid.to_string().into()),
@@ -154,7 +154,7 @@ fn own_proc_link_target(path: &Path, root: &Path, pid: pid_t) -> Option<PathBuf>
 
 /// Get the process whose directory a path is an entry of, in the procfs below a root or the host's
 fn process_entry_pid(path: &Path, root: &Path) -> Option<pid_t> {
-    let (_, entry) = split_procfs_path(path, root)?;
+    let entry = strip_procfs_path(path, root)?;
     let (pid, _) = entry.iter().collect_tuple()?;
     pid.to_str()?.parse().ok()
 }

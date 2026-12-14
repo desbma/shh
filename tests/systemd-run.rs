@@ -922,6 +922,56 @@ check(libc.shmctl(shmid, IPC_RMID, None))
     }
 
     #[test]
+    fn systemd_run_iface_entry_write() {
+        // Create a dummy interface, write back one of its entries, and remove the interface whatever the write status
+        let script = "ip link add shh104 type dummy || exit; \
+                      python3 -c 'import os, sys; p = sys.argv[1]; v = open(p, \"rb\").read(); \
+                      os.write(os.open(p, os.O_WRONLY), v)' \"$1\"; \
+                      status=$?; ip link del shh104 && exit $status";
+        let check = |prefix: &[&str], entry: &str, dir: &str| {
+            let cmd = [prefix, &["sh", "-c", script, "sh", entry]].concat();
+            // Only root can create an interface outside a user namespace
+            profile_and_run_with_writable_path(&cmd, dir, false);
+        };
+        let sysctl = "/proc/sys/net/ipv4/conf/shh104/forwarding";
+        check(&[], sysctl, "/proc/sys/net");
+        check(&["unshare", "-n"], sysctl, "/proc/sys/net");
+        check(&[], "/sys/class/net/shh104/mtu", "/sys/devices/virtual/net");
+    }
+
+    #[test]
+    fn systemd_run_device_iface_entry_write() {
+        // Rename the interface of a simulated radio device, write back its MTU, and restore its name whatever the write
+        // status
+        if !Command::new("modprobe")
+            .arg("mac80211_hwsim")
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            eprintln!("Kernel without mac80211_hwsim, skipping");
+            return;
+        }
+        // Let udev name the interfaces of the radios
+        Command::new("udevadm").arg("settle").unwrap();
+        let net = "/sys/devices/virtual/mac80211_hwsim/hwsim0/net";
+        let [name]: [_; 1] = fs::read_dir(net)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let script = "ip link set \"$1\" down && ip link set \"$1\" name shh104dev || exit; \
+                      python3 -c 'import os; p = \"/sys/class/net/shh104dev/mtu\"; v = open(p, \"rb\").read(); \
+                      os.write(os.open(p, os.O_WRONLY), v)'; \
+                      status=$?; ip link set shh104dev name \"$1\" && exit $status";
+        let cmd = ["sh", "-c", script, "sh", name.to_str().unwrap()];
+        // Only root can rename an interface outside a user namespace
+        profile_and_run_with_writable_path(&cmd, net, false);
+    }
+
+    #[test]
     fn systemd_run_write_dev_kmsg() {
         // Only root can open /dev/kmsg for writing, which unlike reading needs no CAP_SYSLOG
         let cmd = [

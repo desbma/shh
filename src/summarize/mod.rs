@@ -8,6 +8,7 @@ mod syscall_map;
 
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     mem,
     path::{Path, PathBuf},
 };
@@ -142,17 +143,15 @@ impl HeldItems {
                 handler
                     .handle(&syscall, actions, state)
                     .with_context(|| format!("Failed to summarize syscall {syscall:?}"))?;
-                // An access at or below a process directory shares the mount of its procfs
+                // An access at or below an entry of a kernel object the program may create shares the mount of the
+                // directory listing the objects
                 let same_mounts: Vec<_> = actions
                     .iter()
                     .skip(first_new)
                     .filter_map(|action| {
                         let path = action.accessed_path()?;
-                        let (procfs, below) = split_procfs_path(path, &root)?;
-                        let pid = below.iter().next()?.to_str()?;
-                        pid.parse::<pid_t>()
-                            .is_ok()
-                            .then(|| ProgramAction::RequireSameMount(path.to_owned(), procfs))
+                        let dir = kernel_object_dir(path, &root)?;
+                        Some(ProgramAction::RequireSameMount(path.to_owned(), dir))
                     })
                     .collect();
                 actions.extend(same_mounts);
@@ -202,12 +201,39 @@ impl HeldItems {
     }
 }
 
-/// Split a path below the procfs of a root, or of the host for a path outside the root, into that procfs and the
-/// path below it
-fn split_procfs_path<'a>(path: &'a Path, root: &Path) -> Option<(PathBuf, &'a Path)> {
+/// Get the path below the procfs of a root, or of the host for a path outside the root
+fn strip_procfs_path<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    [root, Path::new("/")]
+        .into_iter()
+        .find_map(|root| path.strip_prefix(root).ok()?.strip_prefix("proc").ok())
+}
+
+/// Get the directory listing kernel objects a program may create, for a path at or below one of its entries, in the
+/// pseudo file systems below a root, or the host's for a path outside the root
+fn kernel_object_dir(path: &Path, root: &Path) -> Option<PathBuf> {
+    /// Directories listing the sysctls of a network namespace or its network interfaces, relative to a root
+    const NET_DIRS: [&str; 2] = ["proc/sys/net", "sys/class/net"];
     [root, Path::new("/")].into_iter().find_map(|root| {
-        let below = path.strip_prefix(root).ok()?.strip_prefix("proc").ok()?;
-        Some((root.join("proc"), below))
+        let path = path.strip_prefix(root).ok()?;
+        let entry = |dir: &Path| path.strip_prefix(dir).ok()?.iter().next();
+        let dir = if entry(Path::new("proc"))
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.parse::<pid_t>().is_ok())
+        {
+            PathBuf::from("proc")
+        } else {
+            // The network interfaces of a device are listed in its `net` directory
+            let device_net = path.strip_prefix("sys/devices").ok().map(|below| {
+                let device: PathBuf = below.iter().take_while(|&name| name != "net").collect();
+                Path::new("sys/devices").join(device).join("net")
+            });
+            NET_DIRS
+                .into_iter()
+                .map(PathBuf::from)
+                .chain(device_net)
+                .find(|dir| entry(dir).is_some())?
+        };
+        Some(root.join(dir))
     })
 }
 
@@ -546,6 +572,120 @@ mod tests {
                 ProgramAction::Read(task.clone()),
                 ProgramAction::RequireSameMount(thread, "/jail/proc".into()),
                 ProgramAction::RequireSameMount(task, "/jail/proc".into()),
+            ]
+        );
+    }
+
+    /// Build an `lstat` call on a path
+    fn lstat(path: &str) -> Syscall {
+        make_syscall("lstat", vec![buf_expr(path.as_bytes())], 0)
+    }
+
+    #[test]
+    fn net_sysctl_same_mount() {
+        let entry = PathBuf::from("/proc/sys/net/ipv4/conf/shh104/forwarding");
+        assert_eq!(
+            actions([
+                write_open(1000, "/proc/sys/net/ipv4/conf/shh104/forwarding"),
+                lstat("/proc/sys/net"),
+                lstat("/proc/sys/network"),
+            ]),
+            [
+                ProgramAction::Write(entry.clone()),
+                ProgramAction::RequireSameMount(entry, "/proc/sys/net".into()),
+                ProgramAction::Read("/proc/sys/net".into()),
+                ProgramAction::Read("/proc/sys/network".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn chroot_net_sysctl_same_mount() {
+        let entry = PathBuf::from("/jail/proc/sys/net/ipv4/ip_forward");
+        assert_eq!(
+            actions([
+                make_syscall("chroot", vec![buf_expr(b"/jail")], 0),
+                write_open(1000, "/proc/sys/net/ipv4/ip_forward"),
+            ]),
+            [
+                ProgramAction::Read("/jail".into()),
+                ProgramAction::Write(entry.clone()),
+                ProgramAction::RequireSameMount(entry, "/jail/proc/sys/net".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn interface_entry_same_mount() {
+        let [mtu, link] = [
+            "/sys/devices/virtual/net/shh104/mtu",
+            "/sys/class/net/shh104",
+        ]
+        .map(PathBuf::from);
+        assert_eq!(
+            actions([
+                write_open(1000, "/sys/devices/virtual/net/shh104/mtu"),
+                lstat("/sys/class/net/shh104"),
+                lstat("/sys/class/net"),
+                lstat("/sys/devices/virtual/input/mice"),
+            ]),
+            [
+                ProgramAction::Write(mtu.clone()),
+                ProgramAction::RequireSameMount(mtu, "/sys/devices/virtual/net".into()),
+                ProgramAction::Read(link.clone()),
+                ProgramAction::RequireSameMount(link, "/sys/class/net".into()),
+                ProgramAction::Read("/sys/class/net".into()),
+                ProgramAction::Read("/sys/devices/virtual/input/mice".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn device_interface_entry_same_mount() {
+        let net = PathBuf::from("/sys/devices/pci0000:00/0000:00:03.0/virtio0/net");
+        let mtu = net.join("shh104/mtu");
+        assert_eq!(
+            actions([
+                write_open(1000, mtu.to_str().unwrap()),
+                lstat(net.to_str().unwrap()),
+            ]),
+            [
+                ProgramAction::Write(mtu.clone()),
+                ProgramAction::RequireSameMount(mtu, net.clone()),
+                ProgramAction::Read(net),
+            ]
+        );
+    }
+
+    #[test]
+    fn chroot_interface_entry_same_mount() {
+        // A sysfs descriptor opened before a chroot names entries of the host's sysfs
+        let open_at = make_syscall(
+            "openat",
+            vec![
+                fd_expr(5, "/sys/devices/virtual/net"),
+                buf_expr(b"shh104/mtu"),
+                binary_or_flags(&["O_WRONLY"]),
+            ],
+            4,
+        );
+        let [jailed, host] = [
+            "/jail/sys/devices/virtual/net/shh104/mtu",
+            "/sys/devices/virtual/net/shh104/mtu",
+        ]
+        .map(PathBuf::from);
+        assert_eq!(
+            actions([
+                make_syscall("chroot", vec![buf_expr(b"/jail")], 0),
+                write_open(1000, "/sys/devices/virtual/net/shh104/mtu"),
+                open_at,
+            ]),
+            [
+                ProgramAction::Read("/jail".into()),
+                ProgramAction::Write(jailed.clone()),
+                ProgramAction::RequireSameMount(jailed, "/jail/sys/devices/virtual/net".into()),
+                ProgramAction::Write(host.clone()),
+                ProgramAction::RequireSameMount(host, "/sys/devices/virtual/net".into()),
             ]
         );
     }
