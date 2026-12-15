@@ -4,7 +4,7 @@
 #[cfg(feature = "test-env-vm")]
 mod tests {
     use std::{
-        env,
+        env, fs,
         io::BufRead as _,
         process::{Command, Stdio},
     };
@@ -14,6 +14,13 @@ mod tests {
     /// Path of the tested `shh` binary
     fn shh_bin() -> String {
         env::var("CARGO_BIN_EXE_shh").unwrap_or_else(|_| env!("CARGO_BIN_EXE_shh").to_owned())
+    }
+
+    /// Read the major and minor version of the running kernel
+    fn kernel_version() -> (u32, u32) {
+        let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+        let mut numbers = release.split('.').map(|n| n.parse().unwrap());
+        (numbers.next().unwrap(), numbers.next().unwrap())
     }
 
     fn shh_run_options(to_run: &[&str]) -> String {
@@ -90,7 +97,15 @@ mod tests {
 
     #[test]
     fn run_ls_proc() {
+        if kernel_version() >= (6, 15) {
+            eprintln!("Kernel with CAP_PERFMON access to other process memory, skipping");
+            return;
+        }
         assert_snapshot!(shh_run_options(&["busybox", "ls", "/proc/1/"]));
+    }
+
+    #[test]
+    fn run_read_cpuinfo() {
         assert_snapshot!(shh_run_options(&["cat", "/proc/cpuinfo"]));
     }
 
@@ -111,11 +126,19 @@ mod tests {
 
     #[test]
     fn run_systemctl() {
+        if kernel_version() >= (6, 15) {
+            eprintln!("Kernel with CAP_PERFMON access to other process memory, skipping");
+            return;
+        }
         assert_snapshot!(shh_run_options(&["systemctl", "--user"]));
     }
 
     #[test]
     fn run_ss() {
+        if kernel_version() >= (6, 15) {
+            eprintln!("Kernel with CAP_PERFMON access to other process memory, skipping");
+            return;
+        }
         assert_snapshot!(shh_run_options(&["ss", "-l"]));
     }
 

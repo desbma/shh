@@ -491,6 +491,19 @@ check(libc.shmctl(shmid, IPC_RMID, None))
         profile_and_run_with_opts(cmd, &shh_run_opts(user), user);
     }
 
+    /// Profile a command, and run it with the options generated for every `shh run` option set as a system and user
+    /// service, checking its output holds each expected text
+    fn profile_and_check_stdout(cmd: &[&str], expected: &[&str]) {
+        for user in [false, true] {
+            for sd_opts in generate_options(cmd, &shh_run_opts(user)) {
+                let mut assert = systemd_run(cmd, &sd_opts, user);
+                for text in expected {
+                    assert = assert.stdout(predicate::str::contains(*text));
+                }
+            }
+        }
+    }
+
     /// Profile a command, and run it with the options generated for each given `shh run` option set as a system or
     /// user service
     fn profile_and_run_with_opts(cmd: &[&str], shh_opts_sets: &[Vec<&'static str>], user: bool) {
@@ -1000,14 +1013,13 @@ check(libc.shmctl(shmid, IPC_RMID, None))
 
     #[test]
     fn systemd_run_ls_dev() {
-        let cmd = ["ls", "/dev/"];
-        for user in [false, true] {
-            for sd_opts in generate_options(&cmd, &shh_run_opts(user)) {
-                let asrt = systemd_run(&cmd, &sd_opts, user);
-                asrt.stdout(predicate::str::contains("char"))
-                    .stdout(predicate::str::contains("log"));
-            }
-        }
+        // An entry only the host's /dev holds
+        let marker = tempfile::Builder::new()
+            .prefix("shh-")
+            .tempdir_in("/dev")
+            .unwrap();
+        let name = marker.path().file_name().unwrap().to_str().unwrap();
+        profile_and_check_stdout(&["ls", "/dev/"], &["log", name]);
     }
 
     #[test]
@@ -1038,8 +1050,8 @@ check(libc.shmctl(shmid, IPC_RMID, None))
     fn systemd_run_dmesg() {
         let cmd = ["dmesg"];
         for sd_opts in generate_options(&cmd, &ALL_SHH_RUN_OPTS) {
-            let asrt = systemd_run(&cmd, &sd_opts, false);
-            asrt.stdout(predicate::str::is_match(KERNEL_LOG_REGEX).unwrap());
+            let assert = systemd_run(&cmd, &sd_opts, false);
+            assert.stdout(predicate::str::is_match(KERNEL_LOG_REGEX).unwrap());
         }
     }
 
@@ -1465,50 +1477,36 @@ else: raise AssertionError",
             .write_all("#!/usr/bin/env sh\necho 'from a script'".as_bytes())
             .unwrap();
         let script_path = script.into_temp_path();
-        let cmd = [script_path.to_str().unwrap()];
-        for user in [false, true] {
-            for sd_opts in generate_options(&cmd, &shh_run_opts(user)) {
-                let asrt = systemd_run(&cmd, &sd_opts, user);
-                asrt.stdout(predicate::str::contains("from a script"));
-            }
-        }
+        profile_and_check_stdout(&[script_path.to_str().unwrap()], &["from a script"]);
     }
 
     #[test]
     fn systemd_run_curl() {
-        let cmd = ["curl", "-k", "https://example.com"];
-        for user in [false, true] {
-            for sd_opts in generate_options(&cmd, &shh_run_opts(user)) {
-                let asrt = systemd_run(&cmd, &sd_opts, user);
-                asrt.stdout(predicate::str::contains("<html"));
-            }
+        let cmd = ["curl", "-k", "--max-time", "15", "https://example.com"];
+        let probe = Command::new(cmd[0]).args(&cmd[1..]).output().unwrap();
+        // Failures to resolve, connect or answer in time
+        if matches!(probe.status.code(), Some(6 | 7 | 28)) {
+            eprintln!("HTTPS unavailable, skipping");
+            return;
         }
+        probe.assert().success();
+        profile_and_check_stdout(&cmd, &["<html"]);
     }
 
     #[test]
     fn systemd_run_ping_4() {
-        let cmd = ["ping", "-c", "1", "-4", "127.0.0.1"];
-        for user in [false, true] {
-            for sd_opts in generate_options(&cmd, &shh_run_opts(user)) {
-                let asrt = systemd_run(&cmd, &sd_opts, user);
-                asrt.stdout(predicate::str::contains(
-                "127.0.0.1 ping statistics ---\n1 packets transmitted, 1 received, 0% packet loss",
-            ));
-            }
-        }
+        profile_and_check_stdout(
+            &["ping", "-c", "1", "-4", "127.0.0.1"],
+            &["127.0.0.1 ping statistics ---\n1 packets transmitted, 1 received, 0% packet loss"],
+        );
     }
 
     #[test]
     fn systemd_run_ping_6() {
-        let cmd = ["ping", "-c", "1", "-6", "::1"];
-        for user in [false, true] {
-            for sd_opts in generate_options(&cmd, &shh_run_opts(user)) {
-                let asrt = systemd_run(&cmd, &sd_opts, user);
-                asrt.stdout(predicate::str::contains(
-                    "::1 ping statistics ---\n1 packets transmitted, 1 received, 0% packet loss",
-                ));
-            }
-        }
+        profile_and_check_stdout(
+            &["ping", "-c", "1", "-6", "::1"],
+            &["::1 ping statistics ---\n1 packets transmitted, 1 received, 0% packet loss"],
+        );
     }
 
     fn del_netns(ns: &str) {
@@ -1534,13 +1532,7 @@ else: raise AssertionError",
         let code = format!(
             "import signal, subprocess; p = subprocess.Popen((\"sleep\", \"0.5s\")); p.send_signal(signal.SIG{sig}); p.wait(); print(f\"rc={{p.returncode}}\")",
         );
-        let cmd = ["python3", "-c", &code];
-        for user in [false, true] {
-            for sd_opts in generate_options(&cmd, &shh_run_opts(user)) {
-                let asrt = systemd_run(&cmd, &sd_opts, user);
-                asrt.stdout(predicate::str::contains(rc));
-            }
-        }
+        profile_and_check_stdout(&["python3", "-c", &code], &[rc]);
     }
 
     #[test]
