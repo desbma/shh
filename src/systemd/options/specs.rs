@@ -63,7 +63,8 @@ include!(concat!(env!("OUT_DIR"), "/address_families.rs"));
 
 /// Static registry of option specifications with their enable conditions
 ///
-/// Each specification is a type of its own, named after the systemd option it builds
+/// Each specification is a type of its own, named after the systemd option it builds. Options resolve in this order,
+/// the host paths one requires constraining those after it
 pub(crate) static OPTION_SPECS: &[&dyn OptionSpec] = &[
     &ProtectSystem,
     &ProtectHome,
@@ -136,24 +137,30 @@ impl OptionSpec for ProtectSystem {
         protect_system_full_nowrite.push(OptionValueEffect::ReadOnlyMount(MountedSubtree::base(
             ctx.mount_path(PROTECT_SYSTEM_FULL_PATH),
         )));
+        // Unlike those of the other paths, the entries of /usr and /etc fail the unit when their path is missing
+        let yes_required_paths = ctx.mount_path_walk("/usr");
+        let mut full_required_paths = yes_required_paths.clone();
+        full_required_paths.extend(ctx.mount_path_walk(PROTECT_SYSTEM_FULL_PATH));
         OptionDescription {
             name: "ProtectSystem",
             possible_values: vec![
                 OptionValueDescription {
                     value: OptionValue::Boolean(true),
-                    desc: OptionEffect::Simple(OptionValueEffect::Multiple(
-                        protect_system_yes_nowrite,
-                    )),
+                    desc: OptionEffect::Simple {
+                        effect: OptionValueEffect::Multiple(protect_system_yes_nowrite),
+                        required_paths: yes_required_paths,
+                    },
                 },
                 OptionValueDescription {
                     value: OptionValue::String("full".to_owned()),
-                    desc: OptionEffect::Simple(OptionValueEffect::Multiple(
-                        protect_system_full_nowrite,
-                    )),
+                    desc: OptionEffect::Simple {
+                        effect: OptionValueEffect::Multiple(protect_system_full_nowrite),
+                        required_paths: full_required_paths,
+                    },
                 },
                 OptionValueDescription {
                     value: OptionValue::String("strict".to_owned()),
-                    desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
+                    desc: OptionEffect::simple(OptionValueEffect::Multiple(vec![
                         // Kernel API file systems and home directories stay writable, each on its own mount
                         OptionValueEffect::ReadOnlyMount(MountedSubtree {
                             base: "/".into(),
@@ -192,7 +199,7 @@ impl OptionSpec for ProtectHome {
             possible_values: vec![
                 OptionValueDescription {
                     value: OptionValue::String("read-only".to_owned()),
-                    desc: OptionEffect::Simple(OptionValueEffect::Multiple(
+                    desc: OptionEffect::simple(OptionValueEffect::Multiple(
                         home_paths
                             .iter()
                             .map(|p| OptionValueEffect::ReadOnlyMount(MountedSubtree::base(p)))
@@ -204,7 +211,7 @@ impl OptionSpec for ProtectHome {
                 },
                 OptionValueDescription {
                     value: OptionValue::String("tmpfs".to_owned()),
-                    desc: OptionEffect::Simple(OptionValueEffect::Multiple(
+                    desc: OptionEffect::simple(OptionValueEffect::Multiple(
                         home_paths
                             .iter()
                             .map(|p| {
@@ -218,7 +225,7 @@ impl OptionSpec for ProtectHome {
                 },
                 OptionValueDescription {
                     value: OptionValue::Boolean(true),
-                    desc: OptionEffect::Simple(OptionValueEffect::Multiple(
+                    desc: OptionEffect::simple(OptionValueEffect::Multiple(
                         home_paths
                             .iter()
                             .map(|p| OptionValueEffect::HiddenMount(MountedSubtree::base(p)))
@@ -251,7 +258,7 @@ impl OptionSpec for PrivateTmp {
         // `true` binds one host directory for every command of the service
         let mut possible_values = vec![OptionValueDescription {
             value: OptionValue::Boolean(true),
-            desc: OptionEffect::Simple(OptionValueEffect::Multiple(
+            desc: OptionEffect::simple(OptionValueEffect::Multiple(
                 tmp_paths
                     .iter()
                     .map(|p| {
@@ -270,7 +277,7 @@ impl OptionSpec for PrivateTmp {
             // `disconnected` mounts a tmpfs for each command
             possible_values.push(OptionValueDescription {
                 value: OptionValue::String("disconnected".into()),
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(
+                desc: OptionEffect::simple(OptionValueEffect::Multiple(
                     tmp_paths
                         .iter()
                         .map(|p| OptionValueEffect::EmptyMount(EmptyPathDescription::base(p)))
@@ -648,7 +655,7 @@ impl OptionSpec for ReadOnlyPaths {
                     ListMode::BlackList,
                     PathMount::ReadOnly,
                 ),
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
+                desc: OptionEffect::simple(OptionValueEffect::Multiple(vec![
                     OptionValueEffect::ReadOnlyMount(MountedSubtree::base("/")),
                     OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
                 ])),
@@ -678,6 +685,8 @@ impl OptionUpdater for ReadOnlyPaths {
             ProgramAction::RequireSameMount(path1, path2) => common_ancestor(path1, path2)?,
             _ => return None,
         };
+        // An option value holds only UTF-8 paths
+        action_path.to_str()?;
         match cur_effect {
             OptionValueEffect::ReadOnlyMount(paths) if action_path != Path::new("/") => Some(
                 OptionValueEffect::ReadOnlyMount(paths.with_exception(action_path)),
@@ -703,10 +712,11 @@ impl OptionUpdater for ReadOnlyPaths {
                     },
                     OptionWithValue {
                         name: "ReadWritePaths",
+                        #[expect(clippy::unwrap_used)] // the updater only adds unicode exceptions
                         value: OptionValue::path_list(
                             drop_descendant_paths(exceptions)
                                 .iter()
-                                .filter_map(|p| p.to_str().map(ToOwned::to_owned))
+                                .map(|p| p.to_str().unwrap().to_owned())
                                 .collect(),
                             ListMode::WhiteList,
                             PathMount::Writable,
@@ -821,6 +831,8 @@ impl OptionUpdater for InaccessiblePaths {
         };
         let mut empty_paths = Self::to_empty_mount(cur_effect)?;
         let new_exception_path = action_path_exception(action_path);
+        // An option value holds only UTF-8 paths
+        new_exception_path.to_str()?;
         // An entry an earlier command created on its own empty base has no host entry to mount; only a writable
         // base holds such entries
         if !empty_paths.base_ro
@@ -859,14 +871,16 @@ impl OptionUpdater for InaccessiblePaths {
         Some(OptionValueEffect::EmptyMount(empty_paths))
     }
 
-    fn working_dir_effect(
+    fn kept_path_effect(
         &self,
         cur_effect: &OptionValueEffect,
-        working_dir: &Path,
+        path: &Path,
     ) -> Option<OptionValueEffect> {
+        // An option value holds only UTF-8 paths
+        path.to_str()?;
         let mut empty_paths = Self::to_empty_mount(cur_effect)?;
-        if working_dir != empty_paths.base {
-            empty_paths.exceptions_ro.push(working_dir.to_owned());
+        if path != empty_paths.base {
+            empty_paths.exceptions_ro.push(path.to_owned());
         }
         Some(OptionValueEffect::EmptyMount(empty_paths))
     }
@@ -900,9 +914,10 @@ impl OptionUpdater for InaccessiblePaths {
                     ("BindReadOnlyPaths", exceptions_ro, PathMount::ReadOnly),
                     ("BindPaths", exceptions_rw, PathMount::Writable),
                 ] {
+                    #[expect(clippy::unwrap_used)] // the updater only adds unicode exceptions
                     let values: Vec<_> = drop_descendant_paths(paths)
                         .into_iter()
-                        .filter_map(|p| p.to_str().map(ToOwned::to_owned))
+                        .map(|p| p.to_str().unwrap().to_owned())
                         .collect();
                     if !values.is_empty() {
                         new_opts.push(OptionWithValue {
@@ -950,7 +965,7 @@ impl OptionSpec for NoExecPaths {
                     ListMode::BlackList,
                     PathMount::Other,
                 ),
-                desc: OptionEffect::Simple(OptionValueEffect::Multiple(vec![
+                desc: OptionEffect::simple(OptionValueEffect::Multiple(vec![
                     OptionValueEffect::NoExecMount(MountedSubtree::base("/")),
                     OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
                 ])),
@@ -976,6 +991,8 @@ impl OptionUpdater for NoExecPaths {
             ProgramAction::RequireSameMount(path1, path2) => common_ancestor(path1, path2)?,
             _ => return None,
         };
+        // An option value holds only UTF-8 paths
+        action_path.to_str()?;
         match cur_effect {
             OptionValueEffect::NoExecMount(paths)
                 if iter::once("/")
@@ -1007,10 +1024,11 @@ impl OptionUpdater for NoExecPaths {
                     },
                     OptionWithValue {
                         name: "ExecPaths",
+                        #[expect(clippy::unwrap_used)] // the updater only adds unicode exceptions
                         value: OptionValue::path_list(
                             drop_descendant_paths(exceptions)
                                 .iter()
-                                .filter_map(|p| p.to_str().map(ToOwned::to_owned))
+                                .map(|p| p.to_str().unwrap().to_owned())
                                 .collect(),
                             ListMode::WhiteList,
                             PathMount::Other,
@@ -1245,7 +1263,7 @@ impl OptionSpec for IpAddressDeny {
             name: "IPAddressDeny",
             possible_values: vec![OptionValueDescription {
                 value: OptionValue::String("any".into()),
-                desc: OptionEffect::Simple(OptionValueEffect::DenyAction(
+                desc: OptionEffect::simple(OptionValueEffect::DenyAction(
                     DeniableAction::NetworkActivity(
                         NetworkDenial {
                             af: SetSpecifier::Some(vec![SocketFamily::Ipv4, SocketFamily::Ipv6]),

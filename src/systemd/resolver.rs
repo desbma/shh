@@ -1,6 +1,9 @@
 //! Resolver code that finds options compatible with program actions
 
-use std::{borrow::Cow, path::Path};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 use itertools::Itertools as _;
 
@@ -38,10 +41,13 @@ fn merge_options(
     options.append(&mut to_append);
 }
 
+/// Check how compatible an effect is with program actions, a working directory, and the host paths the options resolved
+/// before it require
 fn actions_compatible(
     eff: &OptionValueEffect,
     actions: &[ProgramAction],
     working_dir: &Path,
+    required_paths: &[&Path],
     updater: Option<&dyn OptionUpdater>,
 ) -> ActionOptionEffectCompatibility {
     let mut subeffs: Vec<Cow<'_, OptionValueEffect>> = eff.iter().map(Cow::Borrowed).collect();
@@ -68,7 +74,7 @@ fn actions_compatible(
             // Checked after the actions, which can add the exceptions keeping the working directory
             if !subeff.allows_working_dir(working_dir, actions) {
                 let Some(new_subeff) =
-                    updater.and_then(|updater| updater.working_dir_effect(subeff, working_dir))
+                    updater.and_then(|updater| updater.kept_path_effect(subeff, working_dir))
                 else {
                     log::debug!(
                         "Option effect {subeff:?} is incompatible with working directory {working_dir:?}"
@@ -77,6 +83,24 @@ fn actions_compatible(
                 };
                 log::debug!(
                     "Option effect {subeff:?} is incompatible with working directory {working_dir:?}, changing effect to {new_subeff:?}"
+                );
+                *subeff = Cow::Owned(new_subeff);
+                changed = true;
+            }
+            for path in required_paths {
+                if subeff.keeps_required_path(path) {
+                    continue;
+                }
+                let Some(new_subeff) =
+                    updater.and_then(|updater| updater.kept_path_effect(subeff, path))
+                else {
+                    log::debug!(
+                        "Option effect {subeff:?} is incompatible with required path {path:?}"
+                    );
+                    return ActionOptionEffectCompatibility::Incompatible;
+                };
+                log::debug!(
+                    "Option effect {subeff:?} is incompatible with required path {path:?}, changing effect to {new_subeff:?}"
                 );
                 *subeff = Cow::Owned(new_subeff);
                 changed = true;
@@ -108,13 +132,15 @@ fn resolve_list(
     effects: &[OptionValueEffect],
     actions: &[ProgramAction],
     working_dir: &Path,
+    required_paths: &[&Path],
     updater: Option<&dyn OptionUpdater>,
 ) -> Option<Vec<OptionWithValue<&'static str>>> {
     debug_assert_eq!(list.values.len(), effects.len());
     let mut changed_options = Vec::new();
     let mut enabled_list_vals = Vec::new();
     for (list_val, list_val_eff) in list.values.iter().zip(effects) {
-        let compatible = actions_compatible(list_val_eff, actions, working_dir, updater);
+        let compatible =
+            actions_compatible(list_val_eff, actions, working_dir, required_paths, updater);
         let enable_opt_val = match list.mode {
             ListMode::WhiteList => {
                 matches!(compatible, ActionOptionEffectCompatibility::Incompatible)
@@ -157,12 +183,23 @@ pub(crate) fn resolve(
     hardening_opts: &HardeningOptions,
 ) -> Vec<OptionWithValue<&'static str>> {
     let mut resolved_opts = Vec::new();
+    // Host paths the effects of the values resolved so far require
+    let mut required_paths = Vec::new();
     for opt in opts {
         // Try candidate values from most to least restrictive
         for opt_value_desc in opt.possible_values.iter().rev() {
             match &opt_value_desc.desc {
-                OptionEffect::Simple(effect) => {
-                    match actions_compatible(effect, actions, working_dir, opt.updater) {
+                OptionEffect::Simple {
+                    effect,
+                    required_paths: value_required_paths,
+                } => {
+                    match actions_compatible(
+                        effect,
+                        actions,
+                        working_dir,
+                        &required_paths,
+                        opt.updater,
+                    ) {
                         ActionOptionEffectCompatibility::Compatible => {
                             resolved_opts.push(OptionWithValue {
                                 name: opt.name,
@@ -174,14 +211,21 @@ pub(crate) fn resolve(
                         }
                         ActionOptionEffectCompatibility::Incompatible => continue,
                     }
+                    required_paths.extend(value_required_paths.iter().map(PathBuf::as_path));
                 }
                 OptionEffect::Cumulative(effects) => {
                     let OptionValue::List(list) = &opt_value_desc.value else {
                         unreachable!()
                     };
-                    let Some(options) =
-                        resolve_list(opt.name, list, effects, actions, working_dir, opt.updater)
-                    else {
+                    let Some(options) = resolve_list(
+                        opt.name,
+                        list,
+                        effects,
+                        actions,
+                        working_dir,
+                        &required_paths,
+                        opt.updater,
+                    ) else {
                         continue;
                     };
                     resolved_opts.extend(options);
@@ -729,6 +773,221 @@ mod tests {
                 .map(ToString::to_string);
             assert_eq!(candidate.as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn resolve_required_paths_below_empty_mount() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in [
+            "var/config",
+            "var/system/bin",
+            "var/lib",
+            "var/firmware",
+            "opt",
+        ] {
+            fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        // Unlike those of /usr and /etc, the entry of /efi tolerates a missing path
+        for (target, link) in [
+            ("/var/config", "etc"),
+            ("var/system", "usr"),
+            ("/var/firmware", "efi"),
+        ] {
+            unix::fs::symlink(target, root.path().join(link)).unwrap();
+        }
+        let (opts, hardening_opts) = test_options_within(
+            root.path(),
+            &SystemdVersion::new(254, 0),
+            &["ProtectSystem", "InaccessiblePaths"],
+            HardeningOptions::strict(),
+        );
+        for (actions, expected) in [
+            (
+                vec![
+                    ProgramAction::Read("/var/config/hostname".into()),
+                    ProgramAction::Create("/var/lib/f".into()),
+                ],
+                vec![
+                    "ProtectSystem=full",
+                    "InaccessiblePaths=-/opt",
+                    "TemporaryFileSystem=/var:ro",
+                    "BindReadOnlyPaths=-/var/config -/var/system",
+                    "BindPaths=-/var/lib",
+                    "PrivateMounts=true",
+                ],
+            ),
+            (
+                vec![
+                    ProgramAction::Write("/var/config/hostname".into()),
+                    ProgramAction::Read("/var/lib/f".into()),
+                ],
+                vec![
+                    "ProtectSystem=true",
+                    "InaccessiblePaths=-/opt",
+                    "TemporaryFileSystem=/var:ro",
+                    "BindReadOnlyPaths=-/var/lib/f -/var/system",
+                    "BindPaths=-/var/config/hostname",
+                    "PrivateMounts=true",
+                ],
+            ),
+            (
+                vec![
+                    ProgramAction::Write("/var/system/bin/x".into()),
+                    ProgramAction::Read("/var/lib/f".into()),
+                ],
+                vec![
+                    "InaccessiblePaths=-/opt",
+                    "TemporaryFileSystem=/var:ro",
+                    "BindReadOnlyPaths=-/var/lib/f",
+                    "BindPaths=-/var/system/bin/x",
+                    "PrivateMounts=true",
+                ],
+            ),
+            (
+                vec![ProgramAction::Read("/var/lib/f".into())],
+                vec![
+                    "ProtectSystem=strict",
+                    "InaccessiblePaths=-/opt",
+                    "TemporaryFileSystem=/var:ro",
+                    "BindReadOnlyPaths=-/var/lib/f",
+                    "PrivateMounts=true",
+                ],
+            ),
+            (
+                vec![ProgramAction::Create("/opt/f".into())],
+                vec!["ProtectSystem=full", "InaccessiblePaths=-/var"],
+            ),
+        ] {
+            assert_eq!(
+                resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_required_paths_symlink_chain() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["var/config", "var/lib", "opt/b/usr", "srv"] {
+            fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        for (target, link) in [
+            ("/opt/link", "etc"),
+            ("/var/config", "opt/link"),
+            ("/srv/a/usr", "usr"),
+            ("../opt/b", "srv/a"),
+        ] {
+            unix::fs::symlink(target, root.path().join(link)).unwrap();
+        }
+        let (opts, hardening_opts) = test_options_within(
+            root.path(),
+            &SystemdVersion::new(254, 0),
+            &["ProtectSystem", "InaccessiblePaths"],
+            HardeningOptions::strict(),
+        );
+        for (actions, expected) in [
+            (
+                vec![
+                    ProgramAction::Read("/opt/f".into()),
+                    ProgramAction::Create("/var/lib/f".into()),
+                ],
+                vec![
+                    "ProtectSystem=full",
+                    "InaccessiblePaths=-/srv",
+                    "TemporaryFileSystem=/opt:ro /var:ro",
+                    "BindReadOnlyPaths=-/opt/b/usr -/opt/f -/opt/link -/var/config",
+                    "PrivateMounts=true",
+                    "BindPaths=-/var/lib",
+                ],
+            ),
+            (
+                vec![
+                    ProgramAction::Read("/srv/f".into()),
+                    ProgramAction::Create("/var/lib/f".into()),
+                ],
+                vec![
+                    "ProtectSystem=full",
+                    "InaccessiblePaths=-/opt",
+                    "TemporaryFileSystem=/srv:ro /var:ro",
+                    "BindReadOnlyPaths=-/srv/a -/srv/f -/var/config",
+                    "PrivateMounts=true",
+                    "BindPaths=-/var/lib",
+                ],
+            ),
+        ] {
+            assert_eq!(
+                resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_required_path_below_fixed_empty_mount() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["home/config", "var"] {
+            fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        unix::fs::symlink("/home/config", root.path().join("etc")).unwrap();
+        let (opts, hardening_opts) = test_options_within(
+            root.path(),
+            &SystemdVersion::new(254, 0),
+            &["ProtectSystem", "ProtectHome"],
+            HardeningOptions::standard(),
+        );
+        // Without the entry of ProtectSystem=full on /home/config, an empty /home keeps the working directory
+        assert_eq!(
+            resolve_strings(&opts, &[], Path::new("/home"), &hardening_opts),
+            ["ProtectSystem=strict", "ProtectHome=tmpfs"]
+        );
+        let actions = [ProgramAction::Create("/var/f".into())];
+        assert_eq!(
+            resolve_strings(&opts, &actions, Path::new("/home"), &hardening_opts),
+            ["ProtectSystem=full", "ProtectHome=read-only"]
+        );
+        // The effects a user manager rebuilds keep their required paths
+        let opts = build_options(&OptionContext {
+            systemd_version: &SystemdVersion::new(254, 0),
+            kernel_version: &KernelVersion::new(6, 4, 0),
+            sysctl_state: &sysctl::State::all(),
+            instance_kind: &systemd::InstanceKind::User,
+            privileges: &ProcessPrivileges {
+                root: false,
+                no_new_privs: false,
+            },
+            root: root.path(),
+            hardening_opts: &hardening_opts,
+        });
+        assert_eq!(
+            resolve_strings(&opts, &actions, Path::new("/home"), &hardening_opts),
+            ["ProtectSystem=full", "ProtectHome=read-only"]
+        );
+    }
+
+    #[test]
+    fn resolve_required_path_not_utf8() {
+        let root = tempfile::tempdir().unwrap();
+        let target = Path::new(OsStr::from_bytes(b"/var/config-\xff"));
+        for dir in [
+            target.strip_prefix("/").unwrap(),
+            Path::new("var/lib"),
+            Path::new("opt"),
+        ] {
+            fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        unix::fs::symlink(target, root.path().join("etc")).unwrap();
+        let (opts, hardening_opts) = test_options_within(
+            root.path(),
+            &SystemdVersion::new(254, 0),
+            &["ProtectSystem", "InaccessiblePaths"],
+            HardeningOptions::strict(),
+        );
+        // No option value can bind the target of /etc, which leaves /var visible
+        let actions = [ProgramAction::Create("/var/lib/f".into())];
+        assert_eq!(
+            resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+            ["ProtectSystem=full", "InaccessiblePaths=-/opt"]
+        );
     }
 
     #[test]
@@ -1644,6 +1903,27 @@ mod tests {
             HardeningOptions::strict(),
         );
         assert!(resolve(&opts, &[], Path::new("/"), &hardening_opts).is_empty());
+    }
+
+    #[test]
+    fn resolve_exceptions_not_utf8() {
+        // No option value can hold an exception for the path, which leaves the value needing one out
+        let path = Path::new(OsStr::from_bytes(b"/var/\xff"));
+        for (name, action, expected) in [
+            ("ReadOnlyPaths", ProgramAction::Write(path.into()), vec![]),
+            ("NoExecPaths", ProgramAction::Exec(path.into()), vec![]),
+            (
+                "InaccessiblePaths",
+                ProgramAction::Read(path.into()),
+                vec!["InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr"],
+            ),
+        ] {
+            let (opts, hardening_opts) = test_options_strict(&[name]);
+            assert_eq!(
+                resolve_strings(&opts, &[action], Path::new("/"), &hardening_opts),
+                expected
+            );
+        }
     }
 
     #[test]

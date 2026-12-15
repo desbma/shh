@@ -52,11 +52,11 @@ pub(crate) trait OptionUpdater: fmt::Debug {
         prev_actions: &[ProgramAction],
     ) -> Option<OptionValueEffect>;
 
-    /// Widen a single effect into one letting a command start in a working directory, or return `None` if impossible
-    fn working_dir_effect(
+    /// Widen a single effect into one keeping a host path visible, or return `None` if impossible
+    fn kept_path_effect(
         &self,
         _cur_effect: &OptionValueEffect,
-        _working_dir: &Path,
+        _path: &Path,
     ) -> Option<OptionValueEffect> {
         None
     }
@@ -87,7 +87,7 @@ impl OptionDescription {
             name,
             possible_values: vec![OptionValueDescription {
                 value,
-                desc: OptionEffect::Simple(effect),
+                desc: OptionEffect::simple(effect),
             }],
             updater: None,
         }
@@ -238,12 +238,26 @@ pub(crate) struct OptionValueDescription {
 
 /// The effects a systemd option has if enabled
 #[derive(Debug, Clone)]
-#[expect(clippy::arbitrary_source_item_ordering)]
+#[expect(clippy::arbitrary_source_item_ordering, clippy::large_enum_variant)]
 pub(crate) enum OptionEffect {
     /// Option has several mutually exclusive possible values
-    Simple(OptionValueEffect),
+    Simple {
+        effect: OptionValueEffect,
+        /// Host paths the service manager fails to start the unit without
+        required_paths: Vec<PathBuf>,
+    },
     /// Option has several possible values, that can be combined to stack effects
     Cumulative(Vec<OptionValueEffect>),
+}
+
+impl OptionEffect {
+    /// Describe a value of a mutually exclusive option requiring no host path
+    pub(crate) fn simple(effect: OptionValueEffect) -> Self {
+        Self::Simple {
+            effect,
+            required_paths: vec![],
+        }
+    }
 }
 
 /// Base path a mount effect applies to, and the subtrees it skips
@@ -727,6 +741,17 @@ impl OptionValueEffect {
         }
     }
 
+    /// Check if a single (non-`Multiple`) effect keeps a host path visible to the service manager
+    pub(crate) fn keeps_required_path(&self, path: &Path) -> bool {
+        match self {
+            // The service manager mounts an exception below the path after the entry requiring it
+            OptionValueEffect::EmptyMount(empty_paths) => {
+                empty_paths.base == path || !empty_paths.covers_for_read(path)
+            }
+            _ => true,
+        }
+    }
+
     /// Get an iterator over effects
     pub(crate) fn iter(&self) -> slice::Iter<'_, Self> {
         match self {
@@ -932,15 +957,27 @@ impl OptionContext<'_> {
 
     /// Resolve the symlinks of an absolute path an option mounts
     fn mount_path(&self, path: &str) -> PathBuf {
+        #[expect(clippy::unwrap_used)] // the walk ends with the resolved path
+        self.mount_path_walk(path).pop().unwrap()
+    }
+
+    /// List the paths the resolution of an absolute path an option mounts goes through, ending with the resolved path
+    #[expect(clippy::unwrap_used)] // the walk stays below its root
+    fn mount_path_walk(&self, path: &str) -> Vec<PathBuf> {
         let mut resolved = self.root.join(path.trim_start_matches('/'));
         let walk = PathWalk {
             start: self.root,
             root: self.root,
             same_mount: false,
         };
-        traverse_path_within(&mut resolved, &walk, None, true, &mut Vec::new());
-        #[expect(clippy::unwrap_used)] // the walk stays below its root
-        Path::new("/").join(resolved.strip_prefix(self.root).unwrap())
+        let mut actions = Vec::new();
+        traverse_path_within(&mut resolved, &walk, None, true, &mut actions);
+        actions
+            .iter()
+            .filter_map(ProgramAction::accessed_path)
+            .chain(iter::once(resolved.as_path()))
+            .map(|p| Path::new("/").join(p.strip_prefix(self.root).unwrap()))
+            .collect()
     }
 }
 
@@ -1045,9 +1082,13 @@ pub(crate) fn build_options(ctx: &OptionContext<'_>) -> Vec<OptionDescription> {
                     .into_iter()
                     .map(|value| OptionValueDescription {
                         desc: match value.desc {
-                            OptionEffect::Simple(effect) => {
-                                OptionEffect::Simple(deny_actions(effect, &denied))
-                            }
+                            OptionEffect::Simple {
+                                effect,
+                                required_paths,
+                            } => OptionEffect::Simple {
+                                effect: deny_actions(effect, &denied),
+                                required_paths,
+                            },
                             OptionEffect::Cumulative(effects) => OptionEffect::Cumulative(
                                 effects
                                     .into_iter()
