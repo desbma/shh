@@ -1889,40 +1889,166 @@ mod tests {
     }
 
     #[test]
-    fn resolve_inaccessible_paths_root_entry_not_utf8() {
-        let _ = simple_logger::SimpleLogger::new().init();
+    fn resolve_path_values_unit_file_syntax() {
+        // Exceptions holding characters of the unit file syntax are escaped
+        let paths = ["/var/a b", "/var/c:d", "/var/e\\f", "/var/g%h", "/var/i "];
+        for (name, action, expected) in [
+            (
+                "ReadOnlyPaths",
+                ProgramAction::Write as fn(PathBuf) -> ProgramAction,
+                vec![
+                    "ReadOnlyPaths=-/",
+                    r#"ReadWritePaths="-/var/a b" "-/var/c\:d" "-/var/e\\f" -/var/g%%h "-/var/i ""#,
+                    "PrivateMounts=true",
+                ],
+            ),
+            (
+                "NoExecPaths",
+                ProgramAction::Exec,
+                vec![
+                    "NoExecPaths=-/",
+                    r#"ExecPaths="-/var/a b" "-/var/c\:d" "-/var/e\\f" -/var/g%%h "-/var/i ""#,
+                    "PrivateMounts=true",
+                ],
+            ),
+            (
+                "InaccessiblePaths",
+                ProgramAction::Read,
+                vec![
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
+                    "TemporaryFileSystem=/var:ro",
+                    r#"BindReadOnlyPaths="-/var/a b" "-/var/c\:d" "-/var/e\\f" -/var/g%%h "-/var/i ""#,
+                    "PrivateMounts=true",
+                ],
+            ),
+        ] {
+            let (opts, hardening_opts) = test_options_strict(&[name]);
+            let actions: Vec<_> = paths.iter().map(|p| action(p.into())).collect();
+            assert_eq!(
+                resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+                expected
+            );
+        }
+    }
 
-        // An entry of the root whose name is not UTF-8 leaves no value
+    #[test]
+    fn resolve_exceptions_refused() {
+        // An exception for a path with characters unsupported in option values leaves the value needing one out
+        for path in [
+            OsStr::from_bytes(b"/var/\xff"),
+            OsStr::new("/var/a\nb"),
+            OsStr::new("/var/a\tb"),
+            OsStr::new("/var/a'b"),
+            OsStr::new("/var/a\"b"),
+        ] {
+            for (name, action, expected) in [
+                ("ReadOnlyPaths", ProgramAction::Write(path.into()), vec![]),
+                ("NoExecPaths", ProgramAction::Exec(path.into()), vec![]),
+                (
+                    "InaccessiblePaths",
+                    ProgramAction::Read(path.into()),
+                    vec!["InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr"],
+                ),
+            ] {
+                let (opts, hardening_opts) = test_options_strict(&[name]);
+                assert_eq!(
+                    resolve_strings(&opts, &[action], Path::new("/"), &hardening_opts),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_create_unsupported_filename() {
+        // Creating a file whose name holds unsupported characters needs an exception for its directory only, quoted
+        // with `%` doubled
+        let action = ProgramAction::Create("/var/a %n/f'".into());
+        for (name, expected) in [
+            (
+                "ReadOnlyPaths",
+                vec![
+                    "ReadOnlyPaths=-/",
+                    r#"ReadWritePaths="-/var/a %%n""#,
+                    "PrivateMounts=true",
+                ],
+            ),
+            (
+                "InaccessiblePaths",
+                vec![
+                    "InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr",
+                    "TemporaryFileSystem=/var:ro",
+                    r#"BindPaths="-/var/a %%n""#,
+                    "PrivateMounts=true",
+                ],
+            ),
+        ] {
+            let (opts, hardening_opts) = test_options_strict(&[name]);
+            assert_eq!(
+                resolve_strings(
+                    &opts,
+                    slice::from_ref(&action),
+                    Path::new("/"),
+                    &hardening_opts
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_inaccessible_paths_root_entry_unit_file_syntax() {
+        // A root entry is hidden under any name supported in option values, and gets an empty mount unless its
+        // name holds `:` or `\`
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join("usr")).unwrap();
-        fs::write(root.path().join(OsStr::from_bytes(b"\xff")), []).unwrap();
+        for name in ["a b", "c:d", "e\\f", "usr"] {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
         let (opts, hardening_opts) = test_options_within(
             root.path(),
             &SystemdVersion::new(254, 0),
             &["InaccessiblePaths"],
             HardeningOptions::strict(),
         );
-        assert!(resolve(&opts, &[], Path::new("/"), &hardening_opts).is_empty());
+        assert_eq!(
+            resolve_strings(&opts, &[], Path::new("/"), &hardening_opts),
+            [r#"InaccessiblePaths="-/a b" "-/c\:d" "-/e\\f" -/usr"#]
+        );
+        let actions: Vec<_> = ["/a b/f", "/c:d/f", "/e\\f/f"]
+            .into_iter()
+            .map(|p| ProgramAction::Read(p.into()))
+            .collect();
+        assert_eq!(
+            resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+            [
+                "InaccessiblePaths=-/usr",
+                r#"TemporaryFileSystem="/a b:ro""#,
+                r#"BindReadOnlyPaths="-/a b/f""#,
+                "PrivateMounts=true",
+            ]
+        );
     }
 
     #[test]
-    fn resolve_exceptions_not_utf8() {
-        // No option value can hold an exception for the path, which leaves the value needing one out
-        let path = Path::new(OsStr::from_bytes(b"/var/\xff"));
-        for (name, action, expected) in [
-            ("ReadOnlyPaths", ProgramAction::Write(path.into()), vec![]),
-            ("NoExecPaths", ProgramAction::Exec(path.into()), vec![]),
-            (
-                "InaccessiblePaths",
-                ProgramAction::Read(path.into()),
-                vec!["InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr"],
-            ),
+    fn resolve_inaccessible_paths_root_entry_refused() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        // An entry of the root whose name holds characters unsupported in option values leaves no value
+        for name in [
+            OsStr::from_bytes(b"\xff"),
+            OsStr::new("a\nb"),
+            OsStr::new("a'b"),
         ] {
-            let (opts, hardening_opts) = test_options_strict(&[name]);
-            assert_eq!(
-                resolve_strings(&opts, &[action], Path::new("/"), &hardening_opts),
-                expected
+            let root = tempfile::tempdir().unwrap();
+            fs::create_dir(root.path().join("usr")).unwrap();
+            fs::create_dir(root.path().join(name)).unwrap();
+            let (opts, hardening_opts) = test_options_within(
+                root.path(),
+                &SystemdVersion::new(254, 0),
+                &["InaccessiblePaths"],
+                HardeningOptions::strict(),
             );
+            assert!(resolve(&opts, &[], Path::new("/"), &hardening_opts).is_empty());
         }
     }
 
@@ -1999,6 +2125,11 @@ mod tests {
                     "BindPaths=-/var/lib/app/data",
                     "PrivateMounts=true",
                 ],
+            ),
+            (
+                &["/var/a'b", "/var/a\nb", "/var/a\u{85}b"],
+                vec![],
+                &["InaccessiblePaths=-/dev -/etc -/opt -/tmp -/usr"],
             ),
         ] {
             for dir in dirs {

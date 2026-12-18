@@ -26,8 +26,8 @@ use crate::{
             OptionValueDescription, OptionValueEffect, OptionWithValue, PROTECT_HOME_PATHS,
             PROTECT_SYSTEM_FULL_PATH, PROTECT_SYSTEM_PATHS, PathDescription, PathMount,
             SYSCALL_CLASSES, SetSpecifier, action_path_exception, common_ancestor,
-            creates_entry_holding_exception, deny_actions, path_merge::drop_descendant_paths,
-            protect_read_only_paths,
+            creates_entry_holding_exception, deny_actions, option_value_text,
+            path_merge::drop_descendant_paths, protect_read_only_paths,
         },
     },
 };
@@ -685,8 +685,8 @@ impl OptionUpdater for ReadOnlyPaths {
             ProgramAction::RequireSameMount(path1, path2) => common_ancestor(path1, path2)?,
             _ => return None,
         };
-        // An option value holds only UTF-8 paths
-        action_path.to_str()?;
+        // Refuse a path with characters unsupported in option values
+        option_value_text(&action_path)?;
         match cur_effect {
             OptionValueEffect::ReadOnlyMount(paths) if action_path != Path::new("/") => Some(
                 OptionValueEffect::ReadOnlyMount(paths.with_exception(action_path)),
@@ -748,6 +748,10 @@ impl InaccessiblePaths {
                 // This will be reached only when first transforming an initial InaccessiblePaths option (HiddenMount) into
                 // less restrictive EmptyMount + exceptions
                 assert!(exceptions.is_empty());
+                // systemd 257 and 262 fail to start a unit whose TemporaryFileSystem path holds ':' or '\'
+                if base.to_string_lossy().contains([':', '\\']) {
+                    return None;
+                }
                 Some(EmptyPathDescription::base_ro(base))
             }
             OptionValueEffect::EmptyMount(empty_paths) => Some(empty_paths.to_owned()),
@@ -831,8 +835,8 @@ impl OptionUpdater for InaccessiblePaths {
         };
         let mut empty_paths = Self::to_empty_mount(cur_effect)?;
         let new_exception_path = action_path_exception(action_path);
-        // An option value holds only UTF-8 paths
-        new_exception_path.to_str()?;
+        // Refuse a path with characters unsupported in option values
+        option_value_text(&new_exception_path)?;
         // An entry an earlier command created on its own empty base has no host entry to mount; only a writable
         // base holds such entries
         if !empty_paths.base_ro
@@ -876,8 +880,8 @@ impl OptionUpdater for InaccessiblePaths {
         cur_effect: &OptionValueEffect,
         path: &Path,
     ) -> Option<OptionValueEffect> {
-        // An option value holds only UTF-8 paths
-        path.to_str()?;
+        // Refuse a path with characters unsupported in option values
+        option_value_text(path)?;
         let mut empty_paths = Self::to_empty_mount(cur_effect)?;
         if path != empty_paths.base {
             empty_paths.exceptions_ro.push(path.to_owned());
@@ -991,8 +995,8 @@ impl OptionUpdater for NoExecPaths {
             ProgramAction::RequireSameMount(path1, path2) => common_ancestor(path1, path2)?,
             _ => return None,
         };
-        // An option value holds only UTF-8 paths
-        action_path.to_str()?;
+        // Refuse a path with characters unsupported in option values
+        option_value_text(&action_path)?;
         match cur_effect {
             OptionValueEffect::NoExecMount(paths)
                 if iter::once("/")
@@ -1707,9 +1711,9 @@ fn root_entries(root: &Path) -> anyhow::Result<Vec<String>> {
             continue;
         }
         paths.push(
-            path.into_os_string()
-                .into_string()
-                .map_err(|p| anyhow::anyhow!("Non UTF-8 path {p:?}"))?,
+            option_value_text(&path)
+                .with_context(|| format!("Unsupported characters in path {path:?}"))?
+                .to_owned(),
         );
     }
     paths.sort_unstable();

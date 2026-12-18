@@ -402,11 +402,12 @@ check(libc.shmctl(shmid, IPC_RMID, None))
             // Some options are supported in systemd unit files but not by systemd-run, work around that
             let sd_opt = match sd_opt.as_str() {
                 // https://github.com/systemd/systemd/issues/36222#issuecomment-2623967515
-                "PrivateTmp=disconnected" => "PrivateTmpEx=disconnected",
-                "RestrictAddressFamilies=none" => "RestrictAddressFamilies=",
-                s => s,
+                "PrivateTmp=disconnected" => "PrivateTmpEx=disconnected".to_owned(),
+                "RestrictAddressFamilies=none" => "RestrictAddressFamilies=".to_owned(),
+                // systemd-run expands no specifier
+                s => s.replace("%%", "%"),
             };
-            sd_cmd.args(["-p", sd_opt]);
+            sd_cmd.args(["-p", &sd_opt]);
         }
         sd_cmd.args(["-p", "Environment=LANG=C", "--"]).args(cmd);
         eprintln!(
@@ -2777,6 +2778,40 @@ else:
         // ProtectSystem=full
         let dir = tempfile::tempdir_in("/var/lib").unwrap();
         profile_and_run(&path_syscall_cmd("list-usr-mkdir", dir.path()), false);
+    }
+
+    #[test]
+    fn systemd_run_path_syntax_characters() {
+        // Read and execute files in directories named with characters of the unit file syntax, and create a file in a
+        // directory below each, then do so with characters unsupported in option values
+        for names in [
+            &["a:b", "s p", "t ", "b\\s", "x\\x2dy", "p%n"][..],
+            &["q'x", "d\"q", "t\tb", "n\nl"],
+        ] {
+            let dir = tempfile::tempdir_in("/var/lib").unwrap();
+            let dirs: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let path = dir.path().join(name);
+                    fs::create_dir_all(path.join("w")).unwrap();
+                    fs::write(path.join("f"), []).unwrap();
+                    fs::write(path.join("x"), "#!/bin/sh\n").unwrap();
+                    fs::set_permissions(path.join("x"), Permissions::from_mode(0o755)).unwrap();
+                    path.into_os_string().into_string().unwrap()
+                })
+                .collect();
+            let script =
+                r#"for d in "$@"; do cat "$d/f" && "$d/x" && touch "$d/w/g" || exit 1; done"#;
+            let cmd: Vec<_> = ["sh", "-c", script, "sh"]
+                .into_iter()
+                .chain(dirs.iter().map(String::as_str))
+                .collect();
+            profile_and_run_with_cleanup(&cmd, &shh_run_opts_no_exec_paths(), || {
+                for path in &dirs {
+                    fs::remove_file(Path::new(path).join("w/g")).unwrap();
+                }
+            });
+        }
     }
 
     #[test]

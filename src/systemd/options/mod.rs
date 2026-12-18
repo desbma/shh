@@ -883,6 +883,7 @@ impl<T: fmt::Display> fmt::Display for OptionWithValue<T> {
                     elem_prefix,
                     elem_suffix,
                     repeat_option,
+                    paths,
                     ..
                 } = &**list;
                 if values.is_empty() {
@@ -901,8 +902,13 @@ impl<T: fmt::Display> fmt::Display for OptionWithValue<T> {
                     };
                     let rendered = values
                         .iter()
-                        .map(|v| format!("{elem_prefix}{v}{elem_suffix}"))
-                        .collect::<Vec<_>>()
+                        .map(|v| {
+                            if paths.is_some() {
+                                path_entry(elem_prefix, v, elem_suffix)
+                            } else {
+                                format!("{elem_prefix}{v}{elem_suffix}")
+                            }
+                        })
                         .join(&separator);
                     write!(f, "{prefix}{rendered}")
                 }
@@ -1018,6 +1024,23 @@ fn common_ancestor(a: &Path, b: &Path) -> Option<PathBuf> {
     a.ancestors()
         .find(|p| b.starts_with(p))
         .map(Path::to_path_buf)
+}
+
+/// Get a path as option value text, or `None` if it holds characters unsupported there
+fn option_value_text(path: &Path) -> Option<&str> {
+    path.to_str()
+        .filter(|s| !s.contains(|c: char| c.is_control() || c == '\'' || c == '"'))
+}
+
+/// Format an entry of a path list in unit file syntax
+fn path_entry(prefix: &str, path: &str, suffix: &str) -> String {
+    let path = path.replace('%', "%%");
+    if path.contains([' ', ':', '\\']) {
+        let path = path.replace('\\', r"\\").replace(':', r"\:");
+        format!("\"{prefix}{path}{suffix}\"")
+    } else {
+        format!("{prefix}{path}{suffix}")
+    }
 }
 
 fn action_path_exception(action_path: PathBuf) -> PathBuf {
