@@ -991,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_private_network_host_mount_namespace() {
+    fn resolve_private_network() {
         let _ = simple_logger::SimpleLogger::new().init();
 
         let (opts, hardening_opts) = test_options_strict(&["PrivateNetwork"]);
@@ -1003,8 +1003,12 @@ mod tests {
             resolve(&opts, &[], Path::new("/"), &hardening_opts),
             expected
         );
-        let actions = [ProgramAction::HostMountNamespace];
-        assert!(resolve(&opts, &actions, Path::new("/"), &hardening_opts).is_empty());
+        for action in [
+            ProgramAction::HostMountNamespace,
+            ProgramAction::AccessNetworkNamespaceEntry,
+        ] {
+            assert!(resolve(&opts, &[action], Path::new("/"), &hardening_opts).is_empty());
+        }
     }
 
     #[test]

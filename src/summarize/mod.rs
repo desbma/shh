@@ -10,7 +10,9 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
     mem,
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use anyhow::Context as _;
@@ -145,16 +147,21 @@ impl HeldItems {
                     .with_context(|| format!("Failed to summarize syscall {syscall:?}"))?;
                 // An access at or below an entry of a kernel object the program may create shares the mount of the
                 // directory listing the objects
-                let same_mounts: Vec<_> = actions
+                let mut paths = actions
                     .iter()
                     .skip(first_new)
-                    .filter_map(|action| {
-                        let path = action.accessed_path()?;
+                    .filter_map(ProgramAction::accessed_path);
+                let same_mounts: Vec<_> = paths
+                    .clone()
+                    .filter_map(|path| {
                         let dir = kernel_object_dir(path, &root)?;
                         Some(ProgramAction::RequireSameMount(path.to_owned(), dir))
                     })
                     .collect();
+                let accessed_entry = paths.any(|path| is_network_namespace_entry(path, &root));
                 actions.extend(same_mounts);
+                actions
+                    .extend(accessed_entry.then_some(ProgramAction::AccessNetworkNamespaceEntry));
                 if let Some(pid) = state.spawned.take() {
                     let items: Vec<_> = self.items.extract_if(.., |i| i.pid() == pid).collect();
                     for i in items {
@@ -234,6 +241,25 @@ fn kernel_object_dir(path: &Path, root: &Path) -> Option<PathBuf> {
                 .find(|dir| entry(dir).is_some())?
         };
         Some(root.join(dir))
+    })
+}
+
+/// Tell whether a path is strictly below a directory of the objects of a network namespace, in the pseudo file systems
+/// below a root or the host's
+fn is_network_namespace_entry(path: &Path, root: &Path) -> bool {
+    /// Paths strictly below the directories of the objects of a network namespace, relative to a root
+    #[expect(clippy::unwrap_used)]
+    static ENTRY_REGEX_BYTES: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new(concat!(
+            r"(?s-u)^(?:proc/(?:sys/net|[0-9]+/(?:task/[0-9]+/)?net)",
+            r"|sys/(?:class|devices(?:/.+)?)/(?:net|ieee80211|infiniband|macvtap|ipvtap)",
+            r"|sys/kernel/sunrpc/[^/]+|sys/fs/nfs)/.",
+        ))
+        .unwrap()
+    });
+    [root, Path::new("/")].into_iter().any(|root| {
+        path.strip_prefix(root)
+            .is_ok_and(|path| ENTRY_REGEX_BYTES.is_match(path.as_os_str().as_bytes()))
     })
 }
 
@@ -365,7 +391,7 @@ pub(crate) fn program_state() -> ProgramState {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt as _, path::Path};
+    use std::{ffi::OsStr, fs, path::Path};
 
     use super::*;
     use crate::summarize::handlers::tests::{
@@ -593,6 +619,7 @@ mod tests {
             [
                 ProgramAction::Write(entry.clone()),
                 ProgramAction::RequireSameMount(entry, "/proc/sys/net".into()),
+                ProgramAction::AccessNetworkNamespaceEntry,
                 ProgramAction::Read("/proc/sys/net".into()),
                 ProgramAction::Read("/proc/sys/network".into()),
             ]
@@ -611,6 +638,7 @@ mod tests {
                 ProgramAction::Read("/jail".into()),
                 ProgramAction::Write(entry.clone()),
                 ProgramAction::RequireSameMount(entry, "/jail/proc/sys/net".into()),
+                ProgramAction::AccessNetworkNamespaceEntry,
             ]
         );
     }
@@ -632,8 +660,10 @@ mod tests {
             [
                 ProgramAction::Write(mtu.clone()),
                 ProgramAction::RequireSameMount(mtu, "/sys/devices/virtual/net".into()),
+                ProgramAction::AccessNetworkNamespaceEntry,
                 ProgramAction::Read(link.clone()),
                 ProgramAction::RequireSameMount(link, "/sys/class/net".into()),
+                ProgramAction::AccessNetworkNamespaceEntry,
                 ProgramAction::Read("/sys/class/net".into()),
                 ProgramAction::Read("/sys/devices/virtual/input/mice".into()),
             ]
@@ -652,6 +682,7 @@ mod tests {
             [
                 ProgramAction::Write(mtu.clone()),
                 ProgramAction::RequireSameMount(mtu, net.clone()),
+                ProgramAction::AccessNetworkNamespaceEntry,
                 ProgramAction::Read(net),
             ]
         );
@@ -684,10 +715,85 @@ mod tests {
                 ProgramAction::Read("/jail".into()),
                 ProgramAction::Write(jailed.clone()),
                 ProgramAction::RequireSameMount(jailed, "/jail/sys/devices/virtual/net".into()),
+                ProgramAction::AccessNetworkNamespaceEntry,
                 ProgramAction::Write(host.clone()),
                 ProgramAction::RequireSameMount(host, "/sys/devices/virtual/net".into()),
+                ProgramAction::AccessNetworkNamespaceEntry,
             ]
         );
+    }
+
+    #[test]
+    fn network_namespace_entry() {
+        let read = |path: &str| ProgramAction::Read(path.into());
+        for (path, is_entry) in [
+            ("/sys/class/ieee80211/phy0", true),
+            ("/sys/class/infiniband/mlx5_0", true),
+            ("/sys/class/macvtap/tap6", true),
+            ("/sys/class/ipvtap/tap7", true),
+            (
+                "/sys/devices/virtual/mac80211_hwsim/hwsim0/ieee80211/phy0/index",
+                true,
+            ),
+            ("/sys/kernel/sunrpc/rpc-clients/clnt-0/program", true),
+            ("/sys/fs/nfs/0:53/shutdown", true),
+            ("/sys/kernel/sunrpc/rpc-clients", false),
+            ("/sys/fs/nfs", false),
+        ] {
+            let mut expected = vec![read(path)];
+            expected.extend(is_entry.then_some(ProgramAction::AccessNetworkNamespaceEntry));
+            assert_eq!(actions([lstat(path)]), expected);
+        }
+        let in_procfs =
+            |path: &str, procfs: &str| ProgramAction::RequireSameMount(path.into(), procfs.into());
+        assert_eq!(
+            actions([
+                lstat("/proc/1000/net/dev"),
+                lstat("/proc/2000/net/dev_snmp6/eth0"),
+                lstat("/proc/1000/task/1000/net/dev"),
+                lstat("/proc/1000/net"),
+                lstat("/proc/1000/status"),
+                make_syscall(
+                    "fstat",
+                    vec![fd_expr(4, "/srv/proc/sys/net/core/somaxconn")],
+                    0
+                ),
+                make_syscall("chroot", vec![buf_expr(b"/jail")], 0),
+                lstat("/proc/1000/net/dev"),
+                // A procfs descriptor opened before the chroot names entries of the host's procfs
+                make_syscall("fstat", vec![fd_expr(3, "/proc/1000/net/snmp")], 0),
+            ]),
+            [
+                read("/proc/1000/net/dev"),
+                in_procfs("/proc/1000/net/dev", "/proc"),
+                ProgramAction::AccessNetworkNamespaceEntry,
+                ProgramAction::InspectUntracedProcess,
+                read("/proc/2000/net/dev_snmp6/eth0"),
+                in_procfs("/proc/2000/net/dev_snmp6/eth0", "/proc"),
+                ProgramAction::AccessNetworkNamespaceEntry,
+                read("/proc/1000/task/1000/net/dev"),
+                in_procfs("/proc/1000/task/1000/net/dev", "/proc"),
+                ProgramAction::AccessNetworkNamespaceEntry,
+                read("/proc/1000/net"),
+                in_procfs("/proc/1000/net", "/proc"),
+                read("/proc/1000/status"),
+                in_procfs("/proc/1000/status", "/proc"),
+                read("/srv/proc/sys/net/core/somaxconn"),
+                read("/jail"),
+                read("/jail/proc/1000/net/dev"),
+                in_procfs("/jail/proc/1000/net/dev", "/jail/proc"),
+                ProgramAction::AccessNetworkNamespaceEntry,
+                read("/proc/1000/net/snmp"),
+                in_procfs("/proc/1000/net/snmp", "/proc"),
+                ProgramAction::AccessNetworkNamespaceEntry,
+            ]
+        );
+    }
+
+    #[test]
+    fn network_namespace_entry_non_utf8() {
+        let path = Path::new(OsStr::from_bytes(b"/sys/class/net/\xff"));
+        assert!(is_network_namespace_entry(path, Path::new("/")));
     }
 
     fn failed(name: &str, errno: &str) -> TraceItem {

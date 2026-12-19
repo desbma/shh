@@ -469,6 +469,7 @@ impl<T: Eq + Clone> SetSpecifier<T> {
 #[derive(Debug, Clone)]
 pub(crate) enum DeniableAction {
     AcceptKeyboardSignal,
+    AccessNetworkNamespaceEntry,
     AdviseOnOtherProcessMemory,
     CompatSyscall,
     ControlClock,
@@ -508,6 +509,9 @@ impl DeniableAction {
                 matches!(action, ProgramAction::NetworkActivity(observed) if denied.denies(observed))
             }
             Self::AcceptKeyboardSignal => matches!(action, ProgramAction::AcceptKeyboardSignal),
+            Self::AccessNetworkNamespaceEntry => {
+                matches!(action, ProgramAction::AccessNetworkNamespaceEntry)
+            }
             Self::AdviseOnOtherProcessMemory => {
                 matches!(action, ProgramAction::AdviseOnOtherProcessMemory)
             }

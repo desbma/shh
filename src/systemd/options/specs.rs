@@ -1125,6 +1125,9 @@ impl OptionSpec for PrivateNetwork {
                 // Implies a mount namespace unless PrivateMounts=false
                 // https://github.com/systemd/systemd/blob/v257/src/core/execute.c#L306
                 OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
+                // Entries of the network namespace in procfs and sysfs show the new namespace, lacking the host's
+                // interfaces and the sysctls of the initial namespace
+                OptionValueEffect::DenyAction(DeniableAction::AccessNetworkNamespaceEntry),
             ]),
         )
     }

@@ -954,6 +954,26 @@ check(libc.shmctl(shmid, IPC_RMID, None))
     }
 
     #[test]
+    fn systemd_run_network_namespace_entry_read() {
+        // Read entries of an interface created outside the profiled command, and a sysctl of the initial network
+        // namespace only
+        Command::new("ip")
+            .args(["link", "add", "shh99", "type", "dummy"])
+            .unwrap();
+        for user in [false, true] {
+            for entry in [
+                "/sys/class/net/shh99/address",
+                "/proc/sys/net/ipv4/conf/shh99/forwarding",
+                "/proc/net/dev_snmp6/shh99",
+                "/proc/sys/net/core/netdev_max_backlog",
+            ] {
+                profile_and_run(&["cat", entry], user);
+            }
+        }
+        Command::new("ip").args(["link", "del", "shh99"]).unwrap();
+    }
+
+    #[test]
     fn systemd_run_device_iface_entry_write() {
         // Rename the interface of a simulated radio device, write back its MTU, and restore its name whatever the write
         // status

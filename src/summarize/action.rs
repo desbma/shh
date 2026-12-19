@@ -19,6 +19,8 @@ pub(crate) const REFUSED_SYSCALL_ERRNO: &str = "EPERM";
 pub(crate) enum ProgramAction {
     /// Register for a signal on console keyboard requests
     AcceptKeyboardSignal,
+    /// Access an entry of an object of a network namespace in a pseudo file system
+    AccessNetworkNamespaceEntry,
     /// Advise the kernel on the use of the memory of a process outside the caller's thread group
     AdviseOnOtherProcessMemory,
     /// Bind a Unix socket to a path, the creation of its entry aside
