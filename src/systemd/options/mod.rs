@@ -945,6 +945,8 @@ pub(crate) struct OptionContext<'a> {
     pub privileges: &'a ProcessPrivileges,
     /// Root directory the paths options mount are resolved in
     pub root: &'a Path,
+    /// The service unit has been generated from a Quadlet `.container` unit
+    pub container_unit: bool,
     pub hardening_opts: &'a HardeningOptions,
 }
 
@@ -1081,7 +1083,7 @@ pub(crate) fn build_options(ctx: &OptionContext<'_>) -> Vec<OptionDescription> {
         .map(|spec| {
             let mut desc = spec.build(ctx);
             let mut denied = Vec::new();
-            if !ctx.is_system_instance() {
+            if !ctx.is_system_instance() && spec.enforced_by_service_manager() {
                 // A user manager applies options not enforced on the control group under `no_new_privs` or in a user
                 // namespace, both voiding the privileges an exec grants
                 if !ctx.privileges.no_new_privs && !spec.enforced_on_cgroup() {

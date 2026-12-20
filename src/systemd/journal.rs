@@ -10,11 +10,28 @@ use anyhow::Context as _;
 use itertools::Itertools as _;
 
 use crate::systemd::{
-    InstanceKind, Service, end_option_output_line, options::OptionWithValue, service::InvocationId,
+    InstanceKind, Service, end_container_option_output_line, end_option_output_line,
+    options::OptionWithValue, service::InvocationId, start_container_option_output_line,
     start_option_output_line,
 };
 
 pub(crate) struct JournalCursor(String);
+
+/// Options resolved from profile data
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct ResolvedOptions {
+    /// Systemd options for the service unit
+    pub service: Vec<OptionWithValue<String>>,
+    /// Podman-native options for the [Container] section of the Quadlet unit the service was generated from
+    pub container: Vec<OptionWithValue<String>>,
+}
+
+/// Lines of a profiling output reporting resolved options
+#[cfg_attr(test, derive(Debug, Default, Eq, PartialEq))]
+struct ParsedProfilingOutput {
+    service: Vec<String>,
+    container: Vec<String>,
+}
 
 #[derive(Debug, strum::Display)]
 #[cfg_attr(test, derive(Eq, PartialEq))]
@@ -63,7 +80,7 @@ impl JournalCursor {
         &self,
         service: &Service,
         invocation: &InvocationId,
-    ) -> Result<Vec<OptionWithValue<String>>, ProfilingLogError> {
+    ) -> Result<ResolvedOptions, ProfilingLogError> {
         Self::stream_profiling_result(invocation, |journal_match, field| {
             self.service_output(service, journal_match, field)
         })
@@ -73,7 +90,7 @@ impl JournalCursor {
     fn stream_profiling_result(
         invocation: &InvocationId,
         service_output: impl Fn(Option<&str>, &str) -> anyhow::Result<Vec<u8>>,
-    ) -> Result<Vec<OptionWithValue<String>>, ProfilingLogError> {
+    ) -> Result<ResolvedOptions, ProfilingLogError> {
         // Other commands of the unit may log while options are reported, keep only the reporting command's stream
         let start_marker = start_option_output_line(Some(invocation));
         let lookup = service_output(Some(&format!("MESSAGE={start_marker}")), "_STREAM_ID")?;
@@ -94,14 +111,19 @@ impl JournalCursor {
         let output = service_output(Some(&format!("_STREAM_ID={stream_id}")), "MESSAGE")?;
 
         // Parse its output
-        let snippet_lines = Self::parse_profiling_result(invocation, &output)?;
+        let parsed = Self::parse_profiling_result(invocation, &output)?;
 
-        let opts = snippet_lines
-            .iter()
-            .map(|l| l.parse::<OptionWithValue<String>>())
-            .collect::<anyhow::Result<_>>()?;
+        let parse_opts = |lines: &[String]| -> anyhow::Result<Vec<OptionWithValue<String>>> {
+            lines
+                .iter()
+                .map(|l| l.parse::<OptionWithValue<String>>())
+                .collect()
+        };
 
-        Ok(opts)
+        Ok(ResolvedOptions {
+            service: parse_opts(&parsed.service)?,
+            container: parse_opts(&parsed.container)?,
+        })
     }
 
     /// Get a field of the service's output entries since the cursor, one line per entry
@@ -148,27 +170,11 @@ impl JournalCursor {
     fn parse_profiling_result(
         invocation: &InvocationId,
         stdout: &[u8],
-    ) -> Result<Vec<String>, ProfilingLogError> {
+    ) -> Result<ParsedProfilingOutput, ProfilingLogError> {
         let start_marker = start_option_output_line(Some(invocation));
         let end_marker = end_option_output_line(Some(invocation));
-        let mut has_start_marker = false;
-        let mut has_end_marker = false;
-        let snippet_lines: Vec<_> = stdout
-            .lines()
-            // Filter out delimiting lines while letting errors bubble up
-            .skip_while(|r| r.as_ref().is_ok_and(|l| l != &start_marker))
-            .inspect(|_| {
-                has_start_marker = true;
-            })
-            .skip(1)
-            .inspect(|r| {
-                if r.as_ref().is_ok_and(|l| l == &end_marker) {
-                    has_end_marker = true;
-                }
-            })
-            .take_while(|r| r.as_ref().map_or(true, |l| l != &end_marker))
-            .collect::<Result<_, _>>()
-            .context("Failed to read journactl output")?;
+        let (has_start_marker, has_end_marker, snippet_lines) =
+            Self::parse_block(stdout, &start_marker, &end_marker)?;
         if !has_start_marker {
             return Err(ProfilingLogError::Incomplete {
                 kind: IncompleteOutputKind::MissingStartMarker,
@@ -181,7 +187,50 @@ impl JournalCursor {
                 logs: String::from_utf8_lossy(stdout).into_owned(),
             });
         }
-        Ok(snippet_lines)
+
+        // Container options of a Quadlet unit are reported in a separate block, absent when profiling a plain service
+        let container_start_marker = start_container_option_output_line(Some(invocation));
+        let container_end_marker = end_container_option_output_line(Some(invocation));
+        let (has_container_start_marker, has_container_end_marker, container_lines) =
+            Self::parse_block(stdout, &container_start_marker, &container_end_marker)?;
+        if has_container_start_marker && !has_container_end_marker {
+            return Err(ProfilingLogError::Incomplete {
+                kind: IncompleteOutputKind::MissingStopMarker,
+                logs: String::from_utf8_lossy(stdout).into_owned(),
+            });
+        }
+
+        Ok(ParsedProfilingOutput {
+            service: snippet_lines,
+            container: container_lines,
+        })
+    }
+
+    /// Get the lines between two delimiting markers, with their presence
+    fn parse_block(
+        stdout: &[u8],
+        start_marker: &str,
+        end_marker: &str,
+    ) -> Result<(bool, bool, Vec<String>), ProfilingLogError> {
+        let mut has_start_marker = false;
+        let mut has_end_marker = false;
+        let lines: Vec<_> = stdout
+            .lines()
+            // Filter out delimiting lines while letting errors bubble up
+            .skip_while(|r| r.as_ref().is_ok_and(|l| l != start_marker))
+            .inspect(|_| {
+                has_start_marker = true;
+            })
+            .skip(1)
+            .inspect(|r| {
+                if r.as_ref().is_ok_and(|l| l == end_marker) {
+                    has_end_marker = true;
+                }
+            })
+            .take_while(|r| r.as_ref().map_or(true, |l| l != end_marker))
+            .collect::<Result<_, _>>()
+            .context("Failed to read journactl output")?;
+        Ok((has_start_marker, has_end_marker, lines))
     }
 }
 
@@ -222,7 +271,13 @@ mod tests {
         let stdout = format!("{start}\nProtectHome=yes\n{end}\n");
 
         let result = JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap();
-        assert_eq!(result, vec!["ProtectHome=yes"]);
+        assert_eq!(
+            result,
+            ParsedProfilingOutput {
+                service: vec!["ProtectHome=yes".to_owned()],
+                container: Vec::new(),
+            }
+        );
     }
 
     #[test]
@@ -236,11 +291,14 @@ mod tests {
         let result = JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap();
         assert_eq!(
             result,
-            vec![
-                "ProtectHome=yes",
-                "ProtectSystem=strict",
-                "NoNewPrivileges=yes"
-            ]
+            ParsedProfilingOutput {
+                service: vec![
+                    "ProtectHome=yes".to_owned(),
+                    "ProtectSystem=strict".to_owned(),
+                    "NoNewPrivileges=yes".to_owned(),
+                ],
+                container: Vec::new(),
+            }
         );
     }
 
@@ -252,7 +310,7 @@ mod tests {
         let stdout = format!("{start}\n{end}\n");
 
         let result = JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap();
-        assert!(result.is_empty());
+        assert_eq!(result, ParsedProfilingOutput::default());
     }
 
     #[test]
@@ -328,7 +386,8 @@ mod tests {
             format!("Started service foo\nSome log line\n{start}\nProtectHome=yes\n{end}\n");
 
         let result = JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap();
-        assert_eq!(result, vec!["ProtectHome=yes"]);
+        assert_eq!(result.service, vec!["ProtectHome=yes".to_owned()]);
+        assert!(result.container.is_empty());
     }
 
     #[test]
@@ -339,7 +398,8 @@ mod tests {
         let stdout = format!("{start}\nProtectHome=yes\n{end}\nStopped service foo\nMore logs\n");
 
         let result = JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap();
-        assert_eq!(result, vec!["ProtectHome=yes"]);
+        assert_eq!(result.service, vec!["ProtectHome=yes".to_owned()]);
+        assert!(result.container.is_empty());
     }
 
     #[test]
@@ -352,7 +412,14 @@ mod tests {
         );
 
         let result = JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap();
-        assert_eq!(result, vec!["ProtectHome=yes", "NoNewPrivileges=yes"]);
+        assert_eq!(
+            result.service,
+            vec![
+                "ProtectHome=yes".to_owned(),
+                "NoNewPrivileges=yes".to_owned()
+            ]
+        );
+        assert!(result.container.is_empty());
     }
 
     #[test]
@@ -454,10 +521,67 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            opts,
+            opts.service,
             ["ProtectHome=yes"
                 .parse::<OptionWithValue<String>>()
                 .unwrap()]
+        );
+        assert!(opts.container.is_empty());
+    }
+
+    #[test]
+    fn parse_valid_container_options() {
+        let invocation = make_invocation();
+        let start = start_option_output_line(Some(&invocation));
+        let end = end_option_output_line(Some(&invocation));
+        let container_start = start_container_option_output_line(Some(&invocation));
+        let container_end = end_container_option_output_line(Some(&invocation));
+        let stdout = format!(
+            "{start}\nSocketBindDeny=ipv4:udp\n{end}\n{container_start}\nDropCapability=CAP_MKNOD\n{container_end}\n"
+        );
+
+        let result = JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap();
+        assert_eq!(result.service, vec!["SocketBindDeny=ipv4:udp".to_owned()]);
+        assert_eq!(
+            result.container,
+            vec!["DropCapability=CAP_MKNOD".to_owned()]
+        );
+    }
+
+    #[test]
+    fn parse_empty_container_options() {
+        let invocation = make_invocation();
+        let start = start_option_output_line(Some(&invocation));
+        let end = end_option_output_line(Some(&invocation));
+        let container_start = start_container_option_output_line(Some(&invocation));
+        let container_end = end_container_option_output_line(Some(&invocation));
+        let stdout =
+            format!("{start}\nProtectHome=yes\n{end}\n{container_start}\n{container_end}\n");
+
+        let result = JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap();
+        assert_eq!(result.service, vec!["ProtectHome=yes".to_owned()]);
+        assert!(result.container.is_empty());
+    }
+
+    #[test]
+    fn parse_missing_container_end_marker() {
+        let invocation = make_invocation();
+        let start = start_option_output_line(Some(&invocation));
+        let end = end_option_output_line(Some(&invocation));
+        let container_start = start_container_option_output_line(Some(&invocation));
+        let stdout = format!(
+            "{start}\nProtectHome=yes\n{end}\n{container_start}\nDropCapability=CAP_MKNOD\n"
+        );
+
+        // A started container block without its end marker is incomplete, like the service options block
+        let err =
+            JournalCursor::parse_profiling_result(&invocation, stdout.as_bytes()).unwrap_err();
+        assert_eq!(
+            err,
+            ProfilingLogError::Incomplete {
+                kind: IncompleteOutputKind::MissingStopMarker,
+                logs: stdout,
+            }
         );
     }
 }

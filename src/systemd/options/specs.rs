@@ -90,6 +90,7 @@ pub(crate) static OPTION_SPECS: &[&dyn OptionSpec] = &[
     &SocketBindDeny,
     &IpAddressDeny,
     &CapabilityBoundingSet,
+    &DropCapability,
     &SystemCallFilter,
 ];
 
@@ -107,6 +108,12 @@ pub(crate) trait OptionSpec: Sync {
     /// Returns true if systemd enforces this option on the control group of the service
     fn enforced_on_cgroup(&self) -> bool {
         false
+    }
+
+    /// Returns true if the service manager applies this option to the service processes,
+    /// false for options another program applies elsewhere
+    fn enforced_by_service_manager(&self) -> bool {
+        true
     }
 
     /// Returns true if a user manager applies this option in a user namespace mapping only the user's UID
@@ -1361,275 +1368,25 @@ impl OptionSpec for CapabilityBoundingSet {
     }
 
     fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
-        // Note: we don't want to duplicate the kernel permission checking logic here, which would be
-        // a maintenance nightmare, so in most case we over (never under!) simplify the capability's effect
-        // or we don't implement it at all if too complex because the risk of breakage is too high
-        let cap_effects = [
-            // CAP_AUDIT_CONTROL, CAP_AUDIT_READ, CAP_AUDIT_WRITE: requires netlink socket message handling
-            (
-                capctl::Cap::BLOCK_SUSPEND,
-                OptionValueEffect::Multiple(vec![
-                    // capabilities(7) mentions /proc/sys/wake_lock, but the kernel interface is the
-                    // wake_{lock,unlock} files of the /sys/power directory:
-                    // https://github.com/torvalds/linux/blob/v6.12/Documentation/ABI/testing/sysfs-power#L216
-                    // https://github.com/torvalds/linux/blob/v6.12/Documentation/ABI/testing/sysfs-power#L243
-                    OptionValueEffect::DenyAction(DeniableAction::Write(PathDescription::fixed(
-                        "/sys/power/wake_lock",
-                    ))),
-                    OptionValueEffect::DenyAction(DeniableAction::Write(PathDescription::fixed(
-                        "/sys/power/wake_unlock",
-                    ))),
-                    OptionValueEffect::DenyAction(DeniableAction::Wakeup),
-                ]),
-            ),
-            (
-                capctl::Cap::BPF,
-                OptionValueEffect::DenySyscalls(DenySyscalls::Single("bpf")),
-            ),
-            // CAP_CHECKPOINT_RESTORE: too complex?
-            (
-                capctl::Cap::CHOWN,
-                OptionValueEffect::DenySyscalls(DenySyscalls::Class("chown")),
-            ),
-            // CAP_DAC_OVERRIDE: too complex?
-            // CAP_DAC_READ_SEARCH: too complex?
-            // CAP_FOWNER: too complex?
-            // CAP_FSETID: too complex?
-            (
-                capctl::Cap::IPC_LOCK,
-                OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Class("memlock")),
-                    OptionValueEffect::DenyAction(DeniableAction::LockMemoryMapping),
-                    OptionValueEffect::DenyAction(DeniableAction::HugePageMemoryMapping),
-                ]),
-            ),
-            // CAP_IPC_OWNER: too complex?
-            (
-                capctl::Cap::KILL,
-                OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::DenyAction(DeniableAction::KillOther),
-                    OptionValueEffect::DenyAction(DeniableAction::AcceptKeyboardSignal),
-                    // perf events signaling another process
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("perf_event_open")),
-                ]),
-            ),
-            // TODO CAP_LEASE
-            // TODO CAP_LINUX_IMMUTABLE
-            // CAP_MAC_ADMIN: too complex?
-            // CAP_MAC_OVERRIDE: too complex?
-            (
-                capctl::Cap::MKNOD,
-                OptionValueEffect::DenyAction(DeniableAction::MknodSpecial),
-            ),
-            // CAP_NET_ADMIN: too complex?
-            // CAP_NET_BIND_SERVICE would be too complex/unreliable to handle:
-            // - for IPv4 sockets, either PROT_SOCK or net.ipv4.ip_unprivileged_port_start sysctl control the provileged port threshold
-            // - for other socket families, rules are different
-            // CAP_NET_BROADCAST: unused
-            (
-                capctl::Cap::NET_RAW,
-                OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
-                        NetworkDenial {
-                            af: SetSpecifier::One(SocketFamily::Other("AF_PACKET".into())),
-                            socket_type: SetSpecifier::All,
-                            kind: SetSpecifier::All,
-                            local_port: SetSpecifier::All,
-                            address: SetSpecifier::All,
-                        }
-                        .into(),
-                    )),
-                    OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
-                        NetworkDenial {
-                            // AF_NETLINK sockets use SOCK_RAW, but does not require CAP_NET_RAW
-                            af: SetSpecifier::AllExcept(vec![SocketFamily::Other(
-                                "AF_NETLINK".into(),
-                            )]),
-                            socket_type: SetSpecifier::One(SocketType::Other("SOCK_RAW".into())),
-                            kind: SetSpecifier::All,
-                            local_port: SetSpecifier::All,
-                            address: SetSpecifier::All,
-                        }
-                        .into(),
-                    )),
-                    // TODO non local bind
-                ]),
-            ),
-            (
-                capctl::Cap::PERFMON,
-                OptionValueEffect::Multiple(
-                    [
-                        OptionValueEffect::DenySyscalls(DenySyscalls::Single("perf_event_open")),
-                        OptionValueEffect::DenySyscalls(DenySyscalls::Single("bpf")),
-                    ]
-                    .into_iter()
-                    // Access to the memory of another process from 6.15
-                    .chain(
-                        ctx.kernel_min_version(6, 15, 0)
-                            .then_some([
-                                DeniableAction::AdviseOnOtherProcessMemory,
-                                DeniableAction::InspectTracedProcess,
-                                DeniableAction::InspectUntracedProcess,
-                            ])
-                            .into_iter()
-                            .flatten()
-                            .map(OptionValueEffect::DenyAction),
-                    )
-                    .collect(),
-                ),
-            ),
-            // CAP_SETFCAP: too complex?
-            (
-                capctl::Cap::SETGID,
-                OptionValueEffect::Multiple(
-                    // 32-bit platforms and compat binaries use suffixed variants of these syscall names
-                    [
-                        "setgid",
-                        "setgid32",
-                        "setgid16",
-                        "setregid",
-                        "setregid32",
-                        "setregid16",
-                        "setresgid",
-                        "setresgid32",
-                        "setresgid16",
-                        "setfsgid",
-                        "setfsgid32",
-                        "setfsgid16",
-                        "setgroups",
-                        "setgroups32",
-                        "setgroups16",
-                    ]
-                    .into_iter()
-                    .map(|sc| OptionValueEffect::DenySyscalls(DenySyscalls::Single(sc)))
-                    .collect(),
-                ),
-            ),
-            // TODO CAP_SETPCAP
-            (
-                capctl::Cap::SETUID,
-                // Changing to an ID the process already has does not need the capability, ignoring
-                // this exception only makes the model more restrictive
-                // 32-bit platforms and compat binaries use suffixed variants of these syscall names
-                OptionValueEffect::Multiple(
-                    [
-                        "setuid",
-                        "setuid32",
-                        "setuid16",
-                        "setreuid",
-                        "setreuid32",
-                        "setreuid16",
-                        "setresuid",
-                        "setresuid32",
-                        "setresuid16",
-                        "setfsuid",
-                        "setfsuid32",
-                        "setfsuid16",
-                    ]
-                    .into_iter()
-                    .map(|sc| OptionValueEffect::DenySyscalls(DenySyscalls::Single(sc)))
-                    .collect(),
-                ),
-            ),
-            // CAP_SYS_ADMIN: definitely too complex
-            (
-                capctl::Cap::SYS_BOOT,
-                OptionValueEffect::DenySyscalls(DenySyscalls::Class("reboot")),
-            ),
-            (
-                capctl::Cap::SYS_CHROOT,
-                OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("chroot")),
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("setns")),
-                ]),
-            ),
-            (
-                capctl::Cap::SYS_MODULE,
-                OptionValueEffect::DenySyscalls(DenySyscalls::Class("module")),
-            ),
-            (
-                capctl::Cap::SYS_NICE,
-                OptionValueEffect::Multiple(
-                    [
-                        OptionValueEffect::DenySyscalls(DenySyscalls::Class("resources")),
-                        OptionValueEffect::DenyAction(DeniableAction::AdviseOnOtherProcessMemory),
-                    ]
-                    .into_iter()
-                    // Before 6.12, advice on the caller's own memory requires the capability too
-                    .chain((!ctx.kernel_min_version(6, 12, 0)).then_some(
-                        OptionValueEffect::DenySyscalls(DenySyscalls::Single("process_madvise")),
-                    ))
-                    .collect(),
-                ),
-            ),
-            (
-                capctl::Cap::SYS_PACCT,
-                OptionValueEffect::DenySyscalls(DenySyscalls::Single("acct")),
-            ),
-            (
-                capctl::Cap::SYS_PTRACE,
-                OptionValueEffect::Multiple(vec![
-                    // TODO distinguish other processes
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("ptrace")),
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("get_robust_list")),
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("process_vm_readv")),
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("process_vm_writev")),
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("kcmp")),
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("migrate_pages")),
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("move_pages")),
-                    OptionValueEffect::DenyAction(DeniableAction::InspectTracedProcess),
-                    OptionValueEffect::DenyAction(DeniableAction::InspectUntracedProcess),
-                    OptionValueEffect::DenyAction(DeniableAction::AdviseOnOtherProcessMemory),
-                ]),
-            ),
-            // CAP_SYS_RAWIO: too complex?
-            // CAP_SYS_RESOURCE: too complex?
-            (
-                capctl::Cap::SYS_TIME,
-                OptionValueEffect::Multiple(cap_sys_time_effects()),
-            ),
-            (
-                capctl::Cap::SYS_TTY_CONFIG,
-                OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("vhangup")),
-                    OptionValueEffect::DenyAction(DeniableAction::ControlVirtualConsole),
-                    OptionValueEffect::DenyAction(DeniableAction::AcceptKeyboardSignal),
-                ]),
-            ),
-            (
-                capctl::Cap::SYSLOG,
-                OptionValueEffect::Multiple(vec![
-                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("syslog")),
-                    OptionValueEffect::DenyAction(DeniableAction::Read("/dev/kmsg".into())),
-                ]),
-            ),
-            (
-                capctl::Cap::WAKE_ALARM,
-                OptionValueEffect::DenyAction(DeniableAction::SetAlarm),
-            ),
-        ];
-        OptionDescription {
-            name: "CapabilityBoundingSet",
-            possible_values: vec![OptionValueDescription {
-                value: OptionValue::List(Box::new(ListOptionValue {
-                    values: cap_effects.iter().map(|(c, _e)| c.to_string()).collect(),
-                    value_if_empty: None,
-                    option_prefix: "~",
-                    elem_prefix: "",
-                    elem_suffix: "",
-                    repeat_option: false,
-                    mode: ListMode::BlackList,
-                    paths: None,
-                })),
-                desc: OptionEffect::Cumulative(
-                    cap_effects
-                        .into_iter()
-                        .map(|(c, e)| deny_actions(e, &[DeniableAction::RequestCapability(c)]))
-                        .collect(),
-                ),
-            }],
-            updater: None,
-        }
+        capability_list("CapabilityBoundingSet", "~", capability_effects(ctx))
+    }
+}
+
+// https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html#capabilities
+struct DropCapability;
+
+impl OptionSpec for DropCapability {
+    fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
+        ctx.container_unit
+    }
+
+    // Podman applies this option to the container processes, not the service manager to the service
+    fn enforced_by_service_manager(&self) -> bool {
+        false
+    }
+
+    fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
+        capability_list("DropCapability", "", capability_effects(ctx))
     }
 }
 
@@ -1693,6 +1450,286 @@ impl OptionSpec for SystemCallFilter {
             }],
             updater: None,
         }
+    }
+}
+
+/// Effects of the capabilities modeled for `CapabilityBoundingSet` and `DropCapability`
+///
+/// Note: we don't want to duplicate the kernel permission checking logic here, which would be
+/// a maintenance nightmare, so in most case we over (never under!) simplify the capability's effect
+/// or we don't implement it at all if too complex because the risk of breakage is too high
+fn capability_effects(ctx: &OptionContext<'_>) -> Vec<(capctl::Cap, OptionValueEffect)> {
+    vec![
+        // CAP_AUDIT_CONTROL, CAP_AUDIT_READ, CAP_AUDIT_WRITE: requires netlink socket message handling
+        (
+            capctl::Cap::BLOCK_SUSPEND,
+            OptionValueEffect::Multiple(vec![
+                // capabilities(7) mentions /proc/sys/wake_lock, but the kernel interface is the
+                // wake_{lock,unlock} files of the /sys/power directory:
+                // https://github.com/torvalds/linux/blob/v6.12/Documentation/ABI/testing/sysfs-power#L216
+                // https://github.com/torvalds/linux/blob/v6.12/Documentation/ABI/testing/sysfs-power#L243
+                OptionValueEffect::DenyAction(DeniableAction::Write(PathDescription::fixed(
+                    "/sys/power/wake_lock",
+                ))),
+                OptionValueEffect::DenyAction(DeniableAction::Write(PathDescription::fixed(
+                    "/sys/power/wake_unlock",
+                ))),
+                OptionValueEffect::DenyAction(DeniableAction::Wakeup),
+            ]),
+        ),
+        (
+            capctl::Cap::BPF,
+            OptionValueEffect::DenySyscalls(DenySyscalls::Single("bpf")),
+        ),
+        // CAP_CHECKPOINT_RESTORE: too complex?
+        (
+            capctl::Cap::CHOWN,
+            OptionValueEffect::DenySyscalls(DenySyscalls::Class("chown")),
+        ),
+        // CAP_DAC_OVERRIDE: too complex?
+        // CAP_DAC_READ_SEARCH: too complex?
+        // CAP_FOWNER: too complex?
+        // CAP_FSETID: too complex?
+        (
+            capctl::Cap::IPC_LOCK,
+            OptionValueEffect::Multiple(vec![
+                OptionValueEffect::DenySyscalls(DenySyscalls::Class("memlock")),
+                OptionValueEffect::DenyAction(DeniableAction::LockMemoryMapping),
+                OptionValueEffect::DenyAction(DeniableAction::HugePageMemoryMapping),
+            ]),
+        ),
+        // CAP_IPC_OWNER: too complex?
+        (
+            capctl::Cap::KILL,
+            OptionValueEffect::Multiple(vec![
+                OptionValueEffect::DenyAction(DeniableAction::KillOther),
+                OptionValueEffect::DenyAction(DeniableAction::AcceptKeyboardSignal),
+                // perf events signaling another process
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("perf_event_open")),
+            ]),
+        ),
+        // TODO CAP_LEASE
+        // TODO CAP_LINUX_IMMUTABLE
+        // CAP_MAC_ADMIN: too complex?
+        // CAP_MAC_OVERRIDE: too complex?
+        (
+            capctl::Cap::MKNOD,
+            OptionValueEffect::DenyAction(DeniableAction::MknodSpecial),
+        ),
+        // CAP_NET_ADMIN: too complex?
+        // CAP_NET_BIND_SERVICE would be too complex/unreliable to handle:
+        // - for IPv4 sockets, either PROT_SOCK or net.ipv4.ip_unprivileged_port_start sysctl control the provileged port threshold
+        // - for other socket families, rules are different
+        // CAP_NET_BROADCAST: unused
+        (
+            capctl::Cap::NET_RAW,
+            OptionValueEffect::Multiple(vec![
+                OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
+                    NetworkDenial {
+                        af: SetSpecifier::One(SocketFamily::Other("AF_PACKET".into())),
+                        socket_type: SetSpecifier::All,
+                        kind: SetSpecifier::All,
+                        local_port: SetSpecifier::All,
+                        address: SetSpecifier::All,
+                    }
+                    .into(),
+                )),
+                OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
+                    NetworkDenial {
+                        // AF_NETLINK sockets use SOCK_RAW, but does not require CAP_NET_RAW
+                        af: SetSpecifier::AllExcept(vec![SocketFamily::Other("AF_NETLINK".into())]),
+                        socket_type: SetSpecifier::One(SocketType::Other("SOCK_RAW".into())),
+                        kind: SetSpecifier::All,
+                        local_port: SetSpecifier::All,
+                        address: SetSpecifier::All,
+                    }
+                    .into(),
+                )),
+                // TODO non local bind
+            ]),
+        ),
+        (
+            capctl::Cap::PERFMON,
+            OptionValueEffect::Multiple(
+                [
+                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("perf_event_open")),
+                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("bpf")),
+                ]
+                .into_iter()
+                // Access to the memory of another process from 6.15
+                .chain(
+                    ctx.kernel_min_version(6, 15, 0)
+                        .then_some([
+                            DeniableAction::AdviseOnOtherProcessMemory,
+                            DeniableAction::InspectTracedProcess,
+                            DeniableAction::InspectUntracedProcess,
+                        ])
+                        .into_iter()
+                        .flatten()
+                        .map(OptionValueEffect::DenyAction),
+                )
+                .collect(),
+            ),
+        ),
+        // CAP_SETFCAP: too complex?
+        (
+            capctl::Cap::SETGID,
+            OptionValueEffect::Multiple(
+                // 32-bit platforms and compat binaries use suffixed variants of these syscall names
+                [
+                    "setgid",
+                    "setgid32",
+                    "setgid16",
+                    "setregid",
+                    "setregid32",
+                    "setregid16",
+                    "setresgid",
+                    "setresgid32",
+                    "setresgid16",
+                    "setfsgid",
+                    "setfsgid32",
+                    "setfsgid16",
+                    "setgroups",
+                    "setgroups32",
+                    "setgroups16",
+                ]
+                .into_iter()
+                .map(|sc| OptionValueEffect::DenySyscalls(DenySyscalls::Single(sc)))
+                .collect(),
+            ),
+        ),
+        // TODO CAP_SETPCAP
+        (
+            capctl::Cap::SETUID,
+            // Changing to an ID the process already has does not need the capability, ignoring
+            // this exception only makes the model more restrictive
+            // 32-bit platforms and compat binaries use suffixed variants of these syscall names
+            OptionValueEffect::Multiple(
+                [
+                    "setuid",
+                    "setuid32",
+                    "setuid16",
+                    "setreuid",
+                    "setreuid32",
+                    "setreuid16",
+                    "setresuid",
+                    "setresuid32",
+                    "setresuid16",
+                    "setfsuid",
+                    "setfsuid32",
+                    "setfsuid16",
+                ]
+                .into_iter()
+                .map(|sc| OptionValueEffect::DenySyscalls(DenySyscalls::Single(sc)))
+                .collect(),
+            ),
+        ),
+        // CAP_SYS_ADMIN: definitely too complex
+        (
+            capctl::Cap::SYS_BOOT,
+            OptionValueEffect::DenySyscalls(DenySyscalls::Class("reboot")),
+        ),
+        (
+            capctl::Cap::SYS_CHROOT,
+            OptionValueEffect::Multiple(vec![
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("chroot")),
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("setns")),
+            ]),
+        ),
+        (
+            capctl::Cap::SYS_MODULE,
+            OptionValueEffect::DenySyscalls(DenySyscalls::Class("module")),
+        ),
+        (
+            capctl::Cap::SYS_NICE,
+            OptionValueEffect::Multiple(
+                [
+                    OptionValueEffect::DenySyscalls(DenySyscalls::Class("resources")),
+                    OptionValueEffect::DenyAction(DeniableAction::AdviseOnOtherProcessMemory),
+                ]
+                .into_iter()
+                // Before 6.12, advice on the caller's own memory requires the capability too
+                .chain((!ctx.kernel_min_version(6, 12, 0)).then_some(
+                    OptionValueEffect::DenySyscalls(DenySyscalls::Single("process_madvise")),
+                ))
+                .collect(),
+            ),
+        ),
+        (
+            capctl::Cap::SYS_PACCT,
+            OptionValueEffect::DenySyscalls(DenySyscalls::Single("acct")),
+        ),
+        (
+            capctl::Cap::SYS_PTRACE,
+            OptionValueEffect::Multiple(vec![
+                // TODO distinguish other processes
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("ptrace")),
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("get_robust_list")),
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("process_vm_readv")),
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("process_vm_writev")),
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("kcmp")),
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("migrate_pages")),
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("move_pages")),
+                OptionValueEffect::DenyAction(DeniableAction::InspectTracedProcess),
+                OptionValueEffect::DenyAction(DeniableAction::InspectUntracedProcess),
+                OptionValueEffect::DenyAction(DeniableAction::AdviseOnOtherProcessMemory),
+            ]),
+        ),
+        // CAP_SYS_RAWIO: too complex?
+        // CAP_SYS_RESOURCE: too complex?
+        (
+            capctl::Cap::SYS_TIME,
+            OptionValueEffect::Multiple(cap_sys_time_effects()),
+        ),
+        (
+            capctl::Cap::SYS_TTY_CONFIG,
+            OptionValueEffect::Multiple(vec![
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("vhangup")),
+                OptionValueEffect::DenyAction(DeniableAction::ControlVirtualConsole),
+                OptionValueEffect::DenyAction(DeniableAction::AcceptKeyboardSignal),
+            ]),
+        ),
+        (
+            capctl::Cap::SYSLOG,
+            OptionValueEffect::Multiple(vec![
+                OptionValueEffect::DenySyscalls(DenySyscalls::Single("syslog")),
+                OptionValueEffect::DenyAction(DeniableAction::Read("/dev/kmsg".into())),
+            ]),
+        ),
+        (
+            capctl::Cap::WAKE_ALARM,
+            OptionValueEffect::DenyAction(DeniableAction::SetAlarm),
+        ),
+    ]
+}
+
+/// Build a blacklist of capabilities dropped from a bounding set
+fn capability_list(
+    name: &'static str,
+    option_prefix: &'static str,
+    cap_effects: Vec<(capctl::Cap, OptionValueEffect)>,
+) -> OptionDescription {
+    OptionDescription {
+        name,
+        possible_values: vec![OptionValueDescription {
+            value: OptionValue::List(Box::new(ListOptionValue {
+                values: cap_effects.iter().map(|(c, _e)| c.to_string()).collect(),
+                value_if_empty: None,
+                option_prefix,
+                elem_prefix: "",
+                elem_suffix: "",
+                repeat_option: false,
+                mode: ListMode::BlackList,
+                paths: None,
+            })),
+            desc: OptionEffect::Cumulative(
+                cap_effects
+                    .into_iter()
+                    .map(|(c, e)| deny_actions(e, &[DeniableAction::RequestCapability(c)]))
+                    .collect(),
+            ),
+        }],
+        updater: None,
     }
 }
 

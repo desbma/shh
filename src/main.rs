@@ -17,7 +17,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs, io,
     os::unix::process::CommandExt as _,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::Arc,
     thread::{self, sleep},
@@ -40,6 +40,46 @@ fn process_privileges() -> anyhow::Result<systemd::ProcessPrivileges> {
         root: unistd::geteuid().is_root(),
         no_new_privs: prctl::get_no_new_privs().context("Failed to read no_new_privs flag")?,
     })
+}
+
+/// Get the Quadlet unit path a service was generated from, or none if the unit config is unreadable
+fn container_unit_source(service: &systemd::Service) -> Option<PathBuf> {
+    match service.container_unit_source() {
+        Ok(source) => source,
+        Err(err) => {
+            log::warn!(
+                "Failed to read the service unit config, no container option will be reported: {err:#}"
+            );
+            None
+        }
+    }
+}
+
+/// Format options as one per line
+fn format_options(opts: &[systemd::OptionWithValue<String>]) -> String {
+    opts.iter()
+        .map(|o| format!("{o}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Report the podman container options resolved for a service generated from a Quadlet unit
+fn report_container_options(source: Option<&Path>, opts: &[systemd::OptionWithValue<String>]) {
+    let Some(source) = source else {
+        return;
+    };
+    if opts.is_empty() {
+        return;
+    }
+    log::info!(
+        "Resolved podman container options, to add to the [Container] section of {source:?}:\n{}",
+        format_options(opts)
+    );
+}
+
+/// Report the systemd options resolved for a service
+fn report_service_options(opts: &[systemd::OptionWithValue<String>]) {
+    log::info!("Resolved systemd options:\n{}", format_options(opts));
 }
 
 /// Find the first executed file that may grant privileges which the tracer of a system instance profile voids
@@ -263,6 +303,7 @@ fn main() -> anyhow::Result<()> {
                     instance_kind: &instance.instance,
                     privileges: &privileges,
                     root: Path::new("/"),
+                    container_unit: false,
                     hardening_opts: &hardening_opts,
                 });
                 let resolved_opts =
@@ -275,6 +316,7 @@ fn main() -> anyhow::Result<()> {
         cl::Action::MergeProfileData {
             instance,
             hardening_opts,
+            container_unit,
             paths,
         } => {
             hardening_opts
@@ -289,6 +331,7 @@ fn main() -> anyhow::Result<()> {
                 instance_kind: &instance.instance,
                 privileges: &process_privileges()?,
                 root: Path::new("/"),
+                container_unit: container_unit.is_some(),
                 hardening_opts: &hardening_opts,
             });
 
@@ -316,7 +359,13 @@ fn main() -> anyhow::Result<()> {
             let resolved_opts = systemd::resolve(&sd_opts, &actions, &working_dir, &hardening_opts);
 
             // Report
-            systemd::report_options(resolved_opts);
+            let (container_opts, service_opts) = resolved_opts
+                .into_iter()
+                .partition(|opt| opt.name == "DropCapability");
+            systemd::report_options(service_opts);
+            if let Some(source) = container_unit {
+                systemd::report_container_options(container_opts, &source);
+            }
 
             // Remove profile data files
             for path in paths {
@@ -381,6 +430,8 @@ fn main() -> anyhow::Result<()> {
             let invocation = service
                 .invocation_id()
                 .context("Failed to get invocation id (is the service running?)")?;
+            // Capture the Quadlet unit path before the profiling fragment removal makes it unreadable
+            let container_source = container_unit_source(&service);
             service
                 .action("stop", true)
                 .context("Failed to stop service")?;
@@ -388,17 +439,11 @@ fn main() -> anyhow::Result<()> {
                 .remove_profile_fragment()
                 .context("Failed to remove systemd unit profiling fragment")?;
             let resolved_opts = service.profiling_result_retry(&cursor, &invocation)?;
-            log::info!(
-                "Resolved systemd options:\n{}",
-                resolved_opts
-                    .iter()
-                    .map(|o| format!("{o}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-            if apply && !resolved_opts.is_empty() {
+            report_service_options(&resolved_opts.service);
+            report_container_options(container_source.as_deref(), &resolved_opts.container);
+            if apply && !resolved_opts.service.is_empty() {
                 let fragment_path = service
-                    .add_hardening_fragment(resolved_opts)
+                    .add_hardening_fragment(resolved_opts.service)
                     .context("Failed to write systemd unit hardening fragment")?;
                 if edit {
                     edit_file(&fragment_path).with_context(|| {
@@ -444,6 +489,7 @@ fn main() -> anyhow::Result<()> {
                 instance_kind: &systemd::InstanceKind::System,
                 privileges: &systemd::ProcessPrivileges::ROOT,
                 root: Path::new("/"),
+                container_unit: false,
                 hardening_opts: &cl::HardeningOptions::strict(),
             });
             sd_opts.sort_unstable_by_key(|o| o.name);
