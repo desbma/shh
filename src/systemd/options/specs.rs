@@ -1479,9 +1479,58 @@ impl OptionSpec for CapabilityBoundingSet {
                 ),
             ),
             // CAP_SETFCAP: too complex?
-            // TODO CAP_SETGID
+            (
+                capctl::Cap::SETGID,
+                OptionValueEffect::Multiple(
+                    // 32-bit platforms and compat binaries use suffixed variants of these syscall names
+                    [
+                        "setgid",
+                        "setgid32",
+                        "setgid16",
+                        "setregid",
+                        "setregid32",
+                        "setregid16",
+                        "setresgid",
+                        "setresgid32",
+                        "setresgid16",
+                        "setfsgid",
+                        "setfsgid32",
+                        "setfsgid16",
+                        "setgroups",
+                        "setgroups32",
+                        "setgroups16",
+                    ]
+                    .into_iter()
+                    .map(|sc| OptionValueEffect::DenySyscalls(DenySyscalls::Single(sc)))
+                    .collect(),
+                ),
+            ),
             // TODO CAP_SETPCAP
-            // TODO CAP_SETUID
+            (
+                capctl::Cap::SETUID,
+                // Changing to an ID the process already has does not need the capability, ignoring
+                // this exception only makes the model more restrictive
+                // 32-bit platforms and compat binaries use suffixed variants of these syscall names
+                OptionValueEffect::Multiple(
+                    [
+                        "setuid",
+                        "setuid32",
+                        "setuid16",
+                        "setreuid",
+                        "setreuid32",
+                        "setreuid16",
+                        "setresuid",
+                        "setresuid32",
+                        "setresuid16",
+                        "setfsuid",
+                        "setfsuid32",
+                        "setfsuid16",
+                    ]
+                    .into_iter()
+                    .map(|sc| OptionValueEffect::DenySyscalls(DenySyscalls::Single(sc)))
+                    .collect(),
+                ),
+            ),
             // CAP_SYS_ADMIN: definitely too complex
             (
                 capctl::Cap::SYS_BOOT,

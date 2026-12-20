@@ -3293,7 +3293,7 @@ mod tests {
                 .collect()
         };
         let all_caps = dropped_caps(&[]);
-        assert_eq!(all_caps.len(), 18);
+        assert_eq!(all_caps.len(), 20);
         for cap in &all_caps {
             let mut expected = all_caps.clone();
             expected.retain(|c| c != cap);
@@ -3627,6 +3627,48 @@ mod tests {
             ["CapabilityBoundingSet"]
         );
         assert!(names_in(systemd::InstanceKind::User).is_empty());
+    }
+
+    #[test]
+    fn resolve_capability_bounding_set_setuid_setgid() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let kernel_version = KernelVersion::new(6, 4, 0);
+        // No ID change keeps both capabilities droppable
+        assert!(drops_cap(&kernel_version, &[], "CAP_SETUID"));
+        assert!(drops_cap(&kernel_version, &[], "CAP_SETGID"));
+        // Any user or group ID change keeps the corresponding capability
+        assert!(!drops_cap(
+            &kernel_version,
+            &[ProgramAction::Syscalls(["setuid".into()].into())],
+            "CAP_SETUID"
+        ));
+        assert!(!drops_cap(
+            &kernel_version,
+            &[ProgramAction::Syscalls(["setresgid".into()].into())],
+            "CAP_SETGID"
+        ));
+        // Changing the user ID does not keep the group ID capability
+        assert!(drops_cap(
+            &kernel_version,
+            &[ProgramAction::Syscalls(["setuid".into()].into())],
+            "CAP_SETGID"
+        ));
+        // 32-bit platforms and compat binaries use suffixed variants of the syscall names
+        for syscall in ["setuid32", "setreuid16", "setresuid32", "setfsuid16"] {
+            let actions = [ProgramAction::Syscalls([syscall.into()].into())];
+            assert!(!drops_cap(&kernel_version, &actions, "CAP_SETUID"));
+        }
+        for syscall in [
+            "setgid32",
+            "setregid16",
+            "setresgid32",
+            "setfsgid16",
+            "setgroups32",
+        ] {
+            let actions = [ProgramAction::Syscalls([syscall.into()].into())];
+            assert!(!drops_cap(&kernel_version, &actions, "CAP_SETGID"));
+        }
     }
 
     #[test]
