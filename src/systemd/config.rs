@@ -115,6 +115,24 @@ impl UnitConfig {
                 vals
             })
     }
+
+    /// Get the last value of a setting that parses as a boolean, following systemd's `parse_boolean()`
+    pub(crate) fn boolean(&self, section: &str, key: &str) -> Option<bool> {
+        // Unlike list settings, an empty assignment is an invalid value, not a reset
+        self.0
+            .iter()
+            .filter(|s| s.name == section)
+            .flat_map(|s| &s.assignments)
+            .filter(|(k, _)| k == key)
+            .rev()
+            .find_map(|(_, value)| match value.to_ascii_lowercase().as_str() {
+                // Values meaning true
+                "1" | "yes" | "y" | "true" | "t" | "on" => Some(true),
+                // Values meaning false
+                "0" | "no" | "n" | "false" | "f" | "off" => Some(false),
+                _ => None,
+            })
+    }
 }
 
 /// Parse an `Exec*=` value into its commands, following systemd's `config_parse_exec()`
@@ -242,6 +260,25 @@ VAR=`cd /usr/bin/..; /usr/bin/galera_recovery`; [ $? -eq 0 ] \
             vec![r"1\\", "2"]
         );
         assert_eq!(parse(b"[Service]\nA=1\\").values("Service", "A"), vec!["1"]);
+    }
+
+    #[test]
+    fn boolean_last_valid_value() {
+        for (content, expected) in [
+            ("", None),
+            ("A=yes\n", Some(true)),
+            ("A=On\nA=0\n", Some(false)),
+            ("A=F\nA=T\n", Some(true)),
+            ("A=y\nA=maybe\n", Some(true)),
+            ("A=maybe\n", None),
+            ("A=n\nA=\n", Some(false)),
+            ("A=no\n[Service]\nA=On\nB=no\n[Unit]\nA=no\n", Some(true)),
+        ] {
+            assert_eq!(
+                parse(format!("[Service]\n{content}").as_bytes()).boolean("Service", "A"),
+                expected
+            );
+        }
     }
 
     #[test]

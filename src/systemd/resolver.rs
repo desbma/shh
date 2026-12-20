@@ -7,10 +7,7 @@ use std::{
 
 use itertools::Itertools as _;
 
-use super::{
-    ListOptionValue,
-    options::{OptionUpdater, merge_option_paths},
-};
+use super::{ListOptionValue, options::merge_option_paths};
 use crate::{
     cl::HardeningOptions,
     summarize::ProgramAction,
@@ -41,17 +38,24 @@ fn merge_options(
     options.append(&mut to_append);
 }
 
-/// Check how compatible an effect is with program actions, a working directory, and the host paths the options resolved
-/// before it require
+/// Check how compatible an effect of an option is with program actions, a working directory, and the host paths the
+/// options resolved before it require
 fn actions_compatible(
     eff: &OptionValueEffect,
-    actions: &[ProgramAction],
+    opt: &OptionDescription,
+    all_actions: &[ProgramAction],
+    sandboxed_actions: &[ProgramAction],
     working_dir: &Path,
     required_paths: &[&Path],
-    updater: Option<&dyn OptionUpdater>,
 ) -> ActionOptionEffectCompatibility {
+    let updater = opt.updater;
     let mut subeffs: Vec<Cow<'_, OptionValueEffect>> = eff.iter().map(Cow::Borrowed).collect();
     for subeff in &mut subeffs {
+        let actions = if opt.reaches_unsandboxed_commands || subeff.reaches_every_command() {
+            all_actions
+        } else {
+            sandboxed_actions
+        };
         loop {
             let mut changed = false;
             for (i, action) in actions.iter().enumerate() {
@@ -127,20 +131,26 @@ fn actions_compatible(
 
 /// Filter a list option against the actions
 fn resolve_list(
-    opt_name: &'static str,
+    opt: &OptionDescription,
     list: &ListOptionValue,
     effects: &[OptionValueEffect],
     actions: &[ProgramAction],
+    sandboxed_actions: &[ProgramAction],
     working_dir: &Path,
     required_paths: &[&Path],
-    updater: Option<&dyn OptionUpdater>,
 ) -> Option<Vec<OptionWithValue<&'static str>>> {
     debug_assert_eq!(list.values.len(), effects.len());
     let mut changed_options = Vec::new();
     let mut enabled_list_vals = Vec::new();
     for (list_val, list_val_eff) in list.values.iter().zip(effects) {
-        let compatible =
-            actions_compatible(list_val_eff, actions, working_dir, required_paths, updater);
+        let compatible = actions_compatible(
+            list_val_eff,
+            opt,
+            actions,
+            sandboxed_actions,
+            working_dir,
+            required_paths,
+        );
         let enable_opt_val = match list.mode {
             ListMode::WhiteList => {
                 matches!(compatible, ActionOptionEffectCompatibility::Incompatible)
@@ -166,7 +176,7 @@ fn resolve_list(
         return (!changed_options.is_empty()).then_some(changed_options);
     }
     let mut options = vec![OptionWithValue {
-        name: opt_name,
+        name: opt.name,
         value: OptionValue::List(Box::new(ListOptionValue {
             values: enabled_list_vals,
             ..list.to_owned()
@@ -176,9 +186,12 @@ fn resolve_list(
     Some(options)
 }
 
+/// Find the options compatible with the actions of all commands, those sparing the commands run without sandboxing
+/// checked against the actions of the others
 pub(crate) fn resolve(
     opts: &Vec<OptionDescription>,
     actions: &[ProgramAction],
+    sandboxed_actions: &[ProgramAction],
     working_dir: &Path,
     hardening_opts: &HardeningOptions,
 ) -> Vec<OptionWithValue<&'static str>> {
@@ -195,10 +208,11 @@ pub(crate) fn resolve(
                 } => {
                     match actions_compatible(
                         effect,
+                        opt,
                         actions,
+                        sandboxed_actions,
                         working_dir,
                         &required_paths,
-                        opt.updater,
                     ) {
                         ActionOptionEffectCompatibility::Compatible => {
                             resolved_opts.push(OptionWithValue {
@@ -218,13 +232,13 @@ pub(crate) fn resolve(
                         unreachable!()
                     };
                     let Some(options) = resolve_list(
-                        opt.name,
+                        opt,
                         list,
                         effects,
                         actions,
+                        sandboxed_actions,
                         working_dir,
                         &required_paths,
-                        opt.updater,
                     ) else {
                         continue;
                     };
@@ -301,6 +315,7 @@ mod tests {
                 privileges: &ProcessPrivileges::ROOT,
                 root,
                 hardening_opts: &hardening_opts,
+                unsandboxed_commands: false,
             }),
             hardening_opts,
         )
@@ -342,7 +357,48 @@ mod tests {
             privileges,
             root: root.path(),
             hardening_opts,
+            unsandboxed_commands: false,
         })
+    }
+
+    /// Build options for a unit holding unsandboxed commands, within a root holding the usual entries
+    fn test_options_unsandboxed(
+        sd_version: &SystemdVersion,
+        instance_kind: &systemd::InstanceKind,
+        names: &[&str],
+        base_opts: HardeningOptions,
+    ) -> (Vec<OptionDescription>, HardeningOptions) {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["etc", "tmp", "usr", "var"] {
+            fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        let hardening_opts = HardeningOptions {
+            systemd_options: Some(names.iter().map(|n| (*n).to_owned()).collect()),
+            ..base_opts
+        };
+        (
+            build_options(&OptionContext {
+                systemd_version: sd_version,
+                kernel_version: &KernelVersion::new(6, 4, 0),
+                sysctl_state: &sysctl::State::all(),
+                instance_kind,
+                privileges: &ProcessPrivileges::ROOT,
+                root: root.path(),
+                hardening_opts: &hardening_opts,
+                unsandboxed_commands: true,
+            }),
+            hardening_opts,
+        )
+    }
+
+    /// Resolve options for the actions of sandboxed commands
+    fn resolve(
+        opts: &Vec<OptionDescription>,
+        actions: &[ProgramAction],
+        working_dir: &Path,
+        hardening_opts: &HardeningOptions,
+    ) -> Vec<OptionWithValue<&'static str>> {
+        super::resolve(opts, actions, actions, working_dir, hardening_opts)
     }
 
     /// Resolve options, and format them
@@ -356,6 +412,25 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect()
+    }
+
+    /// Resolve options for the actions of all commands and those of the sandboxed ones, and format them
+    fn resolve_strings_unsandboxed(
+        opts: &Vec<OptionDescription>,
+        actions: &[ProgramAction],
+        sandboxed_actions: &[ProgramAction],
+        hardening_opts: &HardeningOptions,
+    ) -> Vec<String> {
+        super::resolve(
+            opts,
+            actions,
+            sandboxed_actions,
+            Path::new("/"),
+            hardening_opts,
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect()
     }
 
     /// Tell whether `CapabilityBoundingSet` drops a capability for program actions on a kernel version
@@ -372,6 +447,7 @@ mod tests {
             privileges: &ProcessPrivileges::ROOT,
             root: tempfile::tempdir().unwrap().path(),
             hardening_opts: &hardening_opts,
+            unsandboxed_commands: false,
         });
         let candidates = resolve(&opts, actions, Path::new("/"), &hardening_opts);
         assert_eq!(candidates.len(), 1);
@@ -666,6 +742,206 @@ mod tests {
     }
 
     #[test]
+    fn resolve_unsandboxed_command() {
+        let (opts, hardening_opts) = test_options_unsandboxed(
+            &SystemdVersion::new(257, 0),
+            &systemd::InstanceKind::System,
+            &[
+                "ProtectSystem",
+                "PrivateDevices",
+                "SocketBindDeny",
+                "SystemCallFilter",
+            ],
+            HardeningOptions::standard(),
+        );
+        let sandboxed = [
+            ProgramAction::CommandStart,
+            ProgramAction::Syscalls(["read".parse().unwrap()].into()),
+        ];
+        let unsandboxed = [
+            ProgramAction::CommandStart,
+            ProgramAction::Write("/etc/plop.conf".into()),
+            ProgramAction::Syscalls(["mount".parse().unwrap()].into()),
+            ProgramAction::NetworkActivity(
+                NetworkActivity {
+                    af: SocketFamily::Ipv4,
+                    socket_type: SocketType::Stream,
+                    kind: NetworkActivityKind::Bind,
+                    local_port: Some(LocalPort::Fixed(NonZeroU16::new(8080).unwrap())),
+                    address: ActivityAddress::Ip("127.0.0.1".parse::<IpAddr>().unwrap()),
+                }
+                .into(),
+            ),
+            ProgramAction::Read("/dev/sda".into()),
+        ];
+        let actions = [unsandboxed.as_slice(), &sandboxed].concat();
+        let candidates = resolve_strings_unsandboxed(&opts, &actions, &sandboxed, &hardening_opts);
+        // The options sparing the unsandboxed command ignore its write and its syscalls, the others count its bind
+        // and its device read
+        assert_eq!(candidates[0], "ProtectSystem=strict");
+        assert_eq!(
+            candidates[1],
+            "SocketBindDeny=ipv4:udp\nSocketBindDeny=ipv6:tcp\nSocketBindDeny=ipv6:udp"
+        );
+        assert!(
+            candidates[2].starts_with("SystemCallFilter=")
+                && candidates[2].contains("@mount:EPERM")
+        );
+        assert_eq!(candidates.len(), 3);
+
+        // The same actions from a sandboxed command
+        let candidates = resolve_strings_unsandboxed(&opts, &actions, &actions, &hardening_opts);
+        assert_eq!(candidates[0], "ProtectSystem=true");
+        assert!(!candidates[2].contains("@mount:EPERM"));
+
+        // The address family filter spares the unsandboxed command's bind, the IP address filter counts it
+        let (opts, hardening_opts) = test_options_unsandboxed(
+            &SystemdVersion::new(257, 0),
+            &systemd::InstanceKind::System,
+            &["RestrictAddressFamilies", "PrivateNetwork", "IPAddressDeny"],
+            HardeningOptions::strict(),
+        );
+        assert_eq!(
+            resolve_strings_unsandboxed(&opts, &actions, &sandboxed, &hardening_opts),
+            [
+                "RestrictAddressFamilies=none",
+                "IPAddressDeny=any",
+                "IPAddressAllow=127.0.0.1"
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_unsandboxed_command_mount_namespace() {
+        // An unsandboxed command runs in the mount namespace of the unit
+        let (opts, hardening_opts) = test_options_unsandboxed(
+            &SystemdVersion::new(257, 0),
+            &systemd::InstanceKind::System,
+            &[
+                "ProtectSystem",
+                "ProtectKernelModules",
+                "PrivateMounts",
+                "LockPersonality",
+            ],
+            HardeningOptions::standard(),
+        );
+        let actions = [
+            ProgramAction::CommandStart,
+            ProgramAction::HostMountNamespace,
+        ];
+        assert_eq!(
+            resolve_strings_unsandboxed(&opts, &actions, &[], &hardening_opts),
+            ["LockPersonality=true"]
+        );
+    }
+
+    #[test]
+    fn resolve_private_tmp_unsandboxed_commands() {
+        // Temporary directories are conservatively modeled as unshared when unsandboxed commands are present
+        for sd_version in [SystemdVersion::new(254, 0), SystemdVersion::new(257, 0)] {
+            let (opts, hardening_opts) = test_options_unsandboxed(
+                &sd_version,
+                &systemd::InstanceKind::System,
+                &["PrivateTmp"],
+                HardeningOptions::standard(),
+            );
+            let create = [
+                ProgramAction::CommandStart,
+                ProgramAction::Create("/tmp/data".into()),
+            ];
+            let read = [
+                ProgramAction::CommandStart,
+                ProgramAction::Read("/tmp/data".into()),
+            ];
+            let actions = [create.as_slice(), &read].concat();
+            // Created by the unsandboxed command, by the sandboxed one, then by a sandboxed one for another
+            for sandboxed in [read.as_slice(), &create, &actions] {
+                assert!(
+                    resolve_strings_unsandboxed(&opts, &actions, sandboxed, &hardening_opts)
+                        .is_empty()
+                );
+            }
+            // A command reading back its own file
+            let actions = [create.as_slice(), &read[1..]].concat();
+            for sandboxed in [[].as_slice(), &actions] {
+                assert_eq!(
+                    resolve_strings_unsandboxed(&opts, &actions, sandboxed, &hardening_opts).len(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_inaccessible_paths_user_unsandboxed_commands() {
+        // The user manager fails to start an unsandboxed command of a unit with a `TemporaryFileSystem=`
+        let actions = [
+            ProgramAction::CommandStart,
+            ProgramAction::Read("/etc/hostname".into()),
+        ];
+        for (instance_kind, expected) in [
+            (
+                systemd::InstanceKind::System,
+                vec![
+                    "InaccessiblePaths=-/tmp -/usr -/var",
+                    "TemporaryFileSystem=/etc:ro",
+                    "BindReadOnlyPaths=-/etc/hostname",
+                    "PrivateMounts=true",
+                ],
+            ),
+            (
+                systemd::InstanceKind::User,
+                vec!["InaccessiblePaths=-/tmp -/usr -/var"],
+            ),
+        ] {
+            let (opts, hardening_opts) = test_options_unsandboxed(
+                &SystemdVersion::new(257, 0),
+                &instance_kind,
+                &["InaccessiblePaths"],
+                HardeningOptions {
+                    filesystem_whitelisting: true,
+                    ..HardeningOptions::standard()
+                },
+            );
+            assert_eq!(
+                resolve_strings_unsandboxed(&opts, &actions, &[], &hardening_opts),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_no_exec_paths_unsandboxed_creation() {
+        // A sandboxed command executes a file an unsandboxed command creates after its mounts are set up
+        let (opts, hardening_opts) = test_options_unsandboxed(
+            &SystemdVersion::new(257, 0),
+            &systemd::InstanceKind::System,
+            &["NoExecPaths"],
+            HardeningOptions {
+                filesystem_whitelisting: true,
+                ..HardeningOptions::standard()
+            },
+        );
+        let sandboxed = [
+            ProgramAction::CommandStart,
+            ProgramAction::Exec("/var/lib/service/helper".into()),
+        ];
+        let unsandboxed = [
+            ProgramAction::CommandStart,
+            ProgramAction::Create("/var/lib/service/helper".into()),
+        ];
+        let actions = [sandboxed.as_slice(), &unsandboxed].concat();
+        assert_eq!(
+            resolve_strings_unsandboxed(&opts, &actions, &sandboxed, &hardening_opts),
+            [
+                "NoExecPaths=-/",
+                "ExecPaths=-/var/lib/service",
+                "PrivateMounts=true"
+            ]
+        );
+    }
+
+    #[test]
     fn resolve_symlinked_mount_paths() {
         let _ = simple_logger::SimpleLogger::new().init();
 
@@ -957,6 +1233,7 @@ mod tests {
             },
             root: root.path(),
             hardening_opts: &hardening_opts,
+            unsandboxed_commands: false,
         });
         assert_eq!(
             resolve_strings(&opts, &actions, Path::new("/home"), &hardening_opts),
@@ -3660,6 +3937,7 @@ mod tests {
                 privileges: &ProcessPrivileges::ROOT,
                 root: tempfile::tempdir().unwrap().path(),
                 hardening_opts: &hardening_opts,
+                unsandboxed_commands: false,
             })
             .iter()
             .map(|opt| opt.name)

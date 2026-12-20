@@ -176,6 +176,7 @@ impl OptionSpec for ProtectSystem {
                 },
             ],
             updater: None,
+            reaches_unsandboxed_commands: false,
         }
     }
 }
@@ -237,6 +238,7 @@ impl OptionSpec for ProtectHome {
                 },
             ],
             updater: None,
+            reaches_unsandboxed_commands: false,
         }
     }
 }
@@ -255,15 +257,13 @@ impl OptionSpec for PrivateTmp {
 
     fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
         let tmp_paths = ["/tmp", "/var/tmp"].map(|p| ctx.mount_path(p));
-        // `true` binds one host directory for every command of the service
-        let mut possible_values = vec![OptionValueDescription {
-            value: OptionValue::Boolean(true),
-            desc: OptionEffect::simple(OptionValueEffect::Multiple(
+        let effect = |shared| {
+            OptionEffect::simple(OptionValueEffect::Multiple(
                 tmp_paths
                     .iter()
                     .map(|p| {
                         OptionValueEffect::EmptyMount(EmptyPathDescription {
-                            shared: true,
+                            shared,
                             ..EmptyPathDescription::base(p)
                         })
                     })
@@ -271,27 +271,26 @@ impl OptionSpec for PrivateTmp {
                         DeniableAction::HostMountNamespace,
                     )))
                     .collect(),
-            )),
+            ))
+        };
+        // `true` binds one host directory for every command of the service run with sandboxing, the others keeping
+        // the host's
+        let mut possible_values = vec![OptionValueDescription {
+            value: OptionValue::Boolean(true),
+            desc: effect(!ctx.unsandboxed_commands),
         }];
         if ctx.systemd_min_version(257, 0) {
-            // `disconnected` mounts a tmpfs for each command
+            // `disconnected` mounts a tmpfs for each sandboxed command
             possible_values.push(OptionValueDescription {
                 value: OptionValue::String("disconnected".into()),
-                desc: OptionEffect::simple(OptionValueEffect::Multiple(
-                    tmp_paths
-                        .iter()
-                        .map(|p| OptionValueEffect::EmptyMount(EmptyPathDescription::base(p)))
-                        .chain(iter::once(OptionValueEffect::DenyAction(
-                            DeniableAction::HostMountNamespace,
-                        )))
-                        .collect(),
-                )),
+                desc: effect(false),
             });
         }
         OptionDescription {
             name: "PrivateTmp",
             possible_values,
             updater: None,
+            reaches_unsandboxed_commands: true,
         }
     }
 }
@@ -411,6 +410,7 @@ impl OptionSpec for ProtectKernelTunables {
             .collect(),
         );
         OptionDescription::boolean("ProtectKernelTunables", seccomp_effect(ctx, effect))
+            .sparing_unsandboxed_commands()
     }
 }
 
@@ -439,6 +439,7 @@ impl OptionSpec for ProtectKernelModules {
             drop_capability(capctl::Cap::SYS_MODULE),
         ]);
         OptionDescription::boolean("ProtectKernelModules", seccomp_effect(ctx, effect))
+            .sparing_unsandboxed_commands()
     }
 }
 
@@ -466,6 +467,7 @@ impl OptionSpec for ProtectKernelLogs {
             drop_capability(capctl::Cap::SYSLOG),
         ]);
         OptionDescription::boolean("ProtectKernelLogs", seccomp_effect(ctx, effect))
+            .sparing_unsandboxed_commands()
     }
 }
 
@@ -486,6 +488,7 @@ impl OptionSpec for ProtectControlGroups {
                 OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
             ]),
         )
+        .sparing_unsandboxed_commands()
     }
 }
 
@@ -514,6 +517,7 @@ impl OptionSpec for ProtectProc {
                 OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
             ]),
         )
+        .sparing_unsandboxed_commands()
     }
 }
 
@@ -537,6 +541,7 @@ impl OptionSpec for ProcSubset {
                 OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace),
             ]),
         )
+        .sparing_unsandboxed_commands()
     }
 }
 
@@ -555,6 +560,7 @@ impl OptionSpec for LockPersonality {
                 OptionValueEffect::DenySyscalls(DenySyscalls::Single("personality")),
             ),
         )
+        .sparing_unsandboxed_commands()
     }
 }
 
@@ -575,6 +581,7 @@ impl OptionSpec for RestrictRealtime {
             OptionValueEffect::DenySyscalls(DenySyscalls::Single("sched_setattr")),
         ]);
         OptionDescription::boolean("RestrictRealtime", seccomp_effect(ctx, effect))
+            .sparing_unsandboxed_commands()
     }
 }
 
@@ -600,6 +607,7 @@ impl OptionSpec for ProtectClock {
             "ProtectClock",
             seccomp_effect(ctx, OptionValueEffect::Multiple(effects)),
         )
+        .sparing_unsandboxed_commands()
     }
 }
 
@@ -614,6 +622,7 @@ impl OptionSpec for MemoryDenyWriteExecute {
             OptionValueEffect::DenyAction(DeniableAction::WriteExecuteMemoryMapping),
         ]);
         OptionDescription::boolean("MemoryDenyWriteExecute", seccomp_effect(ctx, effect))
+            .sparing_unsandboxed_commands()
     }
 }
 
@@ -630,6 +639,7 @@ impl OptionSpec for SystemCallArchitectures {
                 OptionValueEffect::DenyAction(DeniableAction::CompatSyscall),
             ),
         )
+        .sparing_unsandboxed_commands()
     }
 }
 
@@ -661,6 +671,7 @@ impl OptionSpec for ReadOnlyPaths {
                 ])),
             }],
             updater: Some(self),
+            reaches_unsandboxed_commands: true,
         }
     }
 }
@@ -802,7 +813,10 @@ impl OptionSpec for InaccessiblePaths {
         OptionDescription {
             name: "InaccessiblePaths",
             possible_values,
-            updater: Some(self),
+            // A user manager fails to start a command run without sandboxing in a unit with a
+            // `TemporaryFileSystem=`
+            updater: (ctx.is_system_instance() || !ctx.unsandboxed_commands).then_some(self),
+            reaches_unsandboxed_commands: true,
         }
     }
 }
@@ -975,6 +989,9 @@ impl OptionSpec for NoExecPaths {
                 ])),
             }],
             updater: Some(self),
+            // systemd spares the commands run without sandboxing, but an exception entry one of them creates is
+            // missing from the mounts of the commands started before
+            reaches_unsandboxed_commands: true,
         }
     }
 }
@@ -1090,6 +1107,7 @@ impl OptionSpec for RestrictAddressFamilies {
                 ),
             }],
             updater: None,
+            reaches_unsandboxed_commands: false,
         }
     }
 }
@@ -1182,6 +1200,7 @@ impl OptionSpec for SocketBindDeny {
                 ),
             }],
             updater: ctx.hardening_opts.network_firewalling.then_some(self),
+            reaches_unsandboxed_commands: true,
         }
     }
 }
@@ -1286,6 +1305,7 @@ impl OptionSpec for IpAddressDeny {
                 )),
             }],
             updater: Some(self),
+            reaches_unsandboxed_commands: true,
         }
     }
 }
@@ -1580,6 +1600,7 @@ impl OptionSpec for CapabilityBoundingSet {
                 ),
             }],
             updater: None,
+            reaches_unsandboxed_commands: false,
         }
     }
 }
@@ -1643,6 +1664,7 @@ impl OptionSpec for SystemCallFilter {
                 ),
             }],
             updater: None,
+            reaches_unsandboxed_commands: false,
         }
     }
 }

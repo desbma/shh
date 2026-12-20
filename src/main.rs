@@ -285,9 +285,10 @@ fn main() -> anyhow::Result<()> {
                     privileges: &privileges,
                     root: Path::new("/"),
                     hardening_opts: &hardening_opts,
+                    unsandboxed_commands: false,
                 });
                 let resolved_opts =
-                    systemd::resolve(&sd_opts, &actions, &working_dir, &hardening_opts);
+                    systemd::resolve(&sd_opts, &actions, &actions, &working_dir, &hardening_opts);
 
                 // Report
                 systemd::report_options(resolved_opts);
@@ -312,36 +313,52 @@ fn main() -> anyhow::Result<()> {
                 privileges: &process_privileges()?,
                 root: Path::new("/"),
                 hardening_opts: &hardening_opts,
+                unsandboxed_commands: paths.iter().any(|p| p.unsandboxed),
             });
 
             // Load and merge profile data
             let profiles = paths
                 .iter()
-                .map(|path| profile::read(path))
+                .map(|p| profile::read(&p.path))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             // An instance started before its unit was profiled ran no profiled command
             if profiles.iter().all(Option::is_none) {
-                log::info!("No profile data in {paths:?}, the service instance was not profiled");
+                log::info!(
+                    "No profile data in {paths:?}, the service instance was not profiled",
+                    paths = paths.iter().map(|p| &p.path).collect::<Vec<_>>()
+                );
                 return Ok(());
             }
             let mut actions: Vec<summarize::ProgramAction> = Vec::new();
-            for (path, profile) in paths.iter().zip(profiles) {
-                actions.push(summarize::ProgramAction::CommandStart);
-                actions.extend(
+            // Actions of the commands the service manager runs with sandboxing
+            let mut sandboxed_actions = Vec::new();
+            for (cl::ProfileDataPath { path, unsandboxed }, profile) in paths.iter().zip(profiles) {
+                let mut command_actions = vec![summarize::ProgramAction::CommandStart];
+                command_actions.extend(
                     profile.with_context(|| format!("Missing profile data file {path:?}"))?,
                 );
+                if !unsandboxed {
+                    sandboxed_actions.extend_from_slice(&command_actions);
+                }
+                actions.append(&mut command_actions);
             }
             log::debug!("{actions:?}");
 
             // Resolve
             let working_dir = env::current_dir().context("Failed to read current directory")?;
-            let resolved_opts = systemd::resolve(&sd_opts, &actions, &working_dir, &hardening_opts);
+            let resolved_opts = systemd::resolve(
+                &sd_opts,
+                &actions,
+                &sandboxed_actions,
+                &working_dir,
+                &hardening_opts,
+            );
 
             // Report
             systemd::report_options(resolved_opts);
 
             // Remove profile data files
-            for path in paths {
+            for cl::ProfileDataPath { path, .. } in paths {
                 fs::remove_file(&path)
                     .with_context(|| format!("Failed to remove profile file {path:?}"))?;
             }
@@ -467,6 +484,7 @@ fn main() -> anyhow::Result<()> {
                 privileges: &systemd::ProcessPrivileges::ROOT,
                 root: Path::new("/"),
                 hardening_opts: &cl::HardeningOptions::strict(),
+                unsandboxed_commands: false,
             });
             sd_opts.sort_unstable_by_key(|o| o.name);
             {

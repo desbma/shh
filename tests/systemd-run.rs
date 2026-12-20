@@ -6,6 +6,7 @@
 mod tests {
     use std::{
         env,
+        ffi::OsString,
         fs::{self, Permissions},
         io::{BufRead as _, Write as _},
         iter,
@@ -273,14 +274,16 @@ check(libc.shmctl(shmid, IPC_RMID, None))
         cmd: &[&str],
         shh_opts_sets: &[Vec<&'static str>],
     ) -> impl Iterator<Item = Vec<String>> {
-        generate_service_options(Path::new("."), &[cmd], shh_opts_sets)
+        generate_service_options(Path::new("."), &[cmd], &[], shh_opts_sets)
     }
 
     /// Profile each command of a service once with `shh run`, and generate systemd options from their merged
-    /// profiles with each `shh` option set, both from a working directory, logging the set as its options are taken
+    /// profiles with each `shh` option set, the profiles at `unsandboxed` indices merged as those of commands run
+    /// without sandboxing, both from a working directory, logging the set as its options are taken
     fn generate_service_options<'a>(
         working_dir: &Path,
         cmds: &[&[&str]],
+        unsandboxed: &[usize],
         shh_opts_sets: &'a [Vec<&'static str>],
     ) -> impl Iterator<Item = Vec<String>> + use<'a> {
         let bin = shh_bin();
@@ -290,7 +293,13 @@ check(libc.shmctl(shmid, IPC_RMID, None))
             cmd.current_dir(working_dir).arg(subcommand);
             cmd
         };
-        generate_profiled_options(&shh_cmd, profile_dir.path(), cmds, shh_opts_sets)
+        generate_profiled_options(
+            &shh_cmd,
+            profile_dir.path(),
+            cmds,
+            unsandboxed,
+            shh_opts_sets,
+        )
     }
 
     /// Profile a command in a system service of the test user, into a directory it can write, and return, for every
@@ -330,17 +339,18 @@ check(libc.shmctl(shmid, IPC_RMID, None))
                 .args(if run { run_args } else { &[] });
             systemd_run_cmd
         };
-        generate_profiled_options(&shh_cmd, dir, &[cmd], &ALL_SHH_RUN_OPTS)
+        generate_profiled_options(&shh_cmd, dir, &[cmd], &[], &ALL_SHH_RUN_OPTS)
             .map(move |sd_opts| properties.iter().cloned().chain(sd_opts).collect())
     }
 
     /// Profile each command once with `shh run` into a directory, and generate systemd options from their merged
-    /// profiles with each `shh` option set, running `shh` subcommands through `shh_cmd`, logging the set as its
-    /// options are taken
+    /// profiles with each `shh` option set, the profiles at `unsandboxed` indices merged as those of commands run
+    /// without sandboxing, running `shh` subcommands through `shh_cmd`, logging the set as its options are taken
     fn generate_profiled_options<'a>(
         shh_cmd: &dyn Fn(&str) -> Command,
         profile_dir: &Path,
         cmds: &[&[&str]],
+        unsandboxed: &[usize],
         shh_opts_sets: &'a [Vec<&'static str>],
     ) -> impl Iterator<Item = Vec<String>> + use<'a> {
         let profiles: Vec<_> = cmds
@@ -362,10 +372,12 @@ check(libc.shmctl(shmid, IPC_RMID, None))
             .iter()
             .map(|shh_opts| {
                 // Preserve the original profiles for subsequent option sets
-                let profile_copies = profiles.iter().map(|profile| {
+                let profile_copies = profiles.iter().enumerate().map(|(i, profile)| {
                     let copy = profile.with_extension("merged");
                     fs::copy(profile, &copy).unwrap();
-                    copy
+                    let mut arg = OsString::from(if unsandboxed.contains(&i) { "+" } else { "" });
+                    arg.push(copy);
+                    arg
                 });
                 let output = shh_cmd("merge-profile-data")
                     .args(shh_opts)
@@ -787,7 +799,7 @@ check(libc.shmctl(shmid, IPC_RMID, None))
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         for (shh_opts, merged_sd_opts) in iter::zip(
             &shh_opts_sets,
-            generate_service_options(dir.path(), &[&cmd], &shh_opts_sets),
+            generate_service_options(dir.path(), &[&cmd], &[], &shh_opts_sets),
         ) {
             let output = Command::new(shh_bin())
                 .current_dir(&dir)
@@ -2611,7 +2623,9 @@ else:
             let dir = tempfile::tempdir_in(parent).unwrap();
             let working_dir = format!("WorkingDirectory={dir}", dir = dir.path().to_str().unwrap());
             for cmd in [["true"].as_slice(), &["rm", "-f", "missing/entry"]] {
-                for mut sd_opts in generate_service_options(dir.path(), &[cmd], &ALL_SHH_RUN_OPTS) {
+                for mut sd_opts in
+                    generate_service_options(dir.path(), &[cmd], &[], &ALL_SHH_RUN_OPTS)
+                {
                     sd_opts.push(working_dir.clone());
                     let _ = systemd_run(cmd, &sd_opts, false);
                 }
@@ -3057,7 +3071,7 @@ else:
             let pre_cmd = ["/bin/sh", "-c", &pre_script];
             let cmd = ["/bin/sh", "-c", &script];
             let all_sd_opts =
-                generate_service_options(Path::new("."), &[&pre_cmd, &cmd], &shh_opts_sets);
+                generate_service_options(Path::new("."), &[&pre_cmd, &cmd], &[], &shh_opts_sets);
             fs::remove_file(file).unwrap();
             for mut sd_opts in all_sd_opts {
                 // The commands share the /tmp of PrivateTmp=true
@@ -3069,6 +3083,37 @@ else:
                     fs::remove_file(file).unwrap();
                 }
             }
+        }
+    }
+
+    #[test]
+    fn systemd_run_unsandboxed_command() {
+        // An `ExecStartPre=+` command opens a device, writes a state file, and creates in /tmp the file the main
+        // command reads
+        let existing = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+        let file = existing.path().with_extension("new");
+        let file = file.to_str().unwrap();
+        let state_file = tempfile::NamedTempFile::new_in("/var/lib").unwrap();
+        let pre_script = format!(
+            ": < /dev/kmsg && echo x > {state_file} && echo y > {file}",
+            state_file = state_file.path().to_str().unwrap()
+        );
+        let script = format!("cat {file}");
+        let pre_cmd = ["/bin/sh", "-c", &pre_script];
+        let cmd = ["/bin/sh", "-c", &script];
+        let all_sd_opts =
+            generate_service_options(Path::new("."), &[&pre_cmd, &cmd], &[0], &ALL_SHH_RUN_OPTS);
+        fs::remove_file(file).unwrap();
+        for mut sd_opts in all_sd_opts {
+            // Its device rules and the private /tmp of the other commands reach the unsandboxed command, a read-only
+            // mount and the kernel log protection do not
+            assert!(!sd_opts.iter().any(|o| o.starts_with("PrivateDevices=")));
+            assert!(!sd_opts.iter().any(|o| o.starts_with("PrivateTmp=")));
+            assert!(sd_opts.contains(&"ProtectSystem=strict".to_owned()));
+            assert!(sd_opts.contains(&"ProtectKernelLogs=true".to_owned()));
+            sd_opts.push(format!(r#"ExecStartPre=+/bin/sh -c "{pre_script}""#));
+            let _ = systemd_run(&cmd, &sd_opts, false);
+            fs::remove_file(file).unwrap();
         }
     }
 
@@ -3100,8 +3145,12 @@ else:
                 let post_cmd = ["/bin/sh", "-c", &post_script];
                 // The main command is profiled alone, on the file the post command creates when they run together
                 fs::write(&file, "").unwrap();
-                let all_sd_opts =
-                    generate_service_options(Path::new("."), &[&cmd, &post_cmd], shh_opts_sets);
+                let all_sd_opts = generate_service_options(
+                    Path::new("."),
+                    &[&cmd, &post_cmd],
+                    &[],
+                    shh_opts_sets,
+                );
                 fs::remove_file(&file).unwrap();
                 for mut sd_opts in all_sd_opts {
                     sd_opts.push(format!(r#"ExecStartPost=/bin/sh -c "{post_script}""#));
@@ -3128,7 +3177,7 @@ else:
         // The main command is profiled alone, on the file the post command creates when they run together
         fs::copy("/bin/true", &file).unwrap();
         let all_sd_opts =
-            generate_service_options(Path::new("."), &[&cmd, &post_cmd], &shh_opts_sets);
+            generate_service_options(Path::new("."), &[&cmd, &post_cmd], &[], &shh_opts_sets);
         fs::remove_file(&file).unwrap();
         for mut sd_opts in all_sd_opts {
             sd_opts.push(format!(r#"ExecStartPost=/bin/sh -c "{post_script}""#));

@@ -1,10 +1,18 @@
 //! Command line interface
 
-use std::{ffi::OsString, num::NonZeroUsize, path::PathBuf};
+use std::{
+    ffi::{OsStr, OsString},
+    num::NonZeroUsize,
+    os::unix::ffi::OsStrExt as _,
+    path::PathBuf,
+};
 
 use clap::Parser;
 
 use crate::systemd;
+
+/// Prefix of a profile data path whose command the service manager runs without sandboxing
+pub(crate) const UNSANDBOXED_PATH_PREFIX: &str = "+";
 
 /// Command line arguments
 #[derive(Parser, Debug)]
@@ -29,6 +37,33 @@ pub(crate) enum HardeningMode {
     /// Will harden further and prevent circumventing restrictions of some options, but may increase the risk of
     /// breaking services. It is highly recommended to manually review the generated options.
     Aggressive,
+}
+
+/// Profile data path of a command
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Eq, PartialEq))]
+pub(crate) struct ProfileDataPath {
+    pub path: PathBuf,
+    /// The service manager runs the command without sandboxing
+    pub unsandboxed: bool,
+}
+
+impl From<OsString> for ProfileDataPath {
+    fn from(arg: OsString) -> Self {
+        match arg
+            .as_bytes()
+            .strip_prefix(UNSANDBOXED_PATH_PREFIX.as_bytes())
+        {
+            Some(path) => Self {
+                path: OsStr::from_bytes(path).into(),
+                unsandboxed: true,
+            },
+            None => Self {
+                path: arg.into(),
+                unsandboxed: false,
+            },
+        }
+    }
 }
 
 /// Capability granted to the profiling processes, and removed from the profiled command
@@ -164,9 +199,10 @@ pub(crate) enum Action {
         instance: ServiceInstance,
         #[command(flatten)]
         hardening_opts: HardeningOptions,
-        /// Profile data paths, in service command execution order
-        #[arg(num_args = 1.., required = true)]
-        paths: Vec<PathBuf>,
+        /// Profile data paths, in service command execution order, each prefixed with '+' if the service manager
+        /// runs its command without sandboxing
+        #[arg(required = true)]
+        paths: Vec<ProfileDataPath>,
     },
     /// Act on a systemd service unit
     #[clap(subcommand)]
@@ -302,6 +338,47 @@ mod tests {
             ]);
             assert_eq!(result.is_ok(), valid);
         }
+    }
+
+    #[test]
+    fn merge_profile_data_unsandboxed_paths() {
+        let args = Args::try_parse_from(
+            [
+                env!("CARGO_BIN_NAME"),
+                "merge-profile-data",
+                "+/run/a",
+                "/run/+b",
+                "./+c",
+            ]
+            .map(OsStr::new)
+            .into_iter()
+            .chain([OsStr::from_bytes(b"++d\xff")]),
+        )
+        .unwrap();
+        let Action::MergeProfileData { paths, .. } = args.action else {
+            panic!();
+        };
+        assert_eq!(
+            paths,
+            [
+                ProfileDataPath {
+                    path: "/run/a".into(),
+                    unsandboxed: true,
+                },
+                ProfileDataPath {
+                    path: "/run/+b".into(),
+                    unsandboxed: false,
+                },
+                ProfileDataPath {
+                    path: "./+c".into(),
+                    unsandboxed: false,
+                },
+                ProfileDataPath {
+                    path: OsStr::from_bytes(b"+d\xff").into(),
+                    unsandboxed: true,
+                },
+            ]
+        );
     }
 
     #[test]

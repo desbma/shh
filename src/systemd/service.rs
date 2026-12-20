@@ -21,7 +21,7 @@ use strum::VariantArray as _;
 
 use super::InstanceKind;
 use crate::{
-    cl::{HardeningOptions, TracerCapability},
+    cl::{HardeningOptions, TracerCapability, UNSANDBOXED_PATH_PREFIX},
     systemd::{
         JournalCursor,
         config::{self, UnitConfig},
@@ -32,9 +32,9 @@ use crate::{
 
 const PROFILING_FRAGMENT_NAME: &str = "profile";
 const HARDENING_FRAGMENT_NAME: &str = "harden";
-/// Command line prefix for `ExecStartXxx`= that bypasses all hardening options
+/// Command line prefix running the command without sandboxing
 /// See <https://www.freedesktop.org/software/systemd/man/255/systemd.service.html#Command%20lines>
-const PRIVILEGED_PREFIX: char = '+';
+const UNSANDBOXED_PREFIX: char = '+';
 
 pub(crate) struct Service {
     pub name: String,
@@ -205,6 +205,10 @@ impl Service {
                     .map(|cmds| (opt, cmds))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        // Control commands run without sandboxing too under this setting
+        let permissions_start_only = current_config
+            .boolean("Service", "PermissionsStartOnly")
+            .unwrap_or(false);
 
         // Write new fragment
         #[expect(clippy::unwrap_used)] // fragment_path guarantees by construction we have a parent
@@ -319,6 +323,7 @@ impl Service {
         // Wrap ExecStartXxx directives
         let mut profile_data_paths = Vec::new();
         for (exec_start_opt, cmds) in exec_start_cmds {
+            let unsandboxed_directive = exec_start_opt != "ExecStart" && permissions_start_only;
             if !cmds.is_empty() {
                 writeln!(fragment_file, "{exec_start_opt}=")?;
             }
@@ -330,34 +335,26 @@ impl Service {
             } in cmds
             {
                 let cmd = iter::once(&program).chain(&argv0).chain(&args).join(" ");
-                if prefixes.contains(PRIVILEGED_PREFIX) {
-                    // Write command unchanged
-                    writeln!(
-                        fragment_file,
-                        "{exec_start_opt}={prefixes}{argv0_prefix}{cmd}",
-                        argv0_prefix = if argv0.is_some() { "@" } else { "" },
-                    )?;
-                } else {
-                    let index = profile_data_paths.len() + 1;
-                    let profile = format!("%t/{profile_data_dir}/{index:03}");
-                    // The other prefixes apply to the command through `shh run`
-                    writeln!(
-                        fragment_file,
-                        "{exec_start_opt}={prefixes}{shh_bin} run {shh_common_args}{launcher_arg} -p {profile}{argv0_arg} -- {cmd}",
-                        argv0_arg = if argv0.is_some() { " --argv0" } else { "" },
-                    )?;
-                    profile_data_paths.push(profile);
+                let index = profile_data_paths.len() + 1;
+                let mut profile = format!("%t/{profile_data_dir}/{index:03}");
+                // The prefixes apply to the command through `shh run`
+                writeln!(
+                    fragment_file,
+                    "{exec_start_opt}={prefixes}{shh_bin} run {shh_common_args}{launcher_arg} -p {profile}{argv0_arg} -- {cmd}",
+                    argv0_arg = if argv0.is_some() { " --argv0" } else { "" },
+                )?;
+                if unsandboxed_directive || prefixes.contains(UNSANDBOXED_PREFIX) {
+                    profile.insert_str(0, UNSANDBOXED_PATH_PREFIX);
                 }
+                profile_data_paths.push(profile);
             }
         }
 
         // Add invocation that merges previous profiles
         writeln!(
             fragment_file,
-            "ExecStopPost={} merge-profile-data {} {}",
-            shh_bin,
-            shh_common_args,
-            profile_data_paths.join(" ")
+            "ExecStopPost={shh_bin} merge-profile-data {shh_common_args} {paths}",
+            paths = profile_data_paths.join(" ")
         )?;
 
         log::info!("Config fragment written in {fragment_path:?}");

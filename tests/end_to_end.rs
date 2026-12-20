@@ -515,55 +515,102 @@ mod tests {
     }
 
     #[test]
-    fn profile_fragment_privileged_commands() {
-        // `+` commands are written unchanged, the others are wrapped with their prefixes, each with its own profile
+    fn profile_fragment_unsandboxed_commands() {
+        // Every command is wrapped with its prefixes and its own profile, and the merge is told which ones the service
+        // manager runs without sandboxing
         let service_name = "shh-privileged-test";
         let unit_path = format!("/run/systemd/system/{service_name}.service");
         let profiling_fragment_dir = format!("/run/systemd/system/{service_name}.service.d");
+        // `PermissionsStartOnly=` runs the unprefixed control commands without sandboxing
+        for (permissions_start_only, marker) in [("yes", "+"), ("no", "")] {
+            fs::write(
+                &unit_path,
+                format!(
+                    "[Service]\nType=oneshot\nPermissionsStartOnly={permissions_start_only}\nExecStartPre=/bin/true\n\
+                     ExecStart=!/bin/true ; -@+/bin/echo label x ; +/bin/true ; !!/bin/echo y\n\
+                     ExecStartPost=/bin/true\n"
+                ),
+            )
+            .unwrap();
+            daemon_reload();
+            assert_service_command_succeeds(
+                Command::new(shh_bin()).args([
+                    "service",
+                    "start-profile",
+                    service_name,
+                    "--no-restart",
+                ]),
+                service_name,
+            );
+
+            let fragment =
+                fs::read_to_string(format!("{profiling_fragment_dir}/zz_shh-profile.conf"))
+                    .unwrap();
+            let profile_data_dir = fragment
+                .lines()
+                .find_map(|l| l.strip_prefix("RuntimeDirectory="))
+                .unwrap();
+            let fragment = fragment
+                .replace(profile_data_dir, "DIR")
+                .replace(&shh_bin(), "SHH");
+            let args = "-i system -m standard --merge-paths-threshold 5";
+            let run_args = format!("{args} --drop-caps dac_read_search,sys_ptrace");
+            assert_eq!(
+                fragment
+                    .lines()
+                    .filter(|l| l.starts_with("Exec"))
+                    .collect::<Vec<_>>(),
+                [
+                    "ExecStartPre=".to_owned(),
+                    format!("ExecStartPre=SHH run {run_args} -p %t/DIR/001 -- /bin/true"),
+                    "ExecStart=".to_owned(),
+                    format!("ExecStart=!SHH run {run_args} -p %t/DIR/002 -- /bin/true"),
+                    format!(
+                        "ExecStart=-+SHH run {run_args} -p %t/DIR/003 --argv0 -- /bin/echo label x"
+                    ),
+                    format!("ExecStart=+SHH run {run_args} -p %t/DIR/004 -- /bin/true"),
+                    format!("ExecStart=!!SHH run {run_args} -p %t/DIR/005 -- /bin/echo y"),
+                    "ExecStartPost=".to_owned(),
+                    format!("ExecStartPost=SHH run {run_args} -p %t/DIR/006 -- /bin/true"),
+                    format!(
+                        "ExecStopPost=SHH merge-profile-data {args} {marker}%t/DIR/001 %t/DIR/002 +%t/DIR/003 \
+                         +%t/DIR/004 %t/DIR/005 {marker}%t/DIR/006"
+                    ),
+                ]
+            );
+
+            fs::remove_dir_all(&profiling_fragment_dir).unwrap();
+        }
+        fs::remove_file(&unit_path).unwrap();
+        daemon_reload();
+    }
+
+    #[test]
+    fn profile_unsandboxed_commands() {
+        // A `+` command opening a device and reading the file the main command creates in /tmp runs as without
+        // profiling, while profiled and hardened
+        let service_name = "shh-unsandboxed-test";
+        let unit_path = format!("/run/systemd/system/{service_name}.service");
+        let file = format!("/tmp/{service_name}");
         fs::write(
             &unit_path,
-            "[Service]\nType=oneshot\n\
-             ExecStart=!/bin/true ; -@+/bin/echo label x ; +/bin/true ; !!/bin/echo y\n",
+            format!(
+                "[Service]\nType=oneshot\nRemainAfterExit=yes\n\
+                 ExecStart=/bin/sh -c 'echo x > {file}'\n\
+                 ExecStartPost=+/bin/sh -c ': < /dev/kmsg && cat {file}'\n"
+            ),
         )
         .unwrap();
         daemon_reload();
+
+        harden_service(service_name, || fs::remove_file(&file).unwrap(), &[vec![]]);
+
         assert_service_command_succeeds(
-            Command::new(shh_bin()).args([
-                "service",
-                "start-profile",
-                service_name,
-                "--no-restart",
-            ]),
+            Command::new("systemctl").args(["stop", service_name]),
             service_name,
         );
-
-        let fragment =
-            fs::read_to_string(format!("{profiling_fragment_dir}/zz_shh-profile.conf")).unwrap();
-        let profile_data_dir = fragment
-            .lines()
-            .find_map(|l| l.strip_prefix("RuntimeDirectory="))
-            .unwrap();
-        let fragment = fragment
-            .replace(profile_data_dir, "DIR")
-            .replace(&shh_bin(), "SHH");
-        let args = "-i system -m standard --merge-paths-threshold 5";
-        let run_args = format!("{args} --drop-caps dac_read_search,sys_ptrace");
-        assert_eq!(
-            fragment
-                .lines()
-                .filter(|l| l.starts_with("Exec"))
-                .collect::<Vec<_>>(),
-            [
-                "ExecStart=".to_owned(),
-                format!("ExecStart=!SHH run {run_args} -p %t/DIR/001 -- /bin/true"),
-                "ExecStart=-+@/bin/echo label x".to_owned(),
-                "ExecStart=+/bin/true".to_owned(),
-                format!("ExecStart=!!SHH run {run_args} -p %t/DIR/002 -- /bin/echo y"),
-                format!("ExecStopPost=SHH merge-profile-data {args} %t/DIR/001 %t/DIR/002"),
-            ]
-        );
-
-        fs::remove_dir_all(&profiling_fragment_dir).unwrap();
+        // Written again by the restart of `service reset`
+        fs::remove_file(&file).unwrap();
         fs::remove_file(&unit_path).unwrap();
         daemon_reload();
     }

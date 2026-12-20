@@ -74,10 +74,12 @@ pub(crate) struct OptionDescription {
     pub name: &'static str,
     pub possible_values: Vec<OptionValueDescription>,
     pub updater: Option<&'static dyn OptionUpdater>,
+    /// Whether the option reaches the commands run without sandboxing, beyond the effects reaching every command
+    pub reaches_unsandboxed_commands: bool,
 }
 
 impl OptionDescription {
-    /// Describe an option with a single value, with no updater
+    /// Describe an option with a single value, with no updater, applying to every command
     pub(crate) fn single(
         name: &'static str,
         value: OptionValue,
@@ -90,12 +92,21 @@ impl OptionDescription {
                 desc: OptionEffect::simple(effect),
             }],
             updater: None,
+            reaches_unsandboxed_commands: true,
         }
     }
 
-    /// Describe an option whose only value is `true`, with no updater
+    /// Describe an option whose only value is `true`, with no updater, applying to every command
     pub(crate) fn boolean(name: &'static str, effect: OptionValueEffect) -> Self {
         Self::single(name, OptionValue::Boolean(true), effect)
+    }
+
+    /// Mark the option as sparing the commands run without sandboxing
+    pub(crate) fn sparing_unsandboxed_commands(self) -> Self {
+        Self {
+            reaches_unsandboxed_commands: false,
+            ..self
+        }
     }
 
     pub(crate) fn write_markdown<W>(&self, w: &mut W) -> io::Result<()>
@@ -592,6 +603,14 @@ impl OptionValueEffect {
         }
     }
 
+    /// Check if a single (non-`Multiple`) effect applies to every command of the service, whatever its option
+    pub(crate) fn reaches_every_command(&self) -> bool {
+        matches!(
+            self,
+            OptionValueEffect::DenyAction(DeniableAction::HostMountNamespace)
+        )
+    }
+
     /// Check if a single (non-`Multiple`) effect is compatible with an action
     pub(crate) fn is_compatible_with(
         &self,
@@ -946,6 +965,8 @@ pub(crate) struct OptionContext<'a> {
     /// Root directory the paths options mount are resolved in
     pub root: &'a Path,
     pub hardening_opts: &'a HardeningOptions,
+    /// Whether the service has commands run without sandboxing
+    pub unsandboxed_commands: bool,
 }
 
 impl OptionContext<'_> {
