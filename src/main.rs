@@ -62,9 +62,33 @@ fn exec_losing_privileges<'a>(
     })
 }
 
-/// Replace the current process with a program, after removing capabilities from its inheritable and ambient sets
+/// Build the command line prefix running the profiled command through `shh exec`, empty if the command needs none
+fn launcher_args(
+    drop_caps: &[cl::TracerCapability],
+    argv0: Option<&OsStr>,
+) -> anyhow::Result<Vec<OsString>> {
+    if drop_caps.is_empty() && argv0.is_none() {
+        return Ok(Vec::new());
+    }
+    let shh_bin = env::current_exe().context("Failed to get current executable path")?;
+    let mut args = vec![shh_bin.into_os_string(), "exec".into()];
+    if !drop_caps.is_empty() {
+        args.extend(["--drop-caps".into(), drop_caps.iter().join(",").into()]);
+    }
+    if let Some(argv0) = argv0 {
+        let mut arg = OsString::from("--argv0=");
+        arg.push(argv0);
+        args.push(arg);
+    }
+    args.push("--".into());
+    Ok(args)
+}
+
+/// Replace the current process with a program, started with `argv0` when given, after removing capabilities from its
+/// inheritable and ambient sets
 fn exec_without_caps(
     caps: &[cl::TracerCapability],
+    argv0: Option<&OsStr>,
     program: &OsStr,
     args: &[OsString],
 ) -> anyhow::Result<()> {
@@ -77,8 +101,11 @@ fn exec_without_caps(
         });
     }
     rustix::thread::set_capabilities(None, sets).context("Failed to write capability sets")?;
-    Err(Command::new(program).args(args).exec())
-        .with_context(|| format!("Failed to execute {program:?}"))
+    let mut command = Command::new(program);
+    if let Some(argv0) = argv0 {
+        command.arg0(argv0);
+    }
+    Err(command.args(args).exec()).with_context(|| format!("Failed to execute {program:?}"))
 }
 
 fn edit_file(path: &Path) -> anyhow::Result<()> {
@@ -101,7 +128,7 @@ fn edit_file(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[expect(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn main() -> anyhow::Result<()> {
     // Init logger
     simple_logger::SimpleLogger::new()
@@ -120,11 +147,12 @@ fn main() -> anyhow::Result<()> {
     // Started under strace, before any other process whose exec the trace would show
     if let cl::Action::Exec {
         drop_caps,
+        argv0,
         program,
         args: program_args,
     } = &args.action
     {
-        return exec_without_caps(drop_caps, program, program_args);
+        return exec_without_caps(drop_caps, argv0.as_deref(), program, program_args);
     }
 
     // Get versions
@@ -155,11 +183,18 @@ fn main() -> anyhow::Result<()> {
             profile_data_path,
             strace_log_path,
             drop_caps,
+            argv0,
         } => {
             hardening_opts
                 .validate()
                 .context("Invalid command line options")?;
 
+            let argv0 = if argv0 {
+                anyhow::ensure!(command.len() > 1, "Missing argv[0] after the program");
+                Some(command.remove(1))
+            } else {
+                None
+            };
             let sysctl_state = sysctl::State::fetch()?;
 
             // Lock the profile data file before the trace starts, for readers to wait for it
@@ -168,20 +203,9 @@ fn main() -> anyhow::Result<()> {
                 .transpose()?;
 
             // Run strace
-            if !drop_caps.is_empty() {
-                let shh_bin =
-                    env::current_exe().context("Failed to get current executable path")?;
-                command.splice(
-                    ..0,
-                    [
-                        shh_bin.into_os_string(),
-                        "exec".into(),
-                        "--drop-caps".into(),
-                        drop_caps.iter().join(",").into(),
-                        "--".into(),
-                    ],
-                );
-            }
+            let launcher = launcher_args(&drop_caps, argv0.as_deref())?;
+            let wrapped = !launcher.is_empty();
+            command.splice(..0, launcher);
             let st = Arc::new(
                 strace::Strace::run(
                     &command,
@@ -220,20 +244,13 @@ fn main() -> anyhow::Result<()> {
             let logs = st
                 .log_lines(handled)
                 .context("Failed to setup strace output reader")?;
-            let actions = if drop_caps.is_empty() {
-                summarize::summarize(logs, state)
-            } else {
+            let actions = if wrapped {
                 summarize::summarize(summarize::skip_launcher(logs), state)
+            } else {
+                summarize::summarize(logs, state)
             }
             .context("Failed to summarize syscalls")?;
             log::debug!("{actions:?}");
-            // A command that never started leaves no exec in the trace
-            anyhow::ensure!(
-                actions
-                    .iter()
-                    .any(|a| matches!(a, summarize::ProgramAction::Exec(_))),
-                "The profiled command never started"
-            );
             let privileges = process_privileges()?;
             let ambient_sys_ptrace = rustix::thread::capability_is_in_ambient_set(
                 rustix::thread::CapabilitySet::SYS_PTRACE,
@@ -250,11 +267,15 @@ fn main() -> anyhow::Result<()> {
                 );
             }
 
+            // A command that never started leaves no exec in the trace, and merges as a command that did nothing
+            let started = actions
+                .iter()
+                .any(|a| matches!(a, summarize::ProgramAction::Exec(_)));
             if let Some((path, profile_writer)) = profile_output {
                 // Dump profile data
                 log::info!("Writing profile data into {path:?}...");
                 profile_writer.write(&actions)?;
-            } else {
+            } else if started {
                 // Resolve
                 let sd_opts = systemd::build_options(&systemd::OptionContext {
                     systemd_version: &sd_version,
@@ -271,6 +292,7 @@ fn main() -> anyhow::Result<()> {
                 // Report
                 systemd::report_options(resolved_opts);
             }
+            anyhow::ensure!(started, "The profiled command never started");
         }
         cl::Action::MergeProfileData {
             instance,

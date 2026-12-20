@@ -801,6 +801,64 @@ check(libc.shmctl(shmid, IPC_RMID, None))
     }
 
     #[test]
+    fn run_argv0() {
+        let dir = tempfile::tempdir().unwrap();
+        Command::new(shh_bin())
+            .args(["run", "--argv0", "-p"])
+            .arg(dir.path().join("profile"))
+            .args(["--", "cat", "--help", "/proc/self/cmdline"])
+            .assert()
+            .success()
+            .stdout(b"--help\0/proc/self/cmdline\0".to_vec());
+    }
+
+    #[test]
+    fn run_argv0_missing() {
+        Command::new(shh_bin())
+            .args(["run", "--argv0", "--", "true"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "Missing argv[0] after the program",
+            ));
+    }
+
+    #[test]
+    fn merge_profile_data_command_never_started() {
+        // A command whose program is missing merges as a command that did nothing
+        let dir = tempfile::tempdir().unwrap();
+        let [started, started_copy, missing] =
+            ["started", "started_copy", "missing"].map(|name| dir.path().join(name));
+        Command::new(shh_bin())
+            .args(["run", "-p"])
+            .arg(&started)
+            .args(["--", "true"])
+            .assert()
+            .success();
+        Command::new(shh_bin())
+            .args(["run", "-p"])
+            .arg(&missing)
+            .args(["--", "/nonexistent"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "The profiled command never started",
+            ));
+        fs::copy(&started, &started_copy).unwrap();
+        let merged_options = |paths: &[&Path]| {
+            let output = Command::new(shh_bin())
+                .args(["merge-profile-data", "--"])
+                .args(paths)
+                .unwrap();
+            suggested_options(&output.stdout)
+        };
+        assert_eq!(
+            merged_options(&[&started, &missing]),
+            merged_options(&[&started_copy])
+        );
+    }
+
+    #[test]
     fn shh_systemd_min_version() {
         // Exercise the version check independently of the host's systemd version
         let bin_dir = tempfile::tempdir().unwrap();

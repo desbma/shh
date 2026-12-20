@@ -71,17 +71,19 @@ mod tests {
 
     #[test]
     fn run_missing_command() {
-        for run_args in [&[][..], &["--drop-caps", "sys_ptrace"]] {
-            let status = Command::new(shh_bin())
+        for run_args in [
+            &["--", "/nonexistent"][..],
+            &["--drop-caps", "sys_ptrace", "--", "/nonexistent"],
+            &["--argv0", "--", "/nonexistent", "alias"],
+        ] {
+            let output = Command::new(shh_bin())
                 .arg("run")
                 .args(run_args)
-                .args(["--", "/nonexistent"])
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
+                .output()
                 .unwrap();
-            assert!(!status.success());
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
         }
     }
 

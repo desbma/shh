@@ -4,6 +4,7 @@ use std::{
     env, fmt,
     fs::{self, File},
     io::{self, BufRead as _, BufWriter, Write},
+    iter,
     num::ParseIntError,
     ops::RangeInclusive,
     path::PathBuf,
@@ -22,7 +23,10 @@ use super::InstanceKind;
 use crate::{
     cl::{HardeningOptions, TracerCapability},
     systemd::{
-        JournalCursor, config::UnitConfig, journal::ProfilingLogError, options::OptionWithValue,
+        JournalCursor,
+        config::{self, UnitConfig},
+        journal::ProfilingLogError,
+        options::OptionWithValue,
     },
 };
 
@@ -30,7 +34,7 @@ const PROFILING_FRAGMENT_NAME: &str = "profile";
 const HARDENING_FRAGMENT_NAME: &str = "harden";
 /// Command line prefix for `ExecStartXxx`= that bypasses all hardening options
 /// See <https://www.freedesktop.org/software/systemd/man/255/systemd.service.html#Command%20lines>
-const PRIVILEGED_PREFIX: &str = "+";
+const PRIVILEGED_PREFIX: char = '+';
 
 pub(crate) struct Service {
     pub name: String,
@@ -188,6 +192,19 @@ impl Service {
         let current_config = self
             .read_config()
             .context("Failed to read service config")?;
+        let exec_start_cmds = ["ExecStartPre", "ExecStart", "ExecStartPost"]
+            .into_iter()
+            .map(|opt| {
+                current_config
+                    .values("Service", opt)
+                    .into_iter()
+                    .map(config::exec_commands)
+                    .flatten_ok()
+                    .collect::<anyhow::Result<Vec<_>>>()
+                    .with_context(|| format!("Failed to parse {opt}="))
+                    .map(|cmds| (opt, cmds))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
         // Write new fragment
         #[expect(clippy::unwrap_used)] // fragment_path guarantees by construction we have a parent
@@ -281,17 +298,12 @@ impl Service {
         // %t maps to /run for system instances or $XDG_RUNTIME_DIR (usually /run/user/[UID]) for user instances
         // %I separates profile data by the unescaped template instance name
         let mut rng = rand::rng();
-        let profile_data_dir = PathBuf::from(format!(
-            "%t/{}-profile-data_{:08x}_%I",
+        let profile_data_dir = format!(
+            "{}-profile-data_{:08x}_%I",
             env!("CARGO_BIN_NAME"),
             rng.random::<u32>()
-        ));
-        #[expect(clippy::unwrap_used)]
-        writeln!(
-            fragment_file,
-            "RuntimeDirectory={}",
-            profile_data_dir.file_name().unwrap().to_str().unwrap()
-        )?;
+        );
+        writeln!(fragment_file, "RuntimeDirectory={profile_data_dir}")?;
 
         let shh_bin = env::current_exe()?
             .to_str()
@@ -305,43 +317,47 @@ impl Service {
             .join(" ");
 
         // Wrap ExecStartXxx directives
-        let mut exec_start_idx = 1;
         let mut profile_data_paths = Vec::new();
-        for exec_start_opt in ["ExecStartPre", "ExecStart", "ExecStartPost"] {
-            let exec_start_cmds = current_config.values("Service", exec_start_opt);
-            if !exec_start_cmds.is_empty() {
+        for (exec_start_opt, cmds) in exec_start_cmds {
+            if !cmds.is_empty() {
                 writeln!(fragment_file, "{exec_start_opt}=")?;
             }
-            for cmd in exec_start_cmds {
-                if cmd.starts_with(PRIVILEGED_PREFIX) {
-                    // TODO handle other special prefixes?
+            for config::ExecCommand {
+                prefixes,
+                program,
+                argv0,
+                args,
+            } in cmds
+            {
+                let cmd = iter::once(&program).chain(&argv0).chain(&args).join(" ");
+                if prefixes.contains(PRIVILEGED_PREFIX) {
                     // Write command unchanged
-                    writeln!(fragment_file, "{exec_start_opt}={cmd}")?;
-                } else {
-                    let profile_data_path = profile_data_dir.join(format!("{exec_start_idx:03}"));
-                    exec_start_idx += 1;
-                    #[expect(clippy::unwrap_used)]
                     writeln!(
                         fragment_file,
-                        "{exec_start_opt}={shh_bin} run {shh_common_args}{launcher_arg} -p {profile} -- {cmd}",
-                        profile = profile_data_path.to_str().unwrap(),
+                        "{exec_start_opt}={prefixes}{argv0_prefix}{cmd}",
+                        argv0_prefix = if argv0.is_some() { "@" } else { "" },
                     )?;
-                    profile_data_paths.push(profile_data_path);
+                } else {
+                    let index = profile_data_paths.len() + 1;
+                    let profile = format!("%t/{profile_data_dir}/{index:03}");
+                    // The other prefixes apply to the command through `shh run`
+                    writeln!(
+                        fragment_file,
+                        "{exec_start_opt}={prefixes}{shh_bin} run {shh_common_args}{launcher_arg} -p {profile}{argv0_arg} -- {cmd}",
+                        argv0_arg = if argv0.is_some() { " --argv0" } else { "" },
+                    )?;
+                    profile_data_paths.push(profile);
                 }
             }
         }
 
         // Add invocation that merges previous profiles
-        #[expect(clippy::unwrap_used)]
         writeln!(
             fragment_file,
             "ExecStopPost={} merge-profile-data {} {}",
             shh_bin,
             shh_common_args,
-            profile_data_paths
-                .iter()
-                .map(|p| p.to_str().unwrap())
-                .join(" ")
+            profile_data_paths.join(" ")
         )?;
 
         log::info!("Config fragment written in {fragment_path:?}");

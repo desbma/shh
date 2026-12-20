@@ -12,6 +12,7 @@ mod tests {
     };
 
     use assert_cmd::assert::OutputAssertExt as _;
+    use predicates::prelude::{PredicateBooleanExt as _, predicate};
 
     static ALL_SHH_RUN_OPTS: LazyLock<Vec<Vec<&'static str>>> = LazyLock::new(all_shh_run_opts);
 
@@ -123,7 +124,7 @@ mod tests {
     }
 
     /// Generic function to check hardening workflow for a service
-    fn harden_service<F>(service_name: &str, checker: F)
+    fn harden_service<F>(service_name: &str, checker: F, shh_opts_sets: &[Vec<&str>])
     where
         F: Fn(),
     {
@@ -132,7 +133,7 @@ mod tests {
         let hardening_fragment_path = format!("/etc/systemd/system/{frag_dir}/zz_shh-harden.conf");
         let profiling_fragment_path = format!("/run/systemd/system/{frag_dir}/zz_shh-profile.conf");
 
-        for shh_opts in &*ALL_SHH_RUN_OPTS {
+        for shh_opts in shh_opts_sets {
             eprintln!("shh service option: {}", shh_opts.join(" "));
 
             // Start service
@@ -189,7 +190,7 @@ mod tests {
             let html = response.into_body().read_to_string().unwrap();
             assert!(html.contains("<html"));
         }
-        harden_service("caddy", checker);
+        harden_service("caddy", checker, &ALL_SHH_RUN_OPTS);
     }
 
     /// Set up a weborf instance config and document root for testing
@@ -243,7 +244,7 @@ mod tests {
             assert!(html.contains("shh-test"));
         };
 
-        harden_service(&format!("weborf@{instance}"), checker);
+        harden_service(&format!("weborf@{instance}"), checker, &ALL_SHH_RUN_OPTS);
 
         teardown_weborf_instance(instance);
     }
@@ -510,6 +511,133 @@ mod tests {
 
         fs::remove_file(unit_path).unwrap();
         fs::remove_file(&failure_marker_path).unwrap();
+        daemon_reload();
+    }
+
+    #[test]
+    fn profile_fragment_privileged_commands() {
+        // `+` commands are written unchanged, the others are wrapped with their prefixes, each with its own profile
+        let service_name = "shh-privileged-test";
+        let unit_path = format!("/run/systemd/system/{service_name}.service");
+        let profiling_fragment_dir = format!("/run/systemd/system/{service_name}.service.d");
+        fs::write(
+            &unit_path,
+            "[Service]\nType=oneshot\n\
+             ExecStart=!/bin/true ; -@+/bin/echo label x ; +/bin/true ; !!/bin/echo y\n",
+        )
+        .unwrap();
+        daemon_reload();
+        assert_service_command_succeeds(
+            Command::new(shh_bin()).args([
+                "service",
+                "start-profile",
+                service_name,
+                "--no-restart",
+            ]),
+            service_name,
+        );
+
+        let fragment =
+            fs::read_to_string(format!("{profiling_fragment_dir}/zz_shh-profile.conf")).unwrap();
+        let profile_data_dir = fragment
+            .lines()
+            .find_map(|l| l.strip_prefix("RuntimeDirectory="))
+            .unwrap();
+        let fragment = fragment
+            .replace(profile_data_dir, "DIR")
+            .replace(&shh_bin(), "SHH");
+        let args = "-i system -m standard --merge-paths-threshold 5";
+        let run_args = format!("{args} --drop-caps dac_read_search,sys_ptrace");
+        assert_eq!(
+            fragment
+                .lines()
+                .filter(|l| l.starts_with("Exec"))
+                .collect::<Vec<_>>(),
+            [
+                "ExecStart=".to_owned(),
+                format!("ExecStart=!SHH run {run_args} -p %t/DIR/001 -- /bin/true"),
+                "ExecStart=-+@/bin/echo label x".to_owned(),
+                "ExecStart=+/bin/true".to_owned(),
+                format!("ExecStart=!!SHH run {run_args} -p %t/DIR/002 -- /bin/echo y"),
+                format!("ExecStopPost=SHH merge-profile-data {args} %t/DIR/001 %t/DIR/002"),
+            ]
+        );
+
+        fs::remove_dir_all(&profiling_fragment_dir).unwrap();
+        fs::remove_file(&unit_path).unwrap();
+        daemon_reload();
+    }
+
+    #[test]
+    fn profile_fragment_command_error() {
+        // A refused command fails `start-profile` before the fragment is written
+        let service_name = "shh-command-error-test";
+        let unit_path = format!("/run/systemd/system/{service_name}.service");
+        fs::write(
+            &unit_path,
+            "[Service]\nExecStart=/bin/true\nExecStartPost=/bin/true ; |echo after\n",
+        )
+        .unwrap();
+        daemon_reload();
+        Command::new(shh_bin())
+            .args(["service", "start-profile", service_name, "--no-restart"])
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains("Failed to parse ExecStartPost=")
+                    .and(predicate::str::contains("Invalid command \"|echo after\"")),
+            );
+        assert!(
+            !fs::exists(format!(
+                "/run/systemd/system/{service_name}.service.d/zz_shh-profile.conf"
+            ))
+            .unwrap()
+        );
+
+        fs::remove_file(&unit_path).unwrap();
+        daemon_reload();
+    }
+
+    #[test]
+    fn profile_command_prefixes() {
+        // Prefixed commands, and commands separated by `;`, run as without profiling, while profiled and hardened
+        let service_name = "shh-prefix-test";
+        let unit_path = format!("/run/systemd/system/{service_name}.service");
+        let dir = format!("/var/lib/{service_name}");
+        let file_names = ["colon", "argv0", "second", "argv0_env"];
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &unit_path,
+            format!(
+                "[Service]\nType=oneshot\nRemainAfterExit=yes\nEnvironment=ARGV0=name\n\
+                 ExecStartPre=-/bin/false\n\
+                 ExecStartPre=-/usr/bin/shh-prefix-test-missing\n\
+                 ExecStartPre=:!/bin/sh -c 'echo \"$1\" > {dir}/colon' sh ${{UNSET}}\n\
+                 ExecStart=@/bin/sh \"my sh\" -c 'echo \"$$0\" > {dir}/argv0' ; \
+                 /bin/sh -c 'echo x > {dir}/second'\n\
+                 ExecStartPost=@/bin/sh $ARGV0 -c 'echo \"$$0\" > {dir}/argv0_env'\n"
+            ),
+        )
+        .unwrap();
+        daemon_reload();
+        let check_and_remove_files = || {
+            assert_eq!(
+                file_names.map(|name| fs::read_to_string(format!("{dir}/{name}")).unwrap()),
+                ["${UNSET}\n", "my sh\n", "x\n", "name\n"]
+            );
+            for name in file_names {
+                fs::remove_file(format!("{dir}/{name}")).unwrap();
+            }
+        };
+
+        harden_service(service_name, check_and_remove_files, &[vec![]]);
+
+        assert_service_command_succeeds(
+            Command::new("systemctl").args(["stop", service_name]),
+            service_name,
+        );
+        fs::remove_file(&unit_path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
         daemon_reload();
     }
 }

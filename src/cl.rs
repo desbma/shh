@@ -139,13 +139,20 @@ pub(crate) enum Action {
         /// Start the command without these capabilities in its inheritable and ambient sets
         #[arg(long, hide = true, value_delimiter = ',')]
         drop_caps: Vec<TracerCapability>,
+        /// Use the second word of the command line as the program's argv[0]
+        #[arg(long, hide = true)]
+        argv0: bool,
     },
-    /// Replace this process with a command, without some capabilities in its inheritable and ambient sets
+    /// Replace this process with a command, with another argv[0] or without some capabilities in its inheritable and
+    /// ambient sets
     #[command(hide = true)]
     Exec {
         /// Capabilities to remove
-        #[arg(long, value_delimiter = ',', required = true)]
+        #[arg(long, value_delimiter = ',')]
         drop_caps: Vec<TracerCapability>,
+        /// Argument 0 of the program
+        #[arg(long)]
+        argv0: Option<OsString>,
         /// The program to run
         program: OsString,
         /// The program arguments
