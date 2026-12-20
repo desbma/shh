@@ -9,30 +9,12 @@ Parsed(Syscall(Syscall(
   args: [
     Integer(IntegerExpression(
       value: Literal(39),
-      metadata: Some([
-        47,
-        109,
-        101,
-        109,
-        102,
-        100,
-        58,
-        109,
-        111,
-        122,
-        105,
-        108,
-        108,
-        97,
-        45,
-        105,
-        112,
-        99,
-      ]),
+      metadata: Some(Pseudo("/memfd:mozilla-ipc")),
     )),
   ],
   ret_val: Some(IntegerExpression(
     value: Literal(0),
     metadata: None,
   )),
+  ret_detail: None,
 )))

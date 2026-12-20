@@ -9,24 +9,11 @@ Parsed(Syscall(Syscall(
   args: [
     Integer(IntegerExpression(
       value: Literal(15),
-      metadata: Some([
-        115,
-        111,
-        99,
-        107,
-        101,
-        116,
-        58,
-        91,
-        53,
-        52,
-        49,
-        56,
-        50,
-        49,
-        51,
-        93,
-      ]),
+      metadata: Some(Socket(
+        label: "socket",
+        details: "5418213",
+        peer: None,
+      )),
     )),
     Collection(
       complement: false,
@@ -96,4 +83,5 @@ Parsed(Syscall(Syscall(
     value: Literal(20),
     metadata: None,
   )),
+  ret_detail: None,
 )))

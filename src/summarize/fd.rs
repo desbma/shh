@@ -4,7 +4,10 @@ use std::{collections::HashMap, os::fd::RawFd};
 
 use nix::libc::pid_t;
 
-use crate::summarize::{SocketFamily, SocketType, by_pid::SharedByPid};
+use crate::{
+    strace::FdMetadata,
+    summarize::{SocketFamily, SocketType, by_pid::SharedByPid},
+};
 
 /// Address family info for a socket
 #[derive(Debug, Clone)]
@@ -47,7 +50,18 @@ pub(crate) struct SocketInfo {
     pub af: SocketAfInfo,
     pub connected: bool,
     /// Label of the socket's descriptor metadata
-    pub label: Option<Vec<u8>>,
+    pub label: Option<String>,
+}
+
+impl SocketInfo {
+    /// Tell whether a descriptor with the given metadata may designate the socket
+    pub(crate) fn matches_metadata(&self, metadata: Option<&FdMetadata>) -> bool {
+        match metadata {
+            Some(FdMetadata::Socket { label, .. }) => self.label.as_ref() == Some(label),
+            Some(_) => false,
+            None => self.label.is_none(),
+        }
+    }
 }
 
 /// Index of a tracked socket
@@ -59,7 +73,7 @@ type SocketId = usize;
 enum SocketRef {
     Id(SocketId),
     /// The socket registered under descriptor metadata, if any
-    Metadata(Vec<u8>),
+    Metadata(FdMetadata),
 }
 
 /// Process fd-table topology and shared socket state
@@ -73,7 +87,7 @@ pub(crate) struct ProcessFdTracker {
     /// Tracked sockets, shared by the descriptors designating them
     sockets: Vec<SocketInfo>,
     /// Tracked socket IDs keyed by the metadata of their descriptors
-    metadata_ids: HashMap<Vec<u8>, SocketId>,
+    metadata_ids: HashMap<FdMetadata, SocketId>,
 }
 
 impl ProcessFdTracker {
@@ -97,18 +111,23 @@ impl ProcessFdTracker {
     }
 
     /// Register descriptor metadata for the tracked socket a descriptor designates
-    pub(crate) fn register_metadata(&mut self, pid: pid_t, fd: RawFd, metadata: &[u8]) {
+    pub(crate) fn register_metadata(&mut self, pid: pid_t, fd: RawFd, metadata: &FdMetadata) {
         if let Some(socket_id) = self.socket_id(pid, fd) {
-            self.metadata_ids.insert(metadata.to_vec(), socket_id);
+            self.metadata_ids.insert(metadata.clone(), socket_id);
         }
     }
 
     /// Make a descriptor designate the tracked socket registered under its metadata, now or later, or none without
     /// metadata
-    pub(crate) fn designate_by_metadata(&mut self, pid: pid_t, fd: RawFd, metadata: Option<&[u8]>) {
+    pub(crate) fn designate_by_metadata(
+        &mut self,
+        pid: pid_t,
+        fd: RawFd,
+        metadata: Option<&FdMetadata>,
+    ) {
         let mut table = self.tables.get_mut(pid);
         if let Some(metadata) = metadata {
-            table.insert(fd, SocketRef::Metadata(metadata.to_vec()));
+            table.insert(fd, SocketRef::Metadata(metadata.clone()));
         } else {
             table.remove(&fd);
         }

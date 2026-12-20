@@ -1,6 +1,5 @@
 ---
 source: src/strace/parser/mod.rs
-assertion_line: 764
 expression: "parse_line(r#\"39270      0.000020 connect(11<\\x73\\x6f\\x63\\x6b\\x65\\x74\\x3a\\x5b\\x32\\x31\\x34\\x31\\x30\\x37\\x5d>, {sa_family=AF_INET, sin_port=htons(4321), sin_addr=inet_addr(\"\\x31\\x2e\\x32\\x2e\\x33\\x2e\\x34\")}, 16) = -1 EINPROGRESS (Operation now in progress)\"#,\n&HashSet::from([\"connect\"]),).unwrap()"
 ---
 Parsed(Syscall(Syscall(
@@ -10,23 +9,11 @@ Parsed(Syscall(Syscall(
   args: [
     Integer(IntegerExpression(
       value: Literal(11),
-      metadata: Some([
-        115,
-        111,
-        99,
-        107,
-        101,
-        116,
-        58,
-        91,
-        50,
-        49,
-        52,
-        49,
-        48,
-        55,
-        93,
-      ]),
+      metadata: Some(Socket(
+        label: "socket",
+        details: "214107",
+        peer: None,
+      )),
     )),
     Struct({
       "sa_family": Integer(IntegerExpression(
@@ -74,46 +61,7 @@ Parsed(Syscall(Syscall(
   ],
   ret_val: Some(IntegerExpression(
     value: Literal(-1),
-    metadata: Some([
-      69,
-      73,
-      78,
-      80,
-      82,
-      79,
-      71,
-      82,
-      69,
-      83,
-      83,
-      32,
-      40,
-      79,
-      112,
-      101,
-      114,
-      97,
-      116,
-      105,
-      111,
-      110,
-      32,
-      110,
-      111,
-      119,
-      32,
-      105,
-      110,
-      32,
-      112,
-      114,
-      111,
-      103,
-      114,
-      101,
-      115,
-      115,
-      41,
-    ]),
+    metadata: None,
   )),
+  ret_detail: Some(Errno("EINPROGRESS")),
 )))

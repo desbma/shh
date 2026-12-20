@@ -1,6 +1,9 @@
 //! Combinator based strace output parser
 
-use std::{collections::HashSet, iter};
+use std::{
+    collections::HashSet, ffi::OsString, iter, net::SocketAddr, os::unix::ffi::OsStringExt as _,
+    path::PathBuf, str,
+};
 
 use nix::libc::pid_t;
 use nom::{
@@ -10,7 +13,7 @@ use nom::{
     character::complete::{
         self, alpha1, alphanumeric1, char, digit1, hex_digit1, none_of, oct_digit1, space1,
     },
-    combinator::{map, map_opt, map_res, opt, peek, recognize, rest, value, verify},
+    combinator::{all_consuming, map, map_opt, map_res, opt, peek, recognize, rest, value, verify},
     multi::{count, many0, many0_count, separated_list0, separated_list1},
     number::complete::double,
     sequence::{delimited, pair, preceded, separated_pair, terminated},
@@ -18,8 +21,8 @@ use nom::{
 
 use super::ParseLineResult;
 use crate::strace::{
-    BufferExpression, BufferType, Expression, IntegerExpression, IntegerExpressionValue,
-    NamedSymbol, Syscall,
+    BufferExpression, BufferType, Expression, FdMetadata, IntegerExpression,
+    IntegerExpressionValue, NamedSymbol, NamespaceType, ReturnDetail, Syscall,
     parser::{ParsedLine, ProcessEvent, SyscallEnd, SyscallStart},
 };
 
@@ -103,18 +106,19 @@ fn parse_trace_line<'a>(
                 delimited(tag("<... "), parse_name, tag(" resumed>)")),
                 parse_ret_val,
             ),
-            |(name, ret_val)| {
+            |(name, (ret_val, ret_detail))| {
                 if names_complete.contains(name) {
                     ParsedLine::SyscallEnd(SyscallEnd {
                         pid,
                         rel_ts,
                         name: name.into(),
                         ret_val,
+                        ret_detail,
                     })
                 } else {
                     ParsedLine::Name {
                         name: name.into(),
-                        ret_val,
+                        ret_detail,
                     }
                 }
             },
@@ -126,13 +130,14 @@ fn parse_trace_line<'a>(
                 parse_args_complete,
                 parse_ret_val,
             ),
-            |(name, args, ret_val)| {
+            |(name, args, (ret_val, ret_detail))| {
                 ParsedLine::Syscall(Syscall {
                     pid,
                     rel_ts,
                     name: name.into(),
                     args,
                     ret_val,
+                    ret_detail,
                 })
             },
         ),
@@ -157,9 +162,9 @@ fn parse_trace_line<'a>(
                 skip_balanced_parens,
                 parse_ret_val,
             ),
-            |(name, (), ret_val)| ParsedLine::Name {
+            |(name, (), (_, ret_detail))| ParsedLine::Name {
                 name: name.into(),
-                ret_val,
+                ret_detail,
             },
         ),
     ))
@@ -276,30 +281,29 @@ fn parse_in_out_argument(i: &str) -> IResult<&str, (Option<Expression>, Expressi
 }
 
 #[function_name::named]
-fn parse_ret_val(i: &str) -> IResult<&str, Option<IntegerExpression>> {
+fn parse_ret_val(i: &str) -> IResult<&str, (Option<IntegerExpression>, Option<ReturnDetail>)> {
     dbg_parser_entry!(i);
     preceded(
         (space1, char('='), space1),
-        map_opt(
-            (
-                alt((map(parse_int_literal, Some), value(None, char('?')))),
-                opt(preceded(space1, rest)),
-            ),
-            |(ieo, m): (Option<IntegerExpression>, Option<&str>)| {
-                if let Some(mut ie) = ieo {
-                    if let Some(m) = m
-                        && ie.metadata.replace(m.as_bytes().to_vec()).is_some()
-                    {
-                        // We already had some metadata, something is wrong
-                        return None;
-                    }
-                    Some(Some(ie))
-                } else {
-                    Some(None)
-                }
-            },
+        (
+            alt((map(parse_int_literal, Some), value(None, char('?')))),
+            opt(preceded(space1, parse_ret_detail)),
         ),
     )
+    .parse(i)
+    .inspect(|r| dbg_parser_success!(r))
+}
+
+#[function_name::named]
+fn parse_ret_detail(i: &str) -> IResult<&str, ReturnDetail> {
+    dbg_parser_entry!(i);
+    alt((
+        // Error name, then its description
+        map(terminated(parse_symbol, (tag(" ("), rest)), |name| {
+            ReturnDetail::Errno(name.to_owned())
+        }),
+        map(rest, |detail: &str| ReturnDetail::Other(detail.to_owned())),
+    ))
     .parse(i)
     .inspect(|r| dbg_parser_success!(r))
 }
@@ -825,32 +829,121 @@ fn parse_int_named_unambiguous(i: &str) -> IResult<&str, IntegerExpression> {
 }
 
 #[function_name::named]
-fn parse_int_metadata(i: &str) -> IResult<&str, Option<Vec<u8>>> {
+fn parse_int_metadata(i: &str) -> IResult<&str, Option<Box<FdMetadata>>> {
     dbg_parser_entry!(i);
     opt(delimited(
         char('<'),
-        alt((
-            // Socket details, printed unescaped
-            map(
-                recognize((
-                    alphanumeric1,
-                    many0_count(alt((alphanumeric1, tag("/"), tag("-")))),
-                    tag(":["),
-                    take_until("]>"),
-                    char(']'),
-                )),
-                |s: &str| s.as_bytes().to_vec(),
-            ),
-            // Process of a pidfd, printed unescaped
-            map(recognize((tag("pid:"), digit1)), |s: &str| {
-                s.as_bytes().to_vec()
-            }),
-            many0(parse_buffer_byte),
-        )),
+        map(
+            alt((
+                parse_fd_details,
+                // Target of the procfs link of the descriptor, printed escaped
+                map(many0(parse_buffer_byte), fd_link_metadata),
+            )),
+            Box::new,
+        ),
         (char('>'), opt(tag("(deleted)"))),
     ))
     .parse(i)
     .inspect(|r| dbg_parser_success!(r))
+}
+
+/// Parse the details strace decodes of a socket or pidfd descriptor, printed unescaped
+#[function_name::named]
+fn parse_fd_details(i: &str) -> IResult<&str, FdMetadata> {
+    dbg_parser_entry!(i);
+    alt((
+        // Process of a pidfd
+        map(preceded(tag("pid:"), parse_pid), |pid| {
+            FdMetadata::Pidfd(Some(pid))
+        }),
+        // Path of a pidfd whose process strace does not see
+        value(
+            FdMetadata::Pidfd(None),
+            alt((
+                tag("anon_inode:[pidfd]"),
+                recognize((tag("pidfd:"), take_until(">"))),
+            )),
+        ),
+        map(
+            (
+                recognize((
+                    alphanumeric1,
+                    many0_count(alt((alphanumeric1, tag("/"), tag("-")))),
+                )),
+                delimited(tag(":["), take_until("]>"), char(']')),
+            ),
+            |(label, details): (&str, &str)| FdMetadata::Socket {
+                label: label.to_owned(),
+                details: details.to_owned(),
+                peer: details
+                    .split_once("->")
+                    .and_then(|(_, peer)| peer.parse::<SocketAddr>().ok())
+                    .map(|peer| peer.ip()),
+            },
+        ),
+    ))
+    .parse(i)
+    .inspect(|r| dbg_parser_success!(r))
+}
+
+/// Decode the target of the procfs link of a descriptor
+pub(crate) fn fd_link_metadata(target: Vec<u8>) -> FdMetadata {
+    if let Ok((_, metadata)) = alt((
+        all_consuming(map(
+            delimited(tag("socket:["), map_res(digit1, str::from_utf8), char(']')),
+            |inode| FdMetadata::Socket {
+                label: "socket".to_owned(),
+                details: inode.to_owned(),
+                peer: None,
+            },
+        )),
+        all_consuming(map(
+            (
+                parse_namespace_type,
+                delimited(tag(":["), complete::u64, char(']')),
+            ),
+            |(type_, inode)| FdMetadata::Namespace { type_, inode },
+        )),
+        // Pidfd that strace without pidfs support decodes as a file path
+        value(FdMetadata::Pidfd(None), tag("pidfd:")),
+    ))
+    .parse(target.as_slice())
+    {
+        return metadata;
+    }
+    let is_path = target.starts_with(b"/") && !target.starts_with(b"/memfd:");
+    let target = PathBuf::from(OsString::from_vec(target));
+    if is_path {
+        FdMetadata::Path(target)
+    } else {
+        FdMetadata::Pseudo(target)
+    }
+}
+
+#[function_name::named]
+fn parse_namespace_type(i: &[u8]) -> IResult<&[u8], NamespaceType> {
+    dbg_parser_entry!(i);
+    alt((
+        value(NamespaceType::Cgroup, tag("cgroup")),
+        value(NamespaceType::Ipc, tag("ipc")),
+        value(NamespaceType::Mnt, tag("mnt")),
+        value(NamespaceType::Net, tag("net")),
+        value(NamespaceType::Pid, tag("pid")),
+        value(NamespaceType::Time, tag("time")),
+        value(NamespaceType::User, tag("user")),
+        value(NamespaceType::Uts, tag("uts")),
+    ))
+    .parse(i)
+    .inspect(|r| dbg_parser_success!(r))
+}
+
+/// Parse descriptor metadata, as strace prints it between angle brackets
+#[cfg(test)]
+pub(crate) fn parse_fd_metadata(text: &str) -> FdMetadata {
+    let input = format!("<{text}>");
+    let (remaining, metadata) = parse_int_metadata(&input).unwrap();
+    assert_eq!(remaining, "");
+    *metadata.unwrap()
 }
 
 // Int literal

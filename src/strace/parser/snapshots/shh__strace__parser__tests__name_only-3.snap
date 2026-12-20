@@ -1,6 +1,5 @@
 ---
 source: src/strace/parser/mod.rs
-assertion_line: 466
 expression: result
 ---
 Parsed(Syscall(Syscall(
@@ -29,4 +28,5 @@ Parsed(Syscall(Syscall(
     value: Literal(3),
     metadata: None,
   )),
+  ret_detail: None,
 )))

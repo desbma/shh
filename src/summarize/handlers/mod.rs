@@ -46,7 +46,8 @@ pub(crate) use self::{
 };
 use super::{ProgramState, action::ProgramAction};
 use crate::strace::{
-    BufferExpression, BufferType, Expression, IntegerExpression, IntegerExpressionValue, Syscall,
+    BufferExpression, BufferType, Expression, FdMetadata, IntegerExpression,
+    IntegerExpressionValue, Syscall,
 };
 
 #[derive(thiserror::Error, Debug)]
@@ -111,28 +112,12 @@ fn fd_number(fd: &Expression) -> Result<RawFd, HandlerError> {
     RawFd::try_from(value).map_err(|_| err_value!(value, i64 => RawFd))
 }
 
-/// Tell whether a descriptor argument is a pidfd
-fn is_pidfd(fd: &Expression) -> bool {
-    fd.metadata().is_some_and(|m| {
-        // strace shows the path of a pidfd whose process is outside its PID namespace, in one of two forms
-        m == b"anon_inode:[pidfd]"
-            || m.starts_with(b"pidfd:")
-            || m.strip_prefix(b"pid:")
-                .is_some_and(|pid| pid.first().is_some_and(u8::is_ascii_digit))
-    })
-}
-
 /// Get the process a pidfd argument designates, if the tracer sees it
-fn pidfd_pid(pidfd: &Expression) -> Result<Option<pid_t>, HandlerError> {
-    // strace shows the path of a pidfd whose process is outside its PID namespace
-    let Some(pid) = pidfd.metadata().and_then(|m| m.strip_prefix(b"pid:")) else {
-        return Ok(None);
-    };
-    str::from_utf8(pid)
-        .ok()
-        .and_then(|pid| pid.parse().ok())
-        .map(Some)
-        .ok_or_else(|| err_value!(pid, pid_t))
+fn pidfd_pid(pidfd: &Expression) -> Option<pid_t> {
+    match pidfd.metadata()? {
+        FdMetadata::Pidfd(pid) => *pid,
+        _ => None,
+    }
 }
 
 /// Get the path of a path argument
@@ -170,14 +155,6 @@ pub(super) fn write_path_action(path: PathBuf) -> ProgramAction {
     write_action(path, file_type)
 }
 
-/// Get the label of descriptor metadata, its part before any bracketed details
-fn fd_label(metadata: &[u8]) -> &[u8] {
-    metadata
-        .windows(2)
-        .position(|w| w == b":[")
-        .map_or(metadata, |i| metadata.split_at(i).0)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use std::{net::Ipv4Addr, num::NonZeroU16};
@@ -186,7 +163,10 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{
-        strace::{IntegerExpression, IntegerExpressionValue, NamedSymbol, TraceItem},
+        strace::{
+            IntegerExpression, IntegerExpressionValue, NamedSymbol, ReturnDetail, TraceItem,
+            fd_link_metadata, parse_fd_metadata,
+        },
         summarize::{
             ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramState,
             SocketFamily, SocketType, program_state, summarize, syscall_map::SYSCALL_MAP,
@@ -204,13 +184,13 @@ pub(crate) mod tests {
                 value: IntegerExpressionValue::Literal(ret_val),
                 metadata: None,
             }),
+            ret_detail: None,
         }
     }
 
     pub(crate) fn make_failed_syscall(name: &str, args: Vec<Expression>, errno: &str) -> Syscall {
         let mut sc = make_syscall(name, args, -1);
-        sc.ret_val.as_mut().unwrap().metadata =
-            Some(format!("{errno} (Error message)").into_bytes());
+        sc.ret_detail = Some(ReturnDetail::Errno(errno.to_owned()));
         sc
     }
 
@@ -242,11 +222,21 @@ pub(crate) mod tests {
         })
     }
 
-    // Helper to create a descriptor expression with metadata
-    pub(crate) fn fd_expr(fd: i64, metadata: impl AsRef<OsStr>) -> Expression {
+    // Helper to create a descriptor expression with the target of its procfs link as metadata
+    pub(crate) fn fd_expr(fd: i64, target: impl AsRef<OsStr>) -> Expression {
         Expression::Integer(IntegerExpression {
             value: IntegerExpressionValue::Literal(fd),
-            metadata: Some(metadata.as_ref().as_bytes().to_vec()),
+            metadata: Some(Box::new(fd_link_metadata(
+                target.as_ref().as_bytes().to_vec(),
+            ))),
+        })
+    }
+
+    // Helper to create a descriptor expression with the details strace decodes as metadata, like those of a socket
+    pub(crate) fn decoded_fd_expr(fd: i64, details: &str) -> Expression {
+        Expression::Integer(IntegerExpression {
+            value: IntegerExpressionValue::Literal(fd),
+            metadata: Some(Box::new(parse_fd_metadata(details))),
         })
     }
 
@@ -256,7 +246,7 @@ pub(crate) mod tests {
             value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(
                 "AT_FDCWD".to_owned(),
             )),
-            metadata: Some(cwd.as_ref().as_bytes().to_vec()),
+            metadata: Some(Box::new(fd_link_metadata(cwd.as_ref().as_bytes().to_vec()))),
         })
     }
 

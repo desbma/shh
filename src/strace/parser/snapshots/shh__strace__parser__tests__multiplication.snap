@@ -1,6 +1,5 @@
 ---
 source: src/strace/parser/mod.rs
-assertion_line: 389
 expression: "parse_line(\"85195      0.000038 prlimit64(0, RLIMIT_NOFILE, {rlim_cur=512*1024, rlim_max=512*1024}, NULL) = 0\",\n&HashSet::from([\"prlimit64\"]),).unwrap()"
 ---
 Parsed(Syscall(Syscall(
@@ -41,4 +40,5 @@ Parsed(Syscall(Syscall(
     value: Literal(0),
     metadata: None,
   )),
+  ret_detail: None,
 )))

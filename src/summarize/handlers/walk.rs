@@ -1,7 +1,6 @@
 //! Path resolution and walks
 
 use std::{
-    ffi::OsStr,
     os::unix::ffi::OsStrExt as _,
     path::{Component, Path, PathBuf},
     sync::LazyLock,
@@ -12,7 +11,7 @@ use nix::libc::pid_t;
 use path_clean::PathClean as _;
 
 use crate::{
-    strace::Expression,
+    strace::{Expression, FdMetadata},
     summarize::{ProcessDirs, ProgramState, action::ProgramAction, strip_procfs_path},
 };
 
@@ -29,7 +28,8 @@ pub(crate) struct PathWalk<'a> {
 /// Get the directory a relative path is looked up from
 pub(super) fn lookup_dir<'a>(relfd: Option<&'a Expression>, cwd: &'a Path) -> Option<&'a Path> {
     match relfd.and_then(Expression::metadata) {
-        Some(metadata) => fd_metadata_path(metadata),
+        Some(FdMetadata::Path(path)) => Some(path),
+        Some(_) => None,
         None => Some(cwd),
     }
 }
@@ -159,12 +159,6 @@ fn process_entry_pid(path: &Path, root: &Path) -> Option<pid_t> {
     pid.to_str()?.parse().ok()
 }
 
-/// Get the path fd metadata names, unless it names no file of the filesystem tree
-pub(super) fn fd_metadata_path(metadata: &[u8]) -> Option<&Path> {
-    let path = Path::new(OsStr::from_bytes(metadata));
-    (path.is_absolute() && !is_pseudo_path(path)).then_some(path)
-}
-
 /// Tell whether a path is the kernel's name for a file outside the filesystem tree
 pub(super) fn is_pseudo_path(path: &Path) -> bool {
     #[expect(clippy::unwrap_used)]
@@ -206,23 +200,6 @@ mod tests {
                 resolve_path(Path::new(path), None, &dirs),
                 Some(expected.into())
             );
-        }
-    }
-
-    #[test]
-    fn fd_metadata_paths() {
-        assert_eq!(
-            fd_metadata_path(b"/srv/data:[1234]"),
-            Some(Path::new("/srv/data:[1234]"))
-        );
-        for metadata in [
-            "plop",
-            "pipe:[12334]",
-            "socket:[1234]/",
-            "anon_inode:[eventfd]",
-            "/memfd:x (deleted)",
-        ] {
-            assert_eq!(fd_metadata_path(metadata.as_bytes()), None);
         }
     }
 

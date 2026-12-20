@@ -4,17 +4,5 @@ expression: result
 ---
 Parsed(Name(
   name: "select",
-  ret_val: Some(IntegerExpression(
-    value: Literal(1),
-    metadata: Some([
-      40,
-      105,
-      110,
-      32,
-      91,
-      51,
-      93,
-      41,
-    ]),
-  )),
+  ret_detail: Some(Other("(in [3])")),
 ))

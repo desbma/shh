@@ -604,6 +604,21 @@ mod tests {
     }
 
     #[test]
+    fn newfstatat_empty_path_on_pipe() {
+        let sc = make_syscall(
+            "newfstatat",
+            vec![
+                fd_expr(3, "pipe:[42]"),
+                buf_expr(b""),
+                Expression::Struct(HashMap::new()),
+                named_symbol("AT_EMPTY_PATH"),
+            ],
+            0,
+        );
+        assert!(actions([sc]).is_empty());
+    }
+
+    #[test]
     fn stat_path_handler_wrong_type() {
         let handler = SYSCALL_MAP["stat"];
         let sc = make_syscall("stat", vec![int_literal(42)], 0);

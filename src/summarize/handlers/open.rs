@@ -1,6 +1,6 @@
 //! File opening and creation syscall handlers
 
-use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _, path::PathBuf};
+use std::os::unix::ffi::OsStrExt as _;
 
 use super::{
     ExtractArg as _, HandlerError, SyscallHandler, integer_arg,
@@ -10,7 +10,7 @@ use super::{
     write_action,
 };
 use crate::{
-    strace::{Expression, Syscall},
+    strace::{Expression, FdMetadata, Syscall},
     summarize::{ProgramState, action::ProgramAction},
 };
 
@@ -107,7 +107,11 @@ impl SyscallHandler for OpenHandler {
             && let Some(metadata) = sc.ret_val.as_ref().and_then(|rv| rv.metadata.as_deref())
         {
             // Returned fd has normalized path, use it if we can
-            path = PathBuf::from(OsStr::from_bytes(metadata));
+            let FdMetadata::Path(normalized) = metadata else {
+                // A file outside the filesystem tree has no path
+                return Ok(());
+            };
+            path.clone_from(normalized);
         }
 
         // A creation failing on an existing entry, like with O_EXCL, depends on it
@@ -165,7 +169,7 @@ mod tests {
         collections::HashMap,
         fs::{self, File},
         os::unix,
-        path::Path,
+        path::{Path, PathBuf},
     };
 
     use nix::{sys::stat, unistd};
@@ -460,7 +464,7 @@ mod tests {
         let syscalls = [Ok(TraceItem::Complete(Box::new(Syscall {
             ret_val: Some(IntegerExpression {
                 value: IntegerExpressionValue::Literal(3),
-                metadata: Some(b"/tmp/#80".to_vec()),
+                metadata: Some(Box::new(FdMetadata::Path("/tmp/#80".into()))),
             }),
             ..make_syscall(
                 "openat",
@@ -781,5 +785,25 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn open_pipe_keeps_only_walk() {
+        // Model the link of a pipe in /proc/self/fd
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("4");
+        unix::fs::symlink("pipe:[42]", &link).unwrap();
+        let mut sc = make_syscall(
+            "openat",
+            vec![
+                fd_expr(3, dir.path()),
+                buf_expr(b"4"),
+                named_symbol("O_WRONLY"),
+            ],
+            5,
+        );
+        sc.ret_val.as_mut().unwrap().metadata =
+            Some(Box::new(FdMetadata::Pseudo("pipe:[42]".into())));
+        assert_eq!(actions([sc]), [ProgramAction::Read(link)]);
     }
 }

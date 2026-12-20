@@ -3,7 +3,7 @@
 use std::{
     any::type_name,
     ffi::OsStr,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr},
     num::NonZeroU16,
     os::unix::ffi::OsStrExt as _,
     path::Path,
@@ -11,13 +11,13 @@ use std::{
 };
 
 use super::{
-    ExtractArg, HandlerError, SyscallHandler, fd_label, fd_number,
+    ExtractArg, HandlerError, SyscallHandler, fd_number,
     walk::{resolve_path, traverse_path},
 };
 use crate::{
     strace::{
-        BufferExpression, BufferType, Expression, IntegerExpression, IntegerExpressionValue,
-        NamedSymbol, Syscall,
+        BufferExpression, BufferType, Expression, FdMetadata, IntegerExpression,
+        IntegerExpressionValue, NamedSymbol, Syscall,
     },
     summarize::{
         ProgramState,
@@ -113,7 +113,7 @@ impl SyscallHandler for NetworkHandler {
                     .proc_fd
                     .get_sock_info(sc.pid, number)
                     // Another socket may reuse the descriptor number of a closed one
-                    .is_some_and(|info| info.label.as_deref() == Some(fd_label(metadata)))
+                    .is_some_and(|info| info.matches_metadata(Some(metadata)))
             {
                 state.proc_fd.register_metadata(sc.pid, number, metadata);
             }
@@ -125,16 +125,16 @@ impl SyscallHandler for NetworkHandler {
             && (receive || accept)
             && let Some(info) = state.proc_fd.get_sock_info(sc.pid, fd_number(fd)?)
             // Another file may reuse the descriptor number of a closed socket
-            && info.label.as_deref() == fd.metadata().map(fd_label)
+            && info.matches_metadata(fd.metadata())
         {
             if accept {
                 // Record an accept from the peer named by the metadata of the accepted socket, or from any peer
-                let address = sc
-                    .ret_val
-                    .as_ref()
-                    .and_then(|ret_val| ret_val.metadata.as_deref())
-                    .and_then(metadata_peer)
-                    .map_or(ActivityAddress::Unknown, ActivityAddress::Ip);
+                let address = match sc.ret_val.as_ref().and_then(|rv| rv.metadata.as_deref()) {
+                    Some(FdMetadata::Socket {
+                        peer: Some(peer), ..
+                    }) => ActivityAddress::Ip(*peer),
+                    _ => ActivityAddress::Unknown,
+                };
                 push_socket_activity(sc, fd, None, address, actions, state)?;
             } else if info.socket_type != SocketType::Stream && !info.connected {
                 // Stream and connected sockets receive only from their peer
@@ -214,7 +214,7 @@ fn handle_sockaddr(
         && sc.is_successful()
         && let Some(info) = state.proc_fd.get_sock_info_mut(sc.pid, fd_number(fd)?)
         // Another socket may reuse the descriptor number of a closed one
-        && info.label.as_deref() == fd.metadata().map(fd_label)
+        && info.matches_metadata(fd.metadata())
     {
         info.connected = af_str != "AF_UNSPEC";
     }
@@ -348,15 +348,6 @@ fn push_socket_activity(
     Ok(())
 }
 
-/// Get the peer IP address of descriptor metadata
-fn metadata_peer(metadata: &[u8]) -> Option<IpAddr> {
-    let (_, peer) = str::from_utf8(metadata).ok()?.rsplit_once("->")?;
-    peer.strip_suffix(']')?
-        .parse::<SocketAddr>()
-        .ok()
-        .map(|peer| peer.ip())
-}
-
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, fs, os::unix};
@@ -365,11 +356,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        strace::TraceItem,
+        strace::{TraceItem, parse_fd_metadata},
         summarize::{
             handlers::tests::{
-                bind_inet_action, buf_expr, fd_expr, int_literal, macro_expr, make_bind_inet,
-                make_failed_syscall, make_syscall, named_symbol, summarize_syscall, syscall,
+                bind_inet_action, buf_expr, decoded_fd_expr, fd_expr, int_literal, macro_expr,
+                make_bind_inet, make_failed_syscall, make_syscall, named_symbol, summarize_syscall,
+                syscall,
             },
             program_state, summarize,
         },
@@ -777,7 +769,7 @@ mod tests {
             ],
             3,
         );
-        sc.ret_val.as_mut().unwrap().metadata = Some(metadata.as_bytes().to_vec());
+        sc.ret_val.as_mut().unwrap().metadata = Some(Box::new(parse_fd_metadata(metadata)));
         sc
     }
 
@@ -1076,7 +1068,7 @@ mod tests {
             (
                 vec![
                     inet_socket("SOCK_DGRAM", "UDP:[7]"),
-                    read(fd_expr(3, "UDP:[127.0.0.1:41021]")),
+                    read(decoded_fd_expr(3, "UDP:[127.0.0.1:41021]")),
                 ],
                 vec![created(), received(ActivityAddress::Unknown)],
             ),
@@ -1098,7 +1090,7 @@ mod tests {
             (
                 vec![
                     inet_socket("SOCK_DGRAM", "UDP:[7]"),
-                    read(fd_expr(3, "TCP:[127.0.0.1:1->127.0.0.2:2]")),
+                    read(decoded_fd_expr(3, "TCP:[127.0.0.1:1->127.0.0.2:2]")),
                 ],
                 vec![created()],
             ),
@@ -1207,7 +1199,7 @@ mod tests {
                     udp_socket(),
                     connect_peer(),
                     make_syscall("fork", vec![], 2000),
-                    in_child(disconnect_through(fd_expr(3, "UNIX:[9]"))),
+                    in_child(disconnect_through(decoded_fd_expr(3, "UNIX:[9]"))),
                     recvfrom(named_symbol("NULL")),
                 ],
                 vec![
@@ -1306,7 +1298,7 @@ mod tests {
 
     /// Build a call of a process sending or receiving a descriptor through a Unix socket
     fn pass_fd(name: &str, pid: pid_t, fd: Expression) -> Syscall {
-        let unix_sock = fd_expr(4, "UNIX-STREAM:[20]");
+        let unix_sock = decoded_fd_expr(4, "UNIX-STREAM:[20]");
         let msg = cmsg_msghdr(named_symbol("NULL"), "SCM_RIGHTS", vec![fd]);
         let mut sc = if name.ends_with("mmsg") {
             let msgs = Expression::Collection {
@@ -1336,11 +1328,15 @@ mod tests {
         let pidfd_getfd = |pidfd, target: &str| {
             let mut sc = make_syscall(
                 "pidfd_getfd",
-                vec![fd_expr(11, pidfd), fd_expr(3, target), int_literal(0)],
+                vec![
+                    decoded_fd_expr(11, pidfd),
+                    decoded_fd_expr(3, target),
+                    int_literal(0),
+                ],
                 12,
             );
             sc.pid = 2000;
-            sc.ret_val.as_mut().unwrap().metadata = Some(target.as_bytes().to_vec());
+            sc.ret_val.as_mut().unwrap().metadata = Some(Box::new(parse_fd_metadata(target)));
             sc
         };
         let dup = |fd| {
@@ -1385,20 +1381,20 @@ mod tests {
             (
                 "UDP:[7]",
                 vec![
-                    pass_fd("sendmsg", 1000, fd_expr(3, bound)),
-                    pass_fd("recvmsg", 2000, fd_expr(5, bound)),
+                    pass_fd("sendmsg", 1000, decoded_fd_expr(3, bound)),
+                    pass_fd("recvmsg", 2000, decoded_fd_expr(5, bound)),
                 ],
-                fd_expr(5, bound),
+                decoded_fd_expr(5, bound),
                 true,
                 None,
             ),
             (
                 "UDP:[7]",
                 vec![
-                    pass_fd("recvmsg", 2000, fd_expr(5, bound)),
-                    pass_fd("sendmsg", 1000, fd_expr(3, bound)),
+                    pass_fd("recvmsg", 2000, decoded_fd_expr(5, bound)),
+                    pass_fd("sendmsg", 1000, decoded_fd_expr(3, bound)),
                 ],
-                fd_expr(5, bound),
+                decoded_fd_expr(5, bound),
                 true,
                 None,
             ),
@@ -1406,11 +1402,11 @@ mod tests {
             (
                 "UDP:[7]",
                 vec![
-                    pass_fd("recvmsg", 2000, fd_expr(5, bound)),
-                    dup(fd_expr(5, bound)),
-                    pass_fd("sendmsg", 1000, fd_expr(3, bound)),
+                    pass_fd("recvmsg", 2000, decoded_fd_expr(5, bound)),
+                    dup(decoded_fd_expr(5, bound)),
+                    pass_fd("sendmsg", 1000, decoded_fd_expr(3, bound)),
                 ],
-                fd_expr(6, bound),
+                decoded_fd_expr(6, bound),
                 true,
                 None,
             ),
@@ -1418,14 +1414,14 @@ mod tests {
             (
                 "UDP:[7]",
                 vec![pidfd_getfd("pid:1000", "UDP:[7]")],
-                fd_expr(12, "UDP:[7]"),
+                decoded_fd_expr(12, "UDP:[7]"),
                 true,
                 Some(ProgramAction::InspectTracedProcess),
             ),
             (
                 "UDP:[7]",
                 vec![pidfd_getfd("pid:1000", bound)],
-                fd_expr(12, bound),
+                decoded_fd_expr(12, bound),
                 true,
                 Some(ProgramAction::InspectTracedProcess),
             ),
@@ -1433,7 +1429,7 @@ mod tests {
             (
                 "UDP:[7]",
                 vec![pidfd_getfd("anon_inode:[pidfd]", "UDP:[9]")],
-                fd_expr(12, "UDP:[9]"),
+                decoded_fd_expr(12, "UDP:[9]"),
                 false,
                 Some(ProgramAction::InspectUntracedProcess),
             ),
@@ -1442,9 +1438,9 @@ mod tests {
                 "UDP:[7]",
                 vec![
                     make_syscall("fork", vec![], 2000),
-                    pass_fd("recvmsg", 2000, fd_expr(3, "UDP:[9]")),
+                    pass_fd("recvmsg", 2000, decoded_fd_expr(3, "UDP:[9]")),
                 ],
-                fd_expr(3, "UDP:[9]"),
+                decoded_fd_expr(3, "UDP:[9]"),
                 false,
                 None,
             ),
@@ -1463,10 +1459,10 @@ mod tests {
             (
                 "UDP:[7]",
                 vec![
-                    pass_fd("sendmsg", 1000, fd_expr(3, "TCP:[10]")),
-                    pass_fd("recvmsg", 2000, fd_expr(5, "TCP:[10]")),
+                    pass_fd("sendmsg", 1000, decoded_fd_expr(3, "TCP:[10]")),
+                    pass_fd("recvmsg", 2000, decoded_fd_expr(5, "TCP:[10]")),
                 ],
-                fd_expr(5, "TCP:[10]"),
+                decoded_fd_expr(5, "TCP:[10]"),
                 false,
                 None,
             ),
@@ -1533,7 +1529,8 @@ mod tests {
                 ],
                 3,
             );
-            socket.ret_val.as_mut().unwrap().metadata = Some(b"socket:[7]".to_vec());
+            socket.ret_val.as_mut().unwrap().metadata =
+                Some(Box::new(parse_fd_metadata("socket:[7]")));
             let syscalls = [socket, read(sock())].map(|sc| Ok(TraceItem::Complete(Box::new(sc))));
             assert_eq!(
                 summarize(syscalls, ProgramState::new("/", bindv6only)).unwrap(),
@@ -1554,8 +1551,9 @@ mod tests {
 
         let null = || named_symbol("NULL");
         let pointer = || int_literal(0x7ffc_9a69_7f90);
-        let fd =
-            |metadata: Option<&str>| metadata.map_or_else(|| int_literal(3), |m| fd_expr(3, m));
+        let fd = |metadata: Option<&str>| {
+            metadata.map_or_else(|| int_literal(3), |m| decoded_fd_expr(3, m))
+        };
         let socket = |af: &str, metadata: Option<&str>| {
             let mut sc = make_syscall(
                 "socket",
@@ -1566,7 +1564,8 @@ mod tests {
                 ],
                 3,
             );
-            sc.ret_val.as_mut().unwrap().metadata = metadata.map(|m| m.as_bytes().to_vec());
+            sc.ret_val.as_mut().unwrap().metadata =
+                metadata.map(|m| Box::new(parse_fd_metadata(m)));
             sc
         };
         let activity = |af, kind, address| network_activity(af, SocketType::Stream, kind, address);
@@ -1640,6 +1639,9 @@ mod tests {
                 None,
                 vec![accepted(SocketFamily::Ipv4, ActivityAddress::Unknown)],
             ),
+            // Metadata on one side only
+            ("AF_INET", Some("TCP:[7]"), None, None, vec![]),
+            ("AF_INET", None, Some("TCP:[127.0.0.1:41022]"), None, vec![]),
             // Another socket reusing the descriptor number of the listening one
             (
                 "AF_INET",
@@ -1664,7 +1666,8 @@ mod tests {
             ] {
                 args.insert(0, fd(listening));
                 let mut call = make_syscall(name, args, 4);
-                call.ret_val.as_mut().unwrap().metadata = peer.map(|m| m.as_bytes().to_vec());
+                call.ret_val.as_mut().unwrap().metadata =
+                    peer.map(|m| Box::new(parse_fd_metadata(m)));
                 assert_network_activities(
                     vec![socket(af, created_metadata), call],
                     [vec![created(af.parse().unwrap())], activities.clone()].concat(),

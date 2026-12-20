@@ -9,30 +9,7 @@ Parsed(Syscall(Syscall(
   args: [
     Integer(IntegerExpression(
       value: Literal(4),
-      metadata: Some([
-        97,
-        110,
-        111,
-        110,
-        95,
-        105,
-        110,
-        111,
-        100,
-        101,
-        58,
-        91,
-        101,
-        118,
-        101,
-        110,
-        116,
-        112,
-        111,
-        108,
-        108,
-        93,
-      ]),
+      metadata: Some(Pseudo("anon_inode:[eventpoll]")),
     )),
     Collection(
       complement: false,
@@ -93,4 +70,5 @@ Parsed(Syscall(Syscall(
     value: Literal(2),
     metadata: None,
   )),
+  ret_detail: None,
 )))

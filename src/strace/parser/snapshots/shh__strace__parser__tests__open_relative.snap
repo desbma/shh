@@ -1,6 +1,5 @@
 ---
 source: src/strace/parser/mod.rs
-assertion_line: 326
 expression: "parse_line(\"998518      0.000033 openat(AT_FDCWD<\\\\x2f\\\\x68\\\\x6f\\\\x6d\\\\x65\\\\x2f\\\\x6d\\\\x64\\\\x65\\\\x2f\\\\x73\\\\x72\\\\x63\\\\x2f\\\\x73\\\\x68\\\\x68>, \\\"\\\\x2e\\\\x2e\\\", O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_DIRECTORY) = 3<\\\\x2f\\\\x68\\\\x6f\\\\x6d\\\\x65\\\\x2f\\\\x6d\\\\x64\\\\x65\\\\x2f\\\\x73\\\\x72\\\\x63>\",\n&HashSet::from([\"openat\"]),).unwrap()"
 ---
 Parsed(Syscall(Syscall(
@@ -10,25 +9,7 @@ Parsed(Syscall(Syscall(
   args: [
     Integer(IntegerExpression(
       value: NamedSymbol(Unambiguous("AT_FDCWD")),
-      metadata: Some([
-        47,
-        104,
-        111,
-        109,
-        101,
-        47,
-        109,
-        100,
-        101,
-        47,
-        115,
-        114,
-        99,
-        47,
-        115,
-        104,
-        104,
-      ]),
+      metadata: Some(Path("/home/mde/src/shh")),
     )),
     Buffer(BufferExpression(
       value: [
@@ -50,20 +31,7 @@ Parsed(Syscall(Syscall(
   ],
   ret_val: Some(IntegerExpression(
     value: Literal(3),
-    metadata: Some([
-      47,
-      104,
-      111,
-      109,
-      101,
-      47,
-      109,
-      100,
-      101,
-      47,
-      115,
-      114,
-      99,
-    ]),
+    metadata: Some(Path("/home/mde/src")),
   )),
+  ret_detail: None,
 )))

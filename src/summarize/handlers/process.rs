@@ -24,17 +24,16 @@ use nix::{
 use super::{
     ExtractArg as _, HandlerError, PathHandler, SyscallHandler,
     fd_fs::fd_path,
-    fd_label, fd_number, integer_arg, is_pidfd, path_arg, pidfd_pid,
+    fd_number, integer_arg, path_arg, pidfd_pid,
     walk::{resolve_path, traverse_path},
 };
 use crate::{
-    strace::{Expression, IntegerExpression, IntegerExpressionValue, NamedSymbol, Syscall},
+    strace::{
+        Expression, FdMetadata, IntegerExpression, IntegerExpressionValue, NamedSymbol,
+        NamespaceType, Syscall,
+    },
     summarize::{ProgramState, SchedulingPolicy, action::ProgramAction},
 };
-
-/// Descriptor metadata labels of the namespace types other than user
-const NON_USER_NAMESPACE_LABELS: [&[u8]; 7] =
-    [b"cgroup", b"ipc", b"mnt", b"net", b"pid", b"time", b"uts"];
 
 /// Pidfd sentinel naming the calling thread
 const PIDFD_SELF_THREAD: RawFd = -10000;
@@ -247,20 +246,25 @@ impl SyscallHandler for SetnsHandler {
             return Ok(());
         }
         let fd = self.fd.extract(sc)?;
-        if is_pidfd(fd) {
-            actions.extend(state.process_inspection(sc.pid, pidfd_pid(fd)?));
+        if let Some(FdMetadata::Pidfd(pid)) = fd.metadata() {
+            actions.extend(state.process_inspection(sc.pid, *pid));
         }
-        let label = fd.metadata().map(fd_label);
+        let fd_ns_type = match fd.metadata() {
+            Some(FdMetadata::Namespace { type_, .. }) => Some(type_),
+            _ => None,
+        };
         let nstype = integer_arg(self.nstype.extract(sc)?)?;
         // Without a type, the namespace has the type of the descriptor, unknown for a namespace pinned at a path
         let typed_by_fd = nstype.value() == Some(0);
         if nstype.is_flag_set("CLONE_NEWUSER")
-            || (typed_by_fd && label.is_none_or(|l| !NON_USER_NAMESPACE_LABELS.contains(&l)))
+            || (typed_by_fd && fd_ns_type.is_none_or(|t| *t == NamespaceType::User))
         {
             actions.push(ProgramAction::JoinUserNamespace);
         }
         // Joining a mount namespace moves the root and working directory to its root
-        if nstype.is_flag_set("CLONE_NEWNS") || (typed_by_fd && label == Some(b"mnt".as_slice())) {
+        if nstype.is_flag_set("CLONE_NEWNS")
+            || (typed_by_fd && fd_ns_type == Some(&NamespaceType::Mnt))
+        {
             let mut dirs = state.dirs.get_mut(sc.pid);
             dirs.root = PathBuf::from("/");
             dirs.cwd = PathBuf::from("/");
@@ -368,7 +372,7 @@ impl SyscallHandler for PidfdSendSignalHandler {
         {
             None
         } else {
-            pidfd_pid(pidfd)?
+            pidfd_pid(pidfd)
         };
         if pid.map_or(Ok(true), |pid| kill_other(sc.pid, pid, sig))? {
             actions.push(ProgramAction::KillOther);
@@ -392,9 +396,7 @@ impl SyscallHandler for ProcessMadviseHandler {
         // A retained failure, like EAGAIN, comes after the check of the target
         let pidfd = self.pidfd.extract(sc)?;
         if ![PIDFD_SELF_THREAD, PIDFD_SELF_THREAD_GROUP].contains(&fd_number(pidfd)?)
-            && state
-                .process_inspection(sc.pid, pidfd_pid(pidfd)?)
-                .is_some()
+            && state.process_inspection(sc.pid, pidfd_pid(pidfd)).is_some()
         {
             actions.push(ProgramAction::AdviseOnOtherProcessMemory);
         }
@@ -673,9 +675,9 @@ mod tests {
         summarize::{
             MAX_HELD_ITEMS,
             handlers::tests::{
-                actions, binary_or_flags, buf_expr, call_item, clone3, dispatch, fd_expr,
-                int_literal, item_actions, make_failed_syscall, make_syscall, named_symbol,
-                proc_syscall, summarize_syscall,
+                actions, binary_or_flags, buf_expr, call_item, clone3, decoded_fd_expr, dispatch,
+                fd_expr, int_literal, item_actions, make_failed_syscall, make_syscall,
+                named_symbol, proc_syscall, summarize_syscall,
             },
             program_state,
             syscall_map::SYSCALL_MAP,
@@ -736,7 +738,7 @@ mod tests {
             (
                 "pidfd_send_signal",
                 vec![
-                    fd_expr(3, format!("pid:{thread}")),
+                    decoded_fd_expr(3, &format!("pid:{thread}")),
                     int_literal(0),
                     named_symbol("NULL"),
                     int_literal(0),
@@ -906,7 +908,7 @@ x86_Thread_features_locked:
         );
         open.ret_val = Some(IntegerExpression {
             value: IntegerExpressionValue::Literal(3),
-            metadata: Some(jail.path().join("target").as_os_str().as_bytes().to_vec()),
+            metadata: Some(Box::new(FdMetadata::Path(jail.path().join("target")))),
         });
         assert_eq!(
             actions([
@@ -1386,52 +1388,51 @@ x86_Thread_features_locked:
 
     #[test]
     fn setns_user_namespace_join() {
-        let fd =
-            |metadata: Option<&str>| metadata.map_or_else(|| int_literal(3), |m| fd_expr(3, m));
-        for (metadata, nstype, joins) in [
-            (Some("pid:781"), named_symbol("CLONE_NEWUSER"), true),
+        let pidfd = || decoded_fd_expr(3, "pid:781");
+        for (fd, nstype, joins) in [
+            (pidfd(), named_symbol("CLONE_NEWUSER"), true),
             (
-                Some("pid:781"),
+                pidfd(),
                 binary_or_flags(&["CLONE_NEWUSER", "CLONE_NEWNS"]),
                 true,
             ),
-            (Some("user:[4026532281]"), int_literal(0), true),
+            (fd_expr(3, "user:[4026532281]"), int_literal(0), true),
             (
-                Some("user:[4026532281]"),
+                fd_expr(3, "user:[4026532281]"),
                 named_symbol("CLONE_NEWUSER"),
                 true,
             ),
-            (Some("/run/userns/pinned"), int_literal(0), true),
-            (None, int_literal(0), true),
-            (Some("net:[4026531840]"), int_literal(0), false),
-            (Some("cgroup:[4026531840]"), int_literal(0), false),
-            (Some("ipc:[4026531840]"), int_literal(0), false),
-            (Some("mnt:[4026531840]"), int_literal(0), false),
+            (fd_expr(3, "/run/userns/pinned"), int_literal(0), true),
+            (int_literal(3), int_literal(0), true),
+            (fd_expr(3, "net:[4026531840]"), int_literal(0), false),
+            (fd_expr(3, "cgroup:[4026531840]"), int_literal(0), false),
+            (fd_expr(3, "ipc:[4026531840]"), int_literal(0), false),
+            (fd_expr(3, "mnt:[4026531840]"), int_literal(0), false),
             // A namespace descriptor names no process
-            (Some("pid:[4026531840]"), int_literal(0), false),
-            (Some("time:[4026531840]"), int_literal(0), false),
-            (Some("uts:[4026531840]"), int_literal(0), false),
+            (fd_expr(3, "pid:[4026531840]"), int_literal(0), false),
+            (fd_expr(3, "time:[4026531840]"), int_literal(0), false),
+            (fd_expr(3, "uts:[4026531840]"), int_literal(0), false),
             (
-                Some("/run/netns/corpus"),
+                fd_expr(3, "/run/netns/corpus"),
                 named_symbol("CLONE_NEWNET"),
                 false,
             ),
-            (Some("pid:781"), named_symbol("CLONE_NEWNET"), false),
+            (pidfd(), named_symbol("CLONE_NEWNET"), false),
         ] {
-            let sc = make_syscall("setns", vec![fd(metadata), nstype], 0);
             // The pidfd names a process outside the trace
-            let mut expected: Vec<_> = (metadata == Some("pid:781"))
+            let mut expected: Vec<_> = (fd == pidfd())
                 .then_some(ProgramAction::InspectUntracedProcess)
                 .into_iter()
                 .collect();
             expected.extend(joins.then_some(ProgramAction::JoinUserNamespace));
+            let sc = make_syscall("setns", vec![fd, nstype], 0);
             assert_eq!(actions([sc]), expected);
         }
 
         // Called directly, the summarizer dropping a failed call before its handler
         let sc = make_failed_syscall(
             "setns",
-            vec![fd(Some("pid:781")), named_symbol("CLONE_NEWUSER")],
+            vec![pidfd(), named_symbol("CLONE_NEWUSER")],
             "EINVAL",
         );
         let mut actions = vec![];
@@ -1442,31 +1443,46 @@ x86_Thread_features_locked:
     #[test]
     fn setns_mount_namespace_join() {
         // A mount namespace join moves the root and working directory to the namespace root
-        for (metadata, nstype, joins_user, dir) in [
-            ("mnt:[4026531841]", int_literal(0), false, "/"),
-            ("mnt:[4026531841]", named_symbol("CLONE_NEWNS"), false, "/"),
+        let pidfd = || decoded_fd_expr(3, "pid:781");
+        for (fd, nstype, joins_user, dir) in [
+            (fd_expr(3, "mnt:[4026531841]"), int_literal(0), false, "/"),
             (
-                "pid:781",
+                fd_expr(3, "mnt:[4026531841]"),
+                named_symbol("CLONE_NEWNS"),
+                false,
+                "/",
+            ),
+            (
+                pidfd(),
                 binary_or_flags(&["CLONE_NEWNS", "CLONE_NEWNET"]),
                 false,
                 "/",
             ),
             (
-                "pid:781",
+                pidfd(),
                 binary_or_flags(&["CLONE_NEWUSER", "CLONE_NEWNS"]),
                 true,
                 "/",
             ),
-            ("net:[4026531840]", int_literal(0), false, "/jail"),
-            ("pid:781", named_symbol("CLONE_NEWNET"), false, "/jail"),
+            (
+                fd_expr(3, "net:[4026531840]"),
+                int_literal(0),
+                false,
+                "/jail",
+            ),
+            (pidfd(), named_symbol("CLONE_NEWNET"), false, "/jail"),
             // A namespace pinned at a path has an unknown type
-            ("/run/mntns/pinned", int_literal(0), true, "/jail"),
+            (
+                fd_expr(3, "/run/mntns/pinned"),
+                int_literal(0),
+                true,
+                "/jail",
+            ),
         ] {
             let dir = Path::new(dir);
             let mut expected = vec![ProgramAction::Read("/jail".into())];
             // The pidfd names a process outside the trace
-            expected
-                .extend((metadata == "pid:781").then_some(ProgramAction::InspectUntracedProcess));
+            expected.extend((fd == pidfd()).then_some(ProgramAction::InspectUntracedProcess));
             expected.extend(joins_user.then_some(ProgramAction::JoinUserNamespace));
             expected.extend([
                 ProgramAction::Create(dir.join("abs")),
@@ -1476,7 +1492,7 @@ x86_Thread_features_locked:
                 actions([
                     path_syscall(1000, "chroot", "/jail"),
                     path_syscall(1000, "chdir", "/"),
-                    proc_syscall(1000, "setns", vec![fd_expr(3, metadata), nstype], 0),
+                    proc_syscall(1000, "setns", vec![fd, nstype], 0),
                     path_syscall(1000, "mkdir", "/abs"),
                     path_syscall(1000, "mkdir", "rel"),
                 ]),
@@ -1491,33 +1507,35 @@ x86_Thread_features_locked:
         let untraced = Some(ProgramAction::InspectUntracedProcess);
         let traced = Some(ProgramAction::InspectTracedProcess);
         for (pidfd, expected) in [
-            ("pid:3000", untraced.clone()),
+            (decoded_fd_expr(3, "pid:3000"), untraced.clone()),
             // A process outside the tracer's PID namespace, in each pidfd path form
-            ("pidfd:[12345]", untraced.clone()),
-            ("anon_inode:[pidfd]", untraced),
-            ("pid:2000", traced),
+            (decoded_fd_expr(3, "pidfd:[12345]"), untraced.clone()),
+            (decoded_fd_expr(3, "anon_inode:[pidfd]"), untraced.clone()),
+            // A pidfd path that strace without pidfs support decodes as a file path
+            (fd_expr(3, "pidfd:[12345]"), untraced),
+            (decoded_fd_expr(3, "pid:2000"), traced),
             // The caller's own thread group
-            ("pid:1001", None),
-            ("pid:1000", None),
+            (decoded_fd_expr(3, "pid:1001"), None),
+            (decoded_fd_expr(3, "pid:1000"), None),
         ] {
             for call in [
                 proc_syscall(
                     1000,
                     "setns",
-                    vec![fd_expr(3, pidfd), named_symbol("CLONE_NEWNET")],
+                    vec![pidfd.clone(), named_symbol("CLONE_NEWNET")],
                     0,
                 ),
                 proc_syscall(
                     1000,
                     "pidfd_getfd",
-                    vec![fd_expr(3, pidfd), int_literal(0), int_literal(0)],
+                    vec![pidfd.clone(), int_literal(0), int_literal(0)],
                     4,
                 ),
                 proc_syscall(
                     1000,
                     "ioctl",
                     vec![
-                        fd_expr(3, pidfd),
+                        pidfd.clone(),
                         named_symbol("PIDFD_GET_NET_NAMESPACE"),
                         int_literal(0),
                     ],
@@ -1533,13 +1551,13 @@ x86_Thread_features_locked:
     fn process_madvise_other_process() {
         let advice = Some(ProgramAction::AdviseOnOtherProcessMemory);
         for (pidfd, expected) in [
-            (fd_expr(3, "pid:3000"), advice.clone()),
-            (fd_expr(3, "pidfd:[12345]"), advice.clone()),
-            (fd_expr(3, "anon_inode:[pidfd]"), advice.clone()),
-            (fd_expr(3, "pid:2000"), advice),
+            (decoded_fd_expr(3, "pid:3000"), advice.clone()),
+            (decoded_fd_expr(3, "pidfd:[12345]"), advice.clone()),
+            (decoded_fd_expr(3, "anon_inode:[pidfd]"), advice.clone()),
+            (decoded_fd_expr(3, "pid:2000"), advice),
             // The caller's own thread group, by pidfd or by sentinel
-            (fd_expr(3, "pid:1001"), None),
-            (fd_expr(3, "pid:1000"), None),
+            (decoded_fd_expr(3, "pid:1001"), None),
+            (decoded_fd_expr(3, "pid:1000"), None),
             // PIDFD_SELF_THREAD
             (int_literal(-10000), None),
             // PIDFD_SELF_THREAD_GROUP
@@ -1970,12 +1988,15 @@ x86_Thread_features_locked:
         let own = format!("pid:{}", unistd::getpid());
         for (pidfd, flags) in [
             // Process outside the tracer's PID namespace
-            (fd_expr(3, "anon_inode:[pidfd]"), int_literal(0)),
+            (decoded_fd_expr(3, "anon_inode:[pidfd]"), int_literal(0)),
             // PIDFD_SELF_THREAD
             (int_literal(-10000), int_literal(0)),
-            (fd_expr(3, &own), named_symbol("PIDFD_SIGNAL_PROCESS_GROUP")),
+            (
+                decoded_fd_expr(3, &own),
+                named_symbol("PIDFD_SIGNAL_PROCESS_GROUP"),
+            ),
             // PIDFD_SIGNAL_PROCESS_GROUP, undecoded by strace < 6.9
-            (fd_expr(3, &own), int_literal(4)),
+            (decoded_fd_expr(3, &own), int_literal(4)),
         ] {
             assert_eq!(
                 summarize_syscall(own_syscall(
@@ -2003,7 +2024,7 @@ x86_Thread_features_locked:
                 summarize_syscall(own_syscall(
                     "pidfd_send_signal",
                     vec![
-                        fd_expr(3, &own),
+                        decoded_fd_expr(3, &own),
                         int_literal(0),
                         named_symbol("NULL"),
                         flags

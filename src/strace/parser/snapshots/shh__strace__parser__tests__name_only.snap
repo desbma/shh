@@ -4,8 +4,5 @@ expression: result
 ---
 Parsed(Name(
   name: "sched_yield",
-  ret_val: Some(IntegerExpression(
-    value: Literal(0),
-    metadata: None,
-  )),
+  ret_detail: None,
 ))

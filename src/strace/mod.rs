@@ -3,10 +3,14 @@
 mod parser;
 mod run;
 
-use std::{collections::HashMap, fmt, io::BufRead as _, process::Command, str};
+use std::{
+    collections::HashMap, fmt, io::BufRead as _, net::IpAddr, path::PathBuf, process::Command,
+};
 
 use nix::libc::pid_t;
 
+#[cfg(test)]
+pub(crate) use self::parser::{fd_link_metadata, parse_fd_metadata};
 pub(crate) use self::{
     parser::{ProcessEvent, TraceItem},
     run::Strace,
@@ -28,12 +32,13 @@ pub(crate) struct Syscall {
     pub name: SyscallName,
     pub args: Vec<Expression>,
     pub ret_val: Option<IntegerExpression>,
+    pub ret_detail: Option<ReturnDetail>,
 }
 
 impl Syscall {
     /// Return the error name recorded for a failed call
     pub(crate) fn errno(&self) -> Option<&str> {
-        self.ret_val.as_ref()?.errno()
+        self.ret_detail.as_ref()?.errno()
     }
 
     pub(crate) fn is_successful(&self) -> bool {
@@ -41,6 +46,26 @@ impl Syscall {
             .as_ref()
             .and_then(IntegerExpression::value)
             .is_some_and(|v| v >= 0)
+    }
+}
+
+/// Text strace prints after a return value
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(test, derive(serde::Serialize))]
+pub(crate) enum ReturnDetail {
+    /// Error name of a failed call
+    Errno(String),
+    /// Other decoded result
+    Other(String),
+}
+
+impl ReturnDetail {
+    /// Return the error name of a failed call
+    pub(crate) fn errno(&self) -> Option<&str> {
+        match self {
+            Self::Errno(name) => Some(name),
+            Self::Other(_) => None,
+        }
     }
 }
 
@@ -55,22 +80,50 @@ pub(crate) enum BufferType {
 #[cfg_attr(test, derive(serde::Serialize))]
 pub(crate) struct IntegerExpression {
     pub value: IntegerExpressionValue,
-    pub metadata: Option<Vec<u8>>,
+    pub metadata: Option<Box<FdMetadata>>,
 }
 
 impl IntegerExpression {
     pub(crate) fn value(&self) -> Option<i64> {
         self.value.value()
     }
+}
 
-    /// Return the error name recorded for the return value of a failed call
-    pub(crate) fn errno(&self) -> Option<&str> {
-        if self.value() != Some(-1) {
-            return None;
-        }
-        let metadata = str::from_utf8(self.metadata.as_deref()?).ok()?;
-        Some(metadata.split_once(' ').map_or(metadata, |(name, _)| name))
-    }
+/// Description strace prints of the file a descriptor designates
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(serde::Serialize))]
+pub(crate) enum FdMetadata {
+    Namespace {
+        type_: NamespaceType,
+        inode: u64,
+    },
+    /// File of the filesystem tree
+    Path(PathBuf),
+    /// Pidfd, with the process it designates if strace sees it
+    Pidfd(Option<pid_t>),
+    /// Other file outside the filesystem tree, by the target of its procfs link, like `pipe:[1234]`
+    Pseudo(PathBuf),
+    Socket {
+        /// Protocol, like `TCP`, or `socket` without details
+        label: String,
+        /// Protocol specific details, like the inode or addresses of the socket
+        details: String,
+        /// Address of the peer of a connected IP socket
+        peer: Option<IpAddr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(serde::Serialize))]
+pub(crate) enum NamespaceType {
+    Cgroup,
+    Ipc,
+    Mnt,
+    Net,
+    Pid,
+    Time,
+    User,
+    Uts,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,7 +156,7 @@ pub(crate) enum Expression {
 }
 
 impl Expression {
-    pub(crate) fn metadata(&self) -> Option<&[u8]> {
+    pub(crate) fn metadata(&self) -> Option<&FdMetadata> {
         match self {
             Self::Integer(IntegerExpression { metadata, .. }) => metadata.as_deref(),
             _ => None,

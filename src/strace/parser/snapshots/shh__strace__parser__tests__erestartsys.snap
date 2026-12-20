@@ -4,5 +4,5 @@ expression: "parse_line(\"121009      0.000004 futex(0x574cd7b0cd00, FUTEX_WAIT_
 ---
 Parsed(Name(
   name: "futex",
-  ret_val: None,
+  ret_detail: Some(Errno("ERESTARTSYS")),
 ))

@@ -27,6 +27,7 @@ expression: syscalls
       value: Literal(0),
       metadata: None,
     )),
+    ret_detail: None,
   ),
   Syscall(
     pid: 1,
@@ -62,16 +63,8 @@ expression: syscalls
     ],
     ret_val: Some(IntegerExpression(
       value: Literal(1),
-      metadata: Some([
-        40,
-        105,
-        110,
-        32,
-        91,
-        51,
-        93,
-        41,
-      ]),
+      metadata: None,
     )),
+    ret_detail: Some(Other("(in [3])")),
   ),
 ]

@@ -1,6 +1,5 @@
 ---
 source: src/strace/parser/mod.rs
-assertion_line: 684
 expression: "parse_line(\"664767      0.000014 clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, child_tid=0x7f3b7c000990, parent_tid=0x7f3b7c000990, exit_signal=0, stack=0x7f3b7b800000, stack_size=0x7ff880, tls=0x7f3b7c0006c0} => {parent_tid=[664773]}, 88) = 664773\",\n&HashSet::from([\"clone3\"]),).unwrap()"
 ---
 Parsed(Syscall(Syscall(
@@ -57,4 +56,5 @@ Parsed(Syscall(Syscall(
     value: Literal(664773),
     metadata: None,
   )),
+  ret_detail: None,
 )))

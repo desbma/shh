@@ -27,7 +27,7 @@ pub(crate) use self::{
     handlers::{PathWalk, traverse_path_within},
 };
 use self::{by_pid::SharedByPid, fd::ProcessFdTracker, syscall_map::SYSCALL_MAP};
-use crate::strace::{IntegerExpression, ProcessEvent, Syscall, SyscallName, TraceItem};
+use crate::strace::{ProcessEvent, ReturnDetail, Syscall, SyscallName, TraceItem};
 
 /// Maximum number of items held for processes whose creation the trace has not shown yet
 const MAX_HELD_ITEMS: usize = 10_000;
@@ -270,44 +270,37 @@ pub(crate) fn handled_syscall_names() -> HashSet<&'static str> {
 
 /// Tell whether a call is summarized into actions
 fn should_handle(sc: &Syscall) -> bool {
-    sc.ret_val.as_ref().is_none_or(should_retain_ret_val) || is_path_dependent_failure(sc)
-}
-
-/// Tell whether the call failed with an error that a hidden or read-only path would change
-fn is_path_dependent_failure(sc: &Syscall) -> bool {
-    matches!(
-        (sc.errno(), sc.name.as_str()),
-        // Syscalls writing to the directory of an absent entry
-        (
-            Some("ENOENT"),
-            "rename" | "renameat" | "renameat2" | "rmdir" | "unlink" | "unlinkat"
-        )
-        // The entry exists, but is not a symlink
-        | (Some("EINVAL"), "readlink" | "readlinkat")
-        // The entry exists, but its handle exceeds the given size
-        | (Some("EOVERFLOW"), "name_to_handle_at")
-    )
-}
-
-fn should_retain_ret_val(rv: &IntegerExpression) -> bool {
     // Strace `--successful-only` argument can make us miss interesting stuff,
     // so identify syscalls to retain with our own logic
-
-    /// Error codes of pending calls, and of calls failing on an existing entry or address
-    const RETAINED_ERRNOS: [&str; 7] = [
-        "EADDRINUSE",
-        "EAGAIN",
-        "EEXIST",
-        "EINPROGRESS",
-        "ENODATA",
-        "ENOTEMPTY",
-        "EWOULDBLOCK",
-    ];
-
-    rv.value().is_some_and(|v| v != -1)
-        || rv
-            .errno()
-            .is_some_and(|errno| RETAINED_ERRNOS.contains(&errno))
+    sc.ret_val
+        .as_ref()
+        .is_none_or(|rv| rv.value().is_some_and(|v| v != -1))
+        || matches!(
+            (sc.errno(), sc.name.as_str()),
+            // Error codes of pending calls, and of calls failing on an existing entry or address
+            (
+                Some(
+                    "EADDRINUSE"
+                        | "EAGAIN"
+                        | "EEXIST"
+                        | "EINPROGRESS"
+                        | "ENODATA"
+                        | "ENOTEMPTY"
+                        | "EWOULDBLOCK"
+                ),
+                _
+            )
+            // The call failed with an error that a hidden or read-only path would change:
+            // syscalls writing to the directory of an absent entry
+            | (
+                Some("ENOENT"),
+                "rename" | "renameat" | "renameat2" | "rmdir" | "unlink" | "unlinkat"
+            )
+            // The entry exists, but is not a symlink
+            | (Some("EINVAL"), "readlink" | "readlinkat")
+            // The entry exists, but its handle exceeds the given size
+            | (Some("EOVERFLOW"), "name_to_handle_at")
+        )
 }
 
 /// Drop the items of the launcher process starting the program, which come before the second successful `execve`
@@ -341,7 +334,7 @@ where
         let item = item?;
         let errno = match &item {
             TraceItem::Complete(syscall) => syscall.errno(),
-            TraceItem::Name { ret_val, .. } => ret_val.as_ref().and_then(IntegerExpression::errno),
+            TraceItem::Name { ret_detail, .. } => ret_detail.as_ref().and_then(ReturnDetail::errno),
             TraceItem::Process(_) | TraceItem::CompatAbiSwitch => None,
         };
         if errno == Some(REFUSED_SYSCALL_ERRNO) {
@@ -394,9 +387,12 @@ mod tests {
     use std::{ffi::OsStr, fs, path::Path};
 
     use super::*;
-    use crate::summarize::handlers::tests::{
-        actions, binary_or_flags, buf_expr, call_item, clone3, fd_expr, int_literal, item_actions,
-        make_failed_syscall, make_syscall, named_symbol, proc_syscall,
+    use crate::{
+        strace::FdMetadata,
+        summarize::handlers::tests::{
+            actions, binary_or_flags, buf_expr, call_item, clone3, fd_expr, int_literal,
+            item_actions, make_failed_syscall, make_syscall, named_symbol, proc_syscall,
+        },
     };
 
     #[test]
@@ -467,7 +463,9 @@ mod tests {
     fn thread_process_entry_same_mount() {
         // A thread opening its own entry gets the entry of its thread group, named by the returned descriptor
         let mut open = write_open(1001, "/proc/self/oom_score_adj");
-        open.ret_val.as_mut().unwrap().metadata = Some(b"/proc/1000/oom_score_adj".to_vec());
+        open.ret_val.as_mut().unwrap().metadata = Some(Box::new(FdMetadata::Path(
+            "/proc/1000/oom_score_adj".into(),
+        )));
         let entry = PathBuf::from("/proc/1000/oom_score_adj");
         assert_eq!(
             actions([
@@ -803,7 +801,9 @@ mod tests {
     #[test]
     fn failed_syscall_names_kept() {
         // Failures no retention rule covers reach no handler, but keep their name unless they failed with EPERM
-        let name_only = |Syscall { name, ret_val, .. }| TraceItem::Name { name, ret_val };
+        let name_only = |Syscall {
+                             name, ret_detail, ..
+                         }| TraceItem::Name { name, ret_detail };
         let items = [
             failed("connect", "ECONNREFUSED"),
             failed("kill", "EPERM"),
@@ -852,6 +852,14 @@ mod tests {
             )),
             cases
         );
+    }
+
+    #[test]
+    fn failure_without_errno_name() {
+        let mut sc = make_syscall("rmdir", vec![buf_expr(b"/a")], -1);
+        sc.ret_detail = Some(ReturnDetail::Other("(errno 1234)".to_owned()));
+        assert_eq!(sc.errno(), None);
+        assert!(!should_handle(&sc));
     }
 
     #[test]
@@ -915,11 +923,14 @@ mod tests {
     fn pending_syscalls_retained() {
         // Calls interrupted before returning, or failing until retried, are summarized into actions
         let futex = make_failed_syscall("futex", vec![], "EAGAIN");
+        let connect = make_failed_syscall("connect", vec![], "EINPROGRESS");
         let mut clock_nanosleep = make_syscall("clock_nanosleep", vec![], 0);
         clock_nanosleep.ret_val = None;
         assert_eq!(
-            [futex, clock_nanosleep].each_ref().map(should_handle),
-            [true; 2]
+            [futex, connect, clock_nanosleep]
+                .each_ref()
+                .map(should_handle),
+            [true; 3]
         );
     }
 }

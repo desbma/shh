@@ -28,4 +28,5 @@ Parsed(Syscall(Syscall(
     value: Literal(832),
     metadata: None,
   )),
+  ret_detail: None,
 )))

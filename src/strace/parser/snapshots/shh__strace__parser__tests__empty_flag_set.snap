@@ -9,18 +9,7 @@ Parsed(Syscall(Syscall(
   args: [
     Integer(IntegerExpression(
       value: Literal(23),
-      metadata: Some([
-        47,
-        100,
-        101,
-        118,
-        47,
-        112,
-        116,
-        115,
-        47,
-        48,
-      ]),
+      metadata: Some(Path("/dev/pts/0")),
     )),
     Integer(IntegerExpression(
       value: NamedSymbol(Unambiguous("TCSETS2")),
@@ -218,4 +207,5 @@ Parsed(Syscall(Syscall(
     value: Literal(0),
     metadata: None,
   )),
+  ret_detail: None,
 )))

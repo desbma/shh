@@ -1,6 +1,5 @@
 ---
 source: src/strace/parser/mod.rs
-assertion_line: 377
 expression: "parse_line(\"132360      0.000022 bind(6<\\\\x73\\\\x6f\\\\x63\\\\x6b\\\\x65\\\\x74\\\\x3a\\\\x5b\\\\x38\\\\x31\\\\x35\\\\x36\\\\x39\\\\x33\\\\x5d>, {sa_family=AF_INET, sin_port=htons(8025), sin_addr=inet_addr(\\\"\\\\x31\\\\x32\\\\x37\\\\x2e\\\\x30\\\\x2e\\\\x30\\\\x2e\\\\x31\\\")}, 16) = 0\",\n&HashSet::from([\"bind\"]),).unwrap()"
 ---
 Parsed(Syscall(Syscall(
@@ -10,23 +9,11 @@ Parsed(Syscall(Syscall(
   args: [
     Integer(IntegerExpression(
       value: Literal(6),
-      metadata: Some([
-        115,
-        111,
-        99,
-        107,
-        101,
-        116,
-        58,
-        91,
-        56,
-        49,
-        53,
-        54,
-        57,
-        51,
-        93,
-      ]),
+      metadata: Some(Socket(
+        label: "socket",
+        details: "815693",
+        peer: None,
+      )),
     )),
     Struct({
       "sa_family": Integer(IntegerExpression(
@@ -78,4 +65,5 @@ Parsed(Syscall(Syscall(
     value: Literal(0),
     metadata: None,
   )),
+  ret_detail: None,
 )))

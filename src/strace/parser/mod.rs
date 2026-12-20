@@ -12,11 +12,12 @@ use std::{
 use nix::libc::pid_t;
 
 use self::combinator::parse_line;
+#[cfg(test)]
+pub(crate) use self::combinator::{fd_link_metadata, parse_fd_metadata};
 use super::{Expression, IntegerExpression};
-use crate::strace::{Syscall, SyscallName};
+use crate::strace::{ReturnDetail, Syscall, SyscallName};
 
 /// Item parsed from strace output
-#[expect(clippy::large_enum_variant)]
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq))]
 pub(crate) enum TraceItem {
@@ -24,10 +25,10 @@ pub(crate) enum TraceItem {
     CompatAbiSwitch,
     /// Fully parsed syscall (has a handler)
     Complete(Box<Syscall>),
-    /// Only the syscall name and return value were parsed (no handler needed)
+    /// Only the syscall name and return detail were kept (no handler needed)
     Name {
         name: SyscallName,
-        ret_val: Option<IntegerExpression>,
+        ret_detail: Option<ReturnDetail>,
     },
     Process(ProcessEvent),
 }
@@ -87,10 +88,10 @@ enum ParsedLine {
     AbiSwitch {
         compat: bool,
     },
-    /// Syscall name and return value only
+    /// Syscall name and return detail only
     Name {
         name: SyscallName,
-        ret_val: Option<IntegerExpression>,
+        ret_detail: Option<ReturnDetail>,
     },
     Process(ProcessEvent),
     /// Complete syscall
@@ -120,6 +121,7 @@ impl SyscallStart {
             name: self.name,
             args: self.args,
             ret_val: end.ret_val,
+            ret_detail: end.ret_detail,
         }
     }
 }
@@ -132,6 +134,7 @@ pub(crate) struct SyscallEnd {
     pub rel_ts: f64,
     pub name: SyscallName,
     pub ret_val: Option<IntegerExpression>,
+    pub ret_detail: Option<ReturnDetail>,
 }
 
 impl Iterator for LogParser {
@@ -180,8 +183,8 @@ impl Iterator for LogParser {
                             }
                             log::warn!("Unable to find first part of syscall");
                         }
-                        ParsedLine::Name { name, ret_val } => {
-                            break TraceItem::Name { name, ret_val };
+                        ParsedLine::Name { name, ret_detail } => {
+                            break TraceItem::Name { name, ret_detail };
                         }
                         ParsedLine::Process(event) => break TraceItem::Process(event),
                         ParsedLine::AbiSwitch { compat: true } => break TraceItem::CompatAbiSwitch,
@@ -207,12 +210,14 @@ impl Iterator for LogParser {
 #[expect(clippy::shadow_unrelated)]
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::{ffi::OsStr, fmt::Write as _, io::Cursor, os::unix::ffi::OsStrExt as _};
 
     use pretty_assertions::assert_eq;
 
     use super::*;
-    use crate::strace::{BufferExpression, BufferType, IntegerExpressionValue};
+    use crate::strace::{
+        BufferExpression, BufferType, FdMetadata, IntegerExpressionValue, NamespaceType,
+    };
 
     macro_rules! assert_snapshot {
         ($e:expr) => {
@@ -519,13 +524,8 @@ mod tests {
         let parser = LogParser::new(Box::new(lines), None, handled).unwrap();
         let items: Vec<TraceItem> = parser.into_iter().collect::<Result<_, _>>().unwrap();
 
-        let failure = |error: &str| {
-            Some(IntegerExpression {
-                value: IntegerExpressionValue::Literal(-1),
-                metadata: Some(error.as_bytes().to_vec()),
-            })
-        };
-        let full_failure = |name: &str, rel_ts, error| {
+        let errno = |name: &str| Some(ReturnDetail::Errno(name.to_owned()));
+        let full_failure = |name: &str, rel_ts, errno_name| {
             TraceItem::Complete(Box::new(Syscall {
                 pid: 1,
                 rel_ts,
@@ -535,24 +535,25 @@ mod tests {
                     type_: BufferType::Unknown,
                     truncated: false,
                 })],
-                ret_val: failure(error),
+                ret_val: Some(IntegerExpression {
+                    value: IntegerExpressionValue::Literal(-1),
+                    metadata: None,
+                }),
+                ret_detail: errno(errno_name),
             }))
         };
         assert_eq!(
             items,
             vec![
-                full_failure("rmdir", 1e-6, "EACCES (Permission denied)"),
-                full_failure("unlink", 3e-6, "EACCES (Permission denied)"),
+                full_failure("rmdir", 1e-6, "EACCES"),
+                full_failure("unlink", 3e-6, "EACCES"),
                 TraceItem::Name {
                     name: "access".into(),
-                    ret_val: failure("ENOENT (No such file or directory)"),
+                    ret_detail: errno("ENOENT"),
                 },
                 TraceItem::Name {
                     name: "sched_yield".into(),
-                    ret_val: Some(IntegerExpression {
-                        value: IntegerExpressionValue::Literal(0),
-                        metadata: None,
-                    }),
+                    ret_detail: None,
                 },
             ]
         );
@@ -910,36 +911,175 @@ mod tests {
         );
     }
 
+    /// Parse a `dup` call of a descriptor to another, both with the same metadata
+    fn parse_dup(metadata: &str) -> ParseLineResult {
+        parse_line(
+            &format!("14384      0.000010 dup(3<{metadata}>) = 4<{metadata}>"),
+            &HashSet::from(["dup"]),
+        )
+        .unwrap()
+    }
+
+    /// Build the `dup` call of descriptor 3 to descriptor 4, both with the same metadata
+    fn dup(metadata: &FdMetadata) -> ParseLineResult {
+        let fd = |value| IntegerExpression {
+            value: IntegerExpressionValue::Literal(value),
+            metadata: Some(Box::new(metadata.clone())),
+        };
+        ParseLineResult::Parsed(ParsedLine::Syscall(Syscall {
+            pid: 14384,
+            rel_ts: 1e-5,
+            name: "dup".into(),
+            args: vec![Expression::Integer(fd(3))],
+            ret_val: Some(fd(4)),
+            ret_detail: None,
+        }))
+    }
+
     #[test]
     fn fd_details() {
-        let int_with_metadata = |value, details: &str| IntegerExpression {
-            value: IntegerExpressionValue::Literal(value),
-            metadata: Some(details.as_bytes().to_vec()),
-        };
-        for details in [
-            "UDP:[4951101]",
-            "UDP:[127.0.0.1:41021]",
-            "TCP:[127.0.0.1:41022->127.0.0.2:54817]",
-            "TCPv6:[[::]:35791]",
-            "TCPv6:[[::ffff:127.0.0.1]:35791->[::ffff:127.0.0.3]:35299]",
-            r#"UNIX-STREAM:[4913847,"\x2f\x74\x6d\x70\x2f\x73"]"#,
-            r#"UNIX-STREAM:[4913849->4913848,"\x2f\x74\x6d\x70\x2f\x73"]"#,
-            "NETLINK:[ROUTE:917]",
-            "L2TP/IP:[4951101]",
-            "pid:108",
+        for (label, details, peer) in [
+            ("UDP", "4951101", None),
+            ("UDP", "127.0.0.1:41021", None),
+            ("TCP", "127.0.0.1:41022->127.0.0.2:54817", Some("127.0.0.2")),
+            ("TCPv6", "[::]:35791", None),
+            (
+                "TCPv6",
+                "[::ffff:127.0.0.1]:35791->[::ffff:127.0.0.3]:35299",
+                Some("::ffff:127.0.0.3"),
+            ),
+            ("UNIX-STREAM", r#"4913847,"\x2f\x74\x6d\x70\x2f\x73""#, None),
+            (
+                "UNIX-STREAM",
+                r#"4913849->4913848,"\x2f\x74\x6d\x70\x2f\x73""#,
+                None,
+            ),
+            ("NETLINK", "ROUTE:917", None),
+            ("L2TP/IP", "4951101", None),
+            // Socket without details
+            ("socket", "4951101", None),
+        ] {
+            let metadata = FdMetadata::Socket {
+                label: label.to_owned(),
+                details: details.to_owned(),
+                peer: peer.map(|p| p.parse().unwrap()),
+            };
+            assert_eq!(parse_dup(&format!("{label}:[{details}]")), dup(&metadata));
+        }
+        for (details, pid) in [
+            ("pid:108", Some(108)),
+            // Pidfds whose process strace does not see
+            ("anon_inode:[pidfd]", None),
+            ("pidfd:[3015]", None),
+        ] {
+            assert_eq!(parse_dup(details), dup(&FdMetadata::Pidfd(pid)));
+        }
+    }
+
+    #[test]
+    fn fd_link_targets() {
+        for (target, metadata) in [
+            ("/srv/data", FdMetadata::Path("/srv/data".into())),
+            // A path shaped like a pseudo file
+            (
+                "/srv/data:[1234]",
+                FdMetadata::Path("/srv/data:[1234]".into()),
+            ),
+            ("/memfd:x", FdMetadata::Pseudo("/memfd:x".into())),
+            // A pidfd path that strace without pidfs support decodes as a file path
+            ("pidfd:[3015]", FdMetadata::Pidfd(None)),
+            ("pipe:[12334]", FdMetadata::Pseudo("pipe:[12334]".into())),
+            (
+                "anon_inode:[eventfd]",
+                FdMetadata::Pseudo("anon_inode:[eventfd]".into()),
+            ),
+            (
+                "anon_inode:inotify",
+                FdMetadata::Pseudo("anon_inode:inotify".into()),
+            ),
+            (
+                "socket:[1234]",
+                FdMetadata::Socket {
+                    label: "socket".to_owned(),
+                    details: "1234".to_owned(),
+                    peer: None,
+                },
+            ),
+            (
+                "net:[4026531840]",
+                FdMetadata::Namespace {
+                    type_: NamespaceType::Net,
+                    inode: 4_026_531_840,
+                },
+            ),
+            (
+                "user:[4026531837]",
+                FdMetadata::Namespace {
+                    type_: NamespaceType::User,
+                    inode: 4_026_531_837,
+                },
+            ),
+        ] {
+            let escaped = target.bytes().fold(String::new(), |mut escaped, b| {
+                write!(escaped, "\\x{b:02x}").unwrap();
+                escaped
+            });
+            assert_eq!(parse_dup(&escaped), dup(&metadata));
+        }
+    }
+
+    #[test]
+    fn non_utf8_fd_path() {
+        let path = OsStr::from_bytes(b"/\xff");
+        assert_eq!(parse_dup(r"\x2f\xff"), dup(&FdMetadata::Path(path.into())));
+    }
+
+    #[test]
+    fn ret_details() {
+        for (ret, ret_val, ret_detail) in [
+            ("0", Some(0), None),
+            (
+                "-1 ENOENT (No such file or directory)",
+                Some(-1),
+                Some(ReturnDetail::Errno("ENOENT".to_owned())),
+            ),
+            (
+                "? ERESTARTSYS (To be restarted if SA_RESTART is set)",
+                None,
+                Some(ReturnDetail::Errno("ERESTARTSYS".to_owned())),
+            ),
+            // Error without a name
+            (
+                "-1 (errno 1234)",
+                Some(-1),
+                Some(ReturnDetail::Other("(errno 1234)".to_owned())),
+            ),
+            (
+                "1 (in [3])",
+                Some(1),
+                Some(ReturnDetail::Other("(in [3])".to_owned())),
+            ),
         ] {
             assert_eq!(
                 parse_line(
-                    &format!("14384      0.000010 dup(3<{details}>) = 4<{details}>"),
-                    &HashSet::from(["dup"]),
+                    &format!("1       0.000001 rmdir(\"\\x2f\\x61\") = {ret}"),
+                    &HashSet::from(["rmdir"]),
                 )
                 .unwrap(),
                 ParseLineResult::Parsed(ParsedLine::Syscall(Syscall {
-                    pid: 14384,
-                    rel_ts: 1e-5,
-                    name: "dup".into(),
-                    args: vec![Expression::Integer(int_with_metadata(3, details))],
-                    ret_val: Some(int_with_metadata(4, details)),
+                    pid: 1,
+                    rel_ts: 1e-6,
+                    name: "rmdir".into(),
+                    args: vec![Expression::Buffer(BufferExpression {
+                        value: b"/a".to_vec(),
+                        type_: BufferType::Unknown,
+                        truncated: false,
+                    })],
+                    ret_val: ret_val.map(|value| IntegerExpression {
+                        value: IntegerExpressionValue::Literal(value),
+                        metadata: None,
+                    }),
+                    ret_detail,
                 }))
             );
         }

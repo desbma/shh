@@ -1,6 +1,5 @@
 ---
 source: src/strace/parser/mod.rs
-assertion_line: 221
 expression: "parse_line(\"601646      0.000011 mmap(0x7f2fce8dc000, 1396736, PROT_READ|PROT_EXEC, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x26000) = 0x7f2fce8dc000\",\n&HashSet::from([\"mmap\"]),).unwrap()"
 ---
 Parsed(Syscall(Syscall(
@@ -44,4 +43,5 @@ Parsed(Syscall(Syscall(
     value: Literal(139843305586688),
     metadata: None,
   )),
+  ret_detail: None,
 )))

@@ -5,11 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{
-    ExtractArg as _, HandlerError, SyscallHandler, integer_arg, pidfd_pid, walk::fd_metadata_path,
-};
+use super::{ExtractArg as _, HandlerError, SyscallHandler, integer_arg, pidfd_pid};
 use crate::{
-    strace::{Expression, Syscall},
+    strace::{Expression, FdMetadata, Syscall},
     summarize::{ProgramState, action::ProgramAction},
 };
 
@@ -145,7 +143,7 @@ impl SyscallHandler for IoctlHandler {
             actions.push(ProgramAction::ControlVirtualConsole);
         }
         if request.is_any_flag_set(&PIDFD_NAMESPACE_REQUESTS) {
-            actions.extend(state.process_inspection(sc.pid, pidfd_pid(self.fd.extract(sc)?)?));
+            actions.extend(state.process_inspection(sc.pid, pidfd_pid(self.fd.extract(sc)?)));
         }
         if request.is_any_flag_set(&SET_ATTRIBUTES_REQUESTS)
             && let Some(path) = fd_path(self.fd.extract(sc)?)
@@ -195,7 +193,10 @@ fn pty_index(arg: &Expression) -> Result<u32, HandlerError> {
 /// Get the path of a file descriptor
 pub(super) fn fd_path(fd: &Expression) -> Option<PathBuf> {
     // A descriptor path is absolute from the host root, whatever the process root
-    fd_metadata_path(fd.metadata()?).map(Path::to_path_buf)
+    match fd.metadata()? {
+        FdMetadata::Path(path) => Some(path.clone()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -208,8 +209,8 @@ mod tests {
             AcceptKeyboardSignal, ControlClock, ControlVirtualConsole, RequireSameMount,
         },
         handlers::tests::{
-            actions, binary_or_flags, buf_expr, fd_expr, int_literal, make_failed_syscall,
-            make_syscall, named_symbol, summarize_syscall,
+            actions, binary_or_flags, buf_expr, decoded_fd_expr, fd_expr, int_literal,
+            make_failed_syscall, make_syscall, named_symbol, summarize_syscall,
         },
     };
 
@@ -223,15 +224,15 @@ mod tests {
     fn stat_fd_handler_no_path() {
         for fd in [
             int_literal(3),
-            fd_expr(3, "UDP:[4951101]"),
-            fd_expr(3, "TCP:[127.0.0.1:41022->127.0.0.2:54817]"),
-            fd_expr(
+            decoded_fd_expr(3, "UDP:[4951101]"),
+            decoded_fd_expr(3, "TCP:[127.0.0.1:41022->127.0.0.2:54817]"),
+            decoded_fd_expr(
                 3,
                 r#"UNIX-STREAM:[4913849->4913848,"\x2f\x74\x6d\x70\x2f\x73"]"#,
             ),
-            fd_expr(3, "L2TP/IP:[4951101]"),
+            decoded_fd_expr(3, "L2TP/IP:[4951101]"),
             fd_expr(3, "anon_inode:[eventfd]"),
-            fd_expr(3, "pid:24996"),
+            decoded_fd_expr(3, "pid:24996"),
         ] {
             assert_eq!(
                 summarize_syscall(make_syscall("fstat", vec![fd], 0)),

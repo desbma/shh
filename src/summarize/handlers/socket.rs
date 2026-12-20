@@ -5,11 +5,11 @@ use std::{
     os::fd::RawFd,
 };
 
-use super::{
-    ExtractArg as _, HandlerError, SyscallHandler, fd_label, fd_number, integer_arg, pidfd_pid,
-};
+use super::{ExtractArg as _, HandlerError, SyscallHandler, fd_number, integer_arg, pidfd_pid};
 use crate::{
-    strace::{Expression, IntegerExpression, IntegerExpressionValue, NamedSymbol, Syscall},
+    strace::{
+        Expression, FdMetadata, IntegerExpression, IntegerExpressionValue, NamedSymbol, Syscall,
+    },
     summarize::{
         ProgramState,
         action::{
@@ -60,6 +60,11 @@ impl SyscallHandler for SocketHandler {
             let fd =
                 TryInto::<RawFd>::try_into(ret_fd).map_err(|_| err_value!(ret_fd, i64 => RawFd))?;
             let metadata = ret_val.metadata.as_deref();
+            let label = match metadata {
+                Some(FdMetadata::Socket { label, .. }) => Some(label.clone()),
+                Some(other) => return Err(err_value!(other, SocketInfo)),
+                None => None,
+            };
             state.proc_fd.add_sock_info(
                 sc.pid,
                 fd,
@@ -67,7 +72,7 @@ impl SyscallHandler for SocketHandler {
                     socket_type: socket_type.clone(),
                     af: af.clone().into(),
                     connected: false,
-                    label: metadata.map(|m| fd_label(m).to_vec()),
+                    label,
                 },
             );
             if let Some(metadata) = metadata {
@@ -123,7 +128,7 @@ impl SyscallHandler for DupHandler {
                 Some(sc.pid)
             }
             Some(DupQualifier::Pidfd(pidfd)) => {
-                let pid = pidfd_pid(pidfd.extract(sc)?)?;
+                let pid = pidfd_pid(pidfd.extract(sc)?);
                 actions.extend(state.process_inspection(sc.pid, pid));
                 pid
             }
@@ -204,13 +209,10 @@ impl SyscallHandler for SetsockoptHandler {
         };
 
         // Update socket info if known and IPv6
-        if let Some(SocketInfo {
-            af: SocketAfInfo::Ipv6 { v6only },
-            label,
-            ..
-        }) = state.proc_fd.get_sock_info_mut(sc.pid, fd_raw)
+        if let Some(info) = state.proc_fd.get_sock_info_mut(sc.pid, fd_raw)
             // Another socket may reuse the descriptor number of a closed one
-            && label.as_deref() == fd.metadata().map(fd_label)
+            && info.matches_metadata(fd.metadata())
+            && let SocketAfInfo::Ipv6 { v6only } = &mut info.af
         {
             *v6only = Some(val != 0);
         }
@@ -232,8 +234,9 @@ mod tests {
             LocalPort,
             fd::ProcessFdTracker,
             handlers::tests::{
-                binary_or_flags, bind_inet_action, buf_expr, dispatch, fd_expr, int_literal,
-                macro_expr, make_bind_inet, make_socket_inet, make_syscall, named_symbol,
+                binary_or_flags, bind_inet_action, buf_expr, decoded_fd_expr, dispatch,
+                int_literal, macro_expr, make_bind_inet, make_socket_inet, make_syscall,
+                named_symbol,
             },
             program_state, summarize,
             syscall_map::SYSCALL_MAP,
@@ -390,6 +393,24 @@ mod tests {
         assert!(actions.is_empty());
     }
 
+    #[test]
+    fn socket_handler_non_socket_metadata() {
+        let handler = SYSCALL_MAP["socket"];
+        let mut sc = make_socket_inet(1000, "SOCK_DGRAM", 3);
+        sc.ret_val.as_mut().unwrap().metadata =
+            Some(Box::new(FdMetadata::Path("/tmp/file".into())));
+        let mut actions = vec![];
+        let mut state = program_state();
+
+        let result = handler.handle(&sc, &mut actions, &mut state);
+        assert!(matches!(
+            result,
+            Err(HandlerError::ValueInterpretationFailed { .. })
+        ));
+        assert_eq!(state.proc_fd, ProcessFdTracker::default());
+        assert!(actions.is_empty());
+    }
+
     // Helper to create an IPv6 stream socket in state for a given fd
     fn setup_ipv6_socket(state: &mut ProgramState, fd: RawFd) {
         state.proc_fd.add_sock_info(
@@ -497,12 +518,12 @@ mod tests {
             socket_type: SocketType::Stream,
             af: SocketAfInfo::Ipv6 { v6only: None },
             connected: false,
-            label: Some(b"TCPv6".to_vec()),
+            label: Some("TCPv6".to_owned()),
         };
         state.proc_fd.add_sock_info(1000, 3, info());
 
         let mut sc = make_setsockopt(3, "SOL_IPV6", "IPV6_V6ONLY", 1);
-        sc.args[0] = fd_expr(3, "UNIX:[9]");
+        sc.args[0] = decoded_fd_expr(3, "UNIX:[9]");
         let mut actions = vec![];
         dispatch(&sc, &mut actions, &mut state);
         assert_eq!(state.proc_fd.get_sock_info(1000, 3), Some(&info()));
