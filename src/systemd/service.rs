@@ -188,6 +188,10 @@ impl Service {
         let current_config = self
             .read_config()
             .context("Failed to read service config")?;
+        let container_unit = Self::quadlet_container_source(&current_config);
+        if let Some(source) = container_unit.as_ref() {
+            log::info!("Unit generated from Quadlet container unit {source:?}");
+        }
 
         // Write new fragment
         #[expect(clippy::unwrap_used)] // fragment_path guarantees by construction we have a parent
@@ -332,12 +336,27 @@ impl Service {
         }
 
         // Add invocation that merges previous profiles
+        let container_unit_arg = container_unit
+            .map(|path| {
+                let path = path
+                    .to_str()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Unable to decode Quadlet container unit path {path:?}")
+                    })?
+                    // systemd expands specifiers in command lines, escape their introduction character
+                    .replace('%', "%%");
+                let quoted = shlex::try_quote(&path)
+                    .context("Unable to quote Quadlet container unit path")?;
+                Ok::<_, anyhow::Error>(format!(" --container-unit {quoted}"))
+            })
+            .transpose()?;
         #[expect(clippy::unwrap_used)]
         writeln!(
             fragment_file,
-            "ExecStopPost={} merge-profile-data {} {}",
+            "ExecStopPost={} merge-profile-data {}{} {}",
             shh_bin,
             shh_common_args,
+            container_unit_arg.unwrap_or_default(),
             profile_data_paths
                 .iter()
                 .map(|p| p.to_str().unwrap())
@@ -470,7 +489,7 @@ impl Service {
         &self,
         cursor: &JournalCursor,
         invocation: &InvocationId,
-    ) -> anyhow::Result<Vec<OptionWithValue<String>>> {
+    ) -> anyhow::Result<super::ResolvedOptions> {
         // DefaultTimeoutStopSec is typically 90s and services can dynamically extend it
         // See https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#TimeoutStopSec=
         const PROFILING_RESULT_TIMEOUT: Duration = Duration::from_secs(90);
@@ -558,6 +577,20 @@ impl Service {
         .collect()
     }
 
+    /// Get the Quadlet `.container` unit file a service unit config was generated from
+    fn quadlet_container_source(config: &UnitConfig) -> Option<PathBuf> {
+        config
+            .values("Unit", "SourcePath")
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| path.extension().is_some_and(|ext| ext == "container"))
+    }
+
+    /// Get the Quadlet `.container` unit file the service was generated from
+    pub(crate) fn container_unit_source(&self) -> anyhow::Result<Option<PathBuf>> {
+        Ok(Self::quadlet_container_source(&self.read_config()?))
+    }
+
     fn read_config(&self) -> anyhow::Result<UnitConfig> {
         // Note: we could use 'systemctl show -p xxx' but its output is different from config
         // files, and we would need to interpret it anyway
@@ -573,7 +606,17 @@ impl Service {
             .with_context(|| format!("Failed to parse {fragment_path:?}"))?;
         // Like systemd, an error stops parsing a drop-in, but keeps the unit
         for path in dropin_paths {
-            let dropin = fs::read(&path).with_context(|| format!("Failed to read {path:?}"))?;
+            let dropin = match fs::read(&path) {
+                Ok(dropin) => dropin,
+                // A drop-in deleted without a unit config reload stays listed until the next one, skip it like systemd does
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    log::warn!("Skipping missing drop-in {path:?}");
+                    continue;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| format!("Failed to read {path:?}"));
+                }
+            };
             if let Err(err) = config.add_file(&dropin) {
                 log::warn!("Ignoring the rest of {path:?}: {err:#}");
             }
@@ -613,6 +656,40 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quadlet_container_source() {
+        let mut config = UnitConfig::default();
+        config
+            .add_file(
+                b"[Unit]\nSourcePath=/home/user/.config/containers/systemd/shhtest.container\n\n[Service]\nExecStart=/usr/bin/podman run alpine\n",
+            )
+            .unwrap();
+        assert_eq!(
+            Service::quadlet_container_source(&config),
+            Some("/home/user/.config/containers/systemd/shhtest.container".into())
+        );
+    }
+
+    #[test]
+    fn quadlet_container_source_not_a_quadlet_unit() {
+        let mut config = UnitConfig::default();
+        config
+            .add_file(
+                b"[Unit]\nSourcePath=/etc/systemd/system/foo.service\n\n[Service]\nExecStart=/usr/bin/foo\n",
+            )
+            .unwrap();
+        assert_eq!(Service::quadlet_container_source(&config), None);
+    }
+
+    #[test]
+    fn quadlet_container_source_no_source_path() {
+        let mut config = UnitConfig::default();
+        config
+            .add_file(b"[Service]\nExecStart=/usr/bin/foo\n")
+            .unwrap();
+        assert_eq!(Service::quadlet_container_source(&config), None);
+    }
 
     #[test]
     fn not_loaded_error() {

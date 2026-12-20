@@ -157,6 +157,10 @@ pub(crate) enum Action {
         instance: ServiceInstance,
         #[command(flatten)]
         hardening_opts: HardeningOptions,
+        /// Quadlet `.container` unit file the service was generated from, to also generate
+        /// podman-native container options for its [Container] section
+        #[arg(long, default_value = None)]
+        container_unit: Option<PathBuf>,
         /// Profile data paths, in service command execution order
         #[arg(num_args = 1.., required = true)]
         paths: Vec<PathBuf>,

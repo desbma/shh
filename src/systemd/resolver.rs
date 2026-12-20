@@ -300,6 +300,7 @@ mod tests {
                 instance_kind: &systemd::InstanceKind::System,
                 privileges: &ProcessPrivileges::ROOT,
                 root,
+                container_unit: false,
                 hardening_opts: &hardening_opts,
             }),
             hardening_opts,
@@ -341,6 +342,7 @@ mod tests {
             instance_kind,
             privileges,
             root: root.path(),
+            container_unit: false,
             hardening_opts,
         })
     }
@@ -371,6 +373,7 @@ mod tests {
             instance_kind: &systemd::InstanceKind::System,
             privileges: &ProcessPrivileges::ROOT,
             root: tempfile::tempdir().unwrap().path(),
+            container_unit: false,
             hardening_opts: &hardening_opts,
         });
         let candidates = resolve(&opts, actions, Path::new("/"), &hardening_opts);
@@ -957,6 +960,8 @@ mod tests {
             },
             root: root.path(),
             hardening_opts: &hardening_opts,
+
+            container_unit: false,
         });
         assert_eq!(
             resolve_strings(&opts, &actions, Path::new("/home"), &hardening_opts),
@@ -3293,7 +3298,7 @@ mod tests {
                 .collect()
         };
         let all_caps = dropped_caps(&[]);
-        assert_eq!(all_caps.len(), 18);
+        assert_eq!(all_caps.len(), 20);
         for cap in &all_caps {
             let mut expected = all_caps.clone();
             expected.retain(|c| c != cap);
@@ -3630,6 +3635,135 @@ mod tests {
     }
 
     #[test]
+    fn build_options_drop_capability_container_unit_only() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let hardening_opts = HardeningOptions {
+            systemd_options: Some(vec!["DropCapability".to_owned()]),
+            ..HardeningOptions::strict()
+        };
+        let names_in = |instance, container_unit| {
+            build_options(&OptionContext {
+                systemd_version: &SystemdVersion::new(257, 0),
+                kernel_version: &KernelVersion::new(6, 4, 0),
+                sysctl_state: &sysctl::State::none(),
+                instance_kind: &instance,
+                privileges: &ProcessPrivileges::ROOT,
+                root: tempfile::tempdir().unwrap().path(),
+                container_unit,
+                hardening_opts: &hardening_opts,
+            })
+            .iter()
+            .map(|opt| opt.name)
+            .collect::<Vec<_>>()
+        };
+        assert!(names_in(systemd::InstanceKind::System, false).is_empty());
+        assert!(names_in(systemd::InstanceKind::User, false).is_empty());
+        assert_eq!(
+            names_in(systemd::InstanceKind::System, true),
+            ["DropCapability"]
+        );
+        assert_eq!(
+            names_in(systemd::InstanceKind::User, true),
+            ["DropCapability"]
+        );
+    }
+
+    #[test]
+    fn resolve_drop_capability() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let hardening_opts = HardeningOptions {
+            systemd_options: Some(vec!["DropCapability".to_owned()]),
+            ..HardeningOptions::standard()
+        };
+        let opts = build_options(&OptionContext {
+            systemd_version: &SystemdVersion::new(257, 0),
+            kernel_version: &KernelVersion::new(6, 4, 0),
+            sysctl_state: &sysctl::State::none(),
+            instance_kind: &systemd::InstanceKind::User,
+            privileges: &ProcessPrivileges::ROOT,
+            root: tempfile::tempdir().unwrap().path(),
+            container_unit: true,
+            hardening_opts: &hardening_opts,
+        });
+        let dropped_caps = |actions: &[ProgramAction]| -> Vec<capctl::Cap> {
+            let candidates = resolve(&opts, actions, Path::new("/"), &hardening_opts);
+            assert_eq!(candidates.len(), 1);
+            let mut caps: Vec<capctl::Cap> = candidates[0]
+                .to_string()
+                .strip_prefix("DropCapability=")
+                .unwrap()
+                .split(' ')
+                .map(|cap| cap.parse().unwrap())
+                .collect();
+            caps.sort_unstable_by_key(|cap: &_| cap.to_string());
+            caps
+        };
+
+        // The same capabilities as `CapabilityBoundingSet` are droppable, for a user instance
+        let all_caps = dropped_caps(&[]);
+        assert_eq!(all_caps.len(), 20);
+        assert!(all_caps.contains(&capctl::Cap::MKNOD));
+        // A capability requested by the service is kept
+        let mut expected = all_caps.clone();
+        expected.retain(|c| *c != capctl::Cap::MKNOD);
+        assert_eq!(
+            dropped_caps(&[ProgramAction::RequestCapability(capctl::Cap::MKNOD)]),
+            expected
+        );
+        // Podman sets up user namespaces with privileged helpers, which the option, applied by podman to the
+        // container processes, does not restrict
+        let podman_actions = [
+            ProgramAction::ExecGrantingPrivileges(PathBuf::from("/usr/bin/newuidmap")),
+            ProgramAction::JoinUserNamespace,
+        ];
+        assert_eq!(dropped_caps(&podman_actions), all_caps);
+    }
+
+    #[test]
+    fn resolve_capability_bounding_set_setuid_setgid() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let kernel_version = KernelVersion::new(6, 4, 0);
+        // No ID change keeps both capabilities droppable
+        assert!(drops_cap(&kernel_version, &[], "CAP_SETUID"));
+        assert!(drops_cap(&kernel_version, &[], "CAP_SETGID"));
+        // Any user or group ID change keeps the corresponding capability
+        assert!(!drops_cap(
+            &kernel_version,
+            &[ProgramAction::Syscalls(["setuid".into()].into())],
+            "CAP_SETUID"
+        ));
+        assert!(!drops_cap(
+            &kernel_version,
+            &[ProgramAction::Syscalls(["setresgid".into()].into())],
+            "CAP_SETGID"
+        ));
+        // Changing the user ID does not keep the group ID capability
+        assert!(drops_cap(
+            &kernel_version,
+            &[ProgramAction::Syscalls(["setuid".into()].into())],
+            "CAP_SETGID"
+        ));
+        // 32-bit platforms and compat binaries use suffixed variants of the syscall names
+        for syscall in ["setuid32", "setreuid16", "setresuid32", "setfsuid16"] {
+            let actions = [ProgramAction::Syscalls([syscall.into()].into())];
+            assert!(!drops_cap(&kernel_version, &actions, "CAP_SETUID"));
+        }
+        for syscall in [
+            "setgid32",
+            "setregid16",
+            "setresgid32",
+            "setfsgid16",
+            "setgroups32",
+        ] {
+            let actions = [ProgramAction::Syscalls([syscall.into()].into())];
+            assert!(!drops_cap(&kernel_version, &actions, "CAP_SETGID"));
+        }
+    }
+
+    #[test]
     fn build_options_unprivileged_user_namespaces() {
         let _ = simple_logger::SimpleLogger::new().init();
 
@@ -3659,6 +3793,7 @@ mod tests {
                 instance_kind: &instance_kind,
                 privileges: &ProcessPrivileges::ROOT,
                 root: tempfile::tempdir().unwrap().path(),
+                container_unit: false,
                 hardening_opts: &hardening_opts,
             })
             .iter()
