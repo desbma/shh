@@ -21,6 +21,26 @@ readonly PROJECT_DIR
 readonly TARGET_DIR="${TARGET_DIR:-${PROJECT_DIR}/test-env/target/${DISTRIBUTION}}"
 readonly MAX_CPUS="${MAX_CPUS:-4}"
 
+# Exit with an error unless one of the given binary names or paths is found
+require_binary() {
+    if [ -z "$(command -v "$@")" ]
+    then
+        echo "Missing host binary, none found of: $*" >&2
+        exit 1
+    fi
+}
+
+# Names and paths systemd-vmspawn and the binaries it runs are looked up by
+require_binary systemd-vmspawn
+require_binary qemu qemu-kvm /usr/libexec/qemu-kvm qemu-system-x86_64
+require_binary virtiofsd /usr/libexec/virtiofsd /usr/lib/virtiofsd
+
+if [ ! -f "${TARGET_DIR}/etc/os-release" ]
+then
+    echo "No test environment at ${TARGET_DIR}, run: test-env/setup ${DISTRIBUTION}" >&2
+    exit 1
+fi
+
 # Ephemeral overlay so the base tree stays unmodified and
 # concurrent instances don't interfere with each other
 EPHEMERAL="$(mktemp -d --tmpdir vmtest-XXXXXXXXXX)"

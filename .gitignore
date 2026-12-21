@@ -3,7 +3,8 @@
 /.claude
 /CLAUDE.md
 /target
-/test-env/target/*/
+/test-env/target/*
+!/test-env/target/CACHEDIR.TAG
 /test-env/.vmtest-*
 /*.log
 /*.log.*
