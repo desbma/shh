@@ -989,9 +989,7 @@ impl OptionSpec for NoExecPaths {
                 ])),
             }],
             updater: Some(self),
-            // systemd spares the commands run without sandboxing, but an exception entry one of them creates is
-            // missing from the mounts of the commands started before
-            reaches_unsandboxed_commands: true,
+            reaches_unsandboxed_commands: false,
         }
     }
 }

@@ -6,7 +6,7 @@
 mod tests {
     use std::{
         env,
-        ffi::OsString,
+        ffi::{OsStr, OsString},
         fs::{self, Permissions},
         io::{BufRead as _, Write as _},
         iter,
@@ -421,7 +421,10 @@ check(libc.shmctl(shmid, IPC_RMID, None))
             };
             sd_cmd.args(["-p", &sd_opt]);
         }
-        sd_cmd.args(["-p", "Environment=LANG=C", "--"]).args(cmd);
+        // Post commands start once the main command's mounts are set up
+        sd_cmd
+            .args(["-p", "Type=exec", "-p", "Environment=LANG=C", "--"])
+            .args(cmd);
         eprintln!(
             "{}",
             shlex::try_join(
@@ -3183,6 +3186,62 @@ else:
             sd_opts.push(format!(r#"ExecStartPost=/bin/sh -c "{post_script}""#));
             let _ = systemd_run(&cmd, &sd_opts, false);
             fs::remove_file(&file).unwrap();
+        }
+    }
+
+    #[test]
+    fn systemd_run_exec_set_by_unsandboxed_post_command() {
+        // Create a program, or replace one failing, in an `ExecStartPost=+` command while the main command waits for
+        // it, then executes it
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        let file = dir.path().join("t");
+        let file_path = file.to_str().unwrap();
+        // Sleep once before the loop, which the profile skips since the file exists then
+        let script = format!("sleep 0.1; until {file_path} 2>/dev/null; do sleep 0.1; done");
+        let cmd = ["timeout", "5", "/bin/sh", "-c", &script];
+        let shh_opts_sets = shh_run_opts_no_exec_paths();
+        // Each post command with the program only it executes, and the file it finds at start, absent for `None`
+        for (post_script, post_program, initial_file) in [
+            (
+                format!("cat /bin/true > {file_path} && chmod +x {file_path}"),
+                "chmod",
+                None,
+            ),
+            (
+                format!("rm {file_path} && cp /bin/true {file_path}"),
+                "cp",
+                Some("/bin/false"),
+            ),
+        ] {
+            let post_cmd = ["/bin/sh", "-c", &post_script];
+            // The main command is profiled alone, on the program the post command sets up when they run together
+            fs::copy("/bin/true", &file).unwrap();
+            let all_sd_opts =
+                generate_service_options(Path::new("."), &[&cmd, &post_cmd], &[1], &shh_opts_sets);
+            for (shh_opts, mut sd_opts) in iter::zip(&shh_opts_sets, all_sd_opts) {
+                match initial_file {
+                    Some(src) => {
+                        fs::copy(src, &file).unwrap();
+                    }
+                    None => fs::remove_file(&file).unwrap(),
+                }
+                let mut exec_paths = sd_opts
+                    .iter()
+                    .filter_map(|o| o.strip_prefix("ExecPaths="))
+                    .flat_map(|v| v.split(' '));
+                // Without path merging, the exception is the directory of the program the post command sets up
+                if shh_opts.contains(&"NoExecPaths") {
+                    assert!(sd_opts.iter().any(|o| o == "NoExecPaths=-/"));
+                    let entry = format!("-{dir}", dir = dir.path().display());
+                    assert!(exec_paths.clone().any(|p| p == entry));
+                }
+                // The programs of the unsandboxed post command need no exception
+                assert!(
+                    !exec_paths.any(|p| Path::new(p).file_name() == Some(OsStr::new(post_program)))
+                );
+                sd_opts.push(format!(r#"ExecStartPost=+/bin/sh -c "{post_script}""#));
+                let _ = systemd_run(&cmd, &sd_opts, false);
+            }
         }
     }
 

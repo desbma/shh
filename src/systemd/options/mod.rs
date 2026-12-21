@@ -16,7 +16,7 @@ use std::{
     str::FromStr,
 };
 
-use itertools::Itertools as _;
+use itertools::{Either, Itertools as _};
 
 pub(crate) use self::path_merge::merge_option_paths;
 use crate::{
@@ -611,6 +611,33 @@ impl OptionValueEffect {
         )
     }
 
+    /// Check if a single (non-`Multiple`) effect still mounts its exceptions after an action of any command
+    pub(crate) fn keeps_exceptions_mounted(
+        &self,
+        action: &ProgramAction,
+        prev_actions: &[ProgramAction],
+    ) -> bool {
+        let mut exceptions = match self {
+            OptionValueEffect::ReadOnlyMount(paths) | OptionValueEffect::NoExecMount(paths) => {
+                Either::Left(paths.exceptions.iter())
+            }
+            OptionValueEffect::EmptyMount(paths) => Either::Right(paths.exceptions()),
+            _ => return true,
+        };
+        // A command lacking the exception mounts can remove or move their entries, which unmounts them in every
+        // namespace or carries them along
+        match action {
+            ProgramAction::Create(path) => {
+                !creates_entry_holding_exception(exceptions, path, prev_actions)
+            }
+            ProgramAction::RequireSameMount(a, b) => {
+                exceptions.all(|e| a.starts_with(e) == b.starts_with(e))
+            }
+            ProgramAction::RequireNoMountWithin(path) => !exceptions.any(|e| e.starts_with(path)),
+            _ => true,
+        }
+    }
+
     /// Check if a single (non-`Multiple`) effect is compatible with an action
     pub(crate) fn is_compatible_with(
         &self,
@@ -627,20 +654,8 @@ impl OptionValueEffect {
             ProgramAction::RequireNoMountWithin(path) => {
                 return !self.mount_points().iter().any(|m| m.starts_with(path));
             }
-            ProgramAction::Create(path) => {
-                let conflicts = match self {
-                    OptionValueEffect::ReadOnlyMount(paths)
-                    | OptionValueEffect::NoExecMount(paths) => {
-                        creates_entry_holding_exception(paths.exceptions.iter(), path, prev_actions)
-                    }
-                    OptionValueEffect::EmptyMount(paths) => {
-                        creates_entry_holding_exception(paths.exceptions(), path, prev_actions)
-                    }
-                    _ => false,
-                };
-                if conflicts {
-                    return false;
-                }
+            ProgramAction::Create(_) if !self.keeps_exceptions_mounted(action, prev_actions) => {
+                return false;
             }
             _ => (),
         }

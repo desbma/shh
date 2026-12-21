@@ -12,7 +12,8 @@ use crate::{
     cl::HardeningOptions,
     summarize::ProgramAction,
     systemd::options::{
-        ListMode, OptionDescription, OptionEffect, OptionValue, OptionValueEffect, OptionWithValue,
+        ListMode, OptionDescription, OptionEffect, OptionUpdater, OptionValue, OptionValueEffect,
+        OptionWithValue,
     },
 };
 
@@ -38,6 +39,35 @@ fn merge_options(
     options.append(&mut to_append);
 }
 
+/// Update a single effect for each action failing a check against it and the actions before it, returning whether it
+/// changed, or `None` if the updater offers no replacement
+fn update_for_actions(
+    subeff: &mut Cow<'_, OptionValueEffect>,
+    updater: Option<&dyn OptionUpdater>,
+    actions: &[ProgramAction],
+    check: impl Fn(&OptionValueEffect, &ProgramAction, &[ProgramAction]) -> bool,
+) -> Option<bool> {
+    let mut changed = false;
+    for (i, action) in actions.iter().enumerate() {
+        let (prev_actions, _) = actions.split_at(i);
+        if check(subeff, action, prev_actions) {
+            continue;
+        }
+        let Some(new_subeff) =
+            updater.and_then(|updater| updater.effect(subeff, action, prev_actions))
+        else {
+            log::debug!("Option effect {subeff:?} is incompatible with {action:?}");
+            return None;
+        };
+        log::debug!(
+            "Option effect {subeff:?} is incompatible with {action:?}, changing effect to {new_subeff:?}"
+        );
+        *subeff = Cow::Owned(new_subeff);
+        changed = true;
+    }
+    Some(changed)
+}
+
 /// Check how compatible an effect of an option is with program actions, a working directory, and the host paths the
 /// options resolved before it require
 fn actions_compatible(
@@ -51,29 +81,32 @@ fn actions_compatible(
     let updater = opt.updater;
     let mut subeffs: Vec<Cow<'_, OptionValueEffect>> = eff.iter().map(Cow::Borrowed).collect();
     for subeff in &mut subeffs {
-        let actions = if opt.reaches_unsandboxed_commands || subeff.reaches_every_command() {
+        let reaches_all = opt.reaches_unsandboxed_commands || subeff.reaches_every_command();
+        let actions = if reaches_all {
             all_actions
         } else {
             sandboxed_actions
         };
         loop {
-            let mut changed = false;
-            for (i, action) in actions.iter().enumerate() {
-                let (prev_actions, _) = actions.split_at(i);
-                if subeff.is_compatible_with(action, prev_actions) {
-                    continue;
-                }
-                let Some(new_subeff) =
-                    updater.and_then(|updater| updater.effect(subeff, action, prev_actions))
-                else {
-                    log::debug!("Option effect {subeff:?} is incompatible with {action:?}");
+            let Some(mut changed) = update_for_actions(
+                subeff,
+                updater,
+                actions,
+                OptionValueEffect::is_compatible_with,
+            ) else {
+                return ActionOptionEffectCompatibility::Incompatible;
+            };
+            // The exceptions of a sparing effect stay mounted for the actions of every command
+            if !reaches_all {
+                let Some(exceptions_changed) = update_for_actions(
+                    subeff,
+                    updater,
+                    all_actions,
+                    OptionValueEffect::keeps_exceptions_mounted,
+                ) else {
                     return ActionOptionEffectCompatibility::Incompatible;
                 };
-                log::debug!(
-                    "Option effect {subeff:?} is incompatible with {action:?}, changing effect to {new_subeff:?}"
-                );
-                *subeff = Cow::Owned(new_subeff);
-                changed = true;
+                changed |= exceptions_changed;
             }
             // Checked after the actions, which can add the exceptions keeping the working directory
             if !subeff.allows_working_dir(working_dir, actions) {
@@ -187,7 +220,7 @@ fn resolve_list(
 }
 
 /// Find the options compatible with the actions of all commands, those sparing the commands run without sandboxing
-/// checked against the actions of the others
+/// checked against the actions of the others, and for keeping their exceptions mounted against those of every command
 pub(crate) fn resolve(
     opts: &Vec<OptionDescription>,
     actions: &[ProgramAction],
@@ -911,8 +944,8 @@ mod tests {
     }
 
     #[test]
-    fn resolve_no_exec_paths_unsandboxed_creation() {
-        // A sandboxed command executes a file an unsandboxed command creates after its mounts are set up
+    fn resolve_no_exec_paths_unsandboxed_changes() {
+        // An unsandboxed command changes an executable entry after the sandboxed command's mounts are set up
         let (opts, hardening_opts) = test_options_unsandboxed(
             &SystemdVersion::new(257, 0),
             &systemd::InstanceKind::System,
@@ -922,23 +955,144 @@ mod tests {
                 ..HardeningOptions::standard()
             },
         );
+        let dir = Path::new("/var/lib/service");
+        let helper = dir.join("helper");
+        let helper_old = dir.join("helper.old");
         let sandboxed = [
             ProgramAction::CommandStart,
-            ProgramAction::Exec("/var/lib/service/helper".into()),
+            ProgramAction::Exec(helper.clone()),
+        ];
+        for unsandboxed in [
+            vec![
+                ProgramAction::Exec("/usr/bin/install".into()),
+                ProgramAction::Create(helper.clone()),
+            ],
+            vec![
+                ProgramAction::Remove(helper.clone()),
+                ProgramAction::RequireSameMount(helper.clone(), dir.into()),
+                ProgramAction::Create(helper.clone()),
+            ],
+            vec![
+                ProgramAction::Read(helper.clone()),
+                ProgramAction::Create(helper.clone()),
+                ProgramAction::RequireSameMount(helper.clone(), dir.into()),
+            ],
+            vec![
+                ProgramAction::Remove(helper.clone()),
+                ProgramAction::Create(helper_old.clone()),
+                ProgramAction::RequireNoMountWithin(helper.clone()),
+                ProgramAction::RequireSameMount(helper_old.clone(), dir.into()),
+                ProgramAction::Create(helper.clone()),
+            ],
+        ] {
+            let actions = [
+                sandboxed.as_slice(),
+                &[ProgramAction::CommandStart],
+                &unsandboxed,
+            ]
+            .concat();
+            assert_eq!(
+                resolve_strings_unsandboxed(&opts, &actions, &sandboxed, &hardening_opts),
+                [
+                    "NoExecPaths=-/",
+                    "ExecPaths=-/var/lib/service",
+                    "PrivateMounts=true"
+                ]
+            );
+        }
+        // Two directory removals fail on nonempty directories before a rename carries the executable away
+        let bin = dir.join("bin");
+        let current = bin.join("current");
+        let sandboxed = [
+            ProgramAction::CommandStart,
+            ProgramAction::Exec(current.join("tool")),
         ];
         let unsandboxed = [
             ProgramAction::CommandStart,
-            ProgramAction::Create("/var/lib/service/helper".into()),
+            ProgramAction::RequireSameMount(dir.into(), "/var/lib".into()),
+            ProgramAction::RequireSameMount(bin, dir.into()),
+            ProgramAction::RequireNoMountWithin(current),
         ];
         let actions = [sandboxed.as_slice(), &unsandboxed].concat();
         assert_eq!(
             resolve_strings_unsandboxed(&opts, &actions, &sandboxed, &hardening_opts),
             [
                 "NoExecPaths=-/",
-                "ExecPaths=-/var/lib/service",
+                "ExecPaths=-/var/lib",
                 "PrivateMounts=true"
             ]
         );
+    }
+
+    #[test]
+    fn resolve_protect_system_unsandboxed_exception() {
+        // An unsandboxed command changes an entry holding an exception, or acts on a base path
+        let (opts, hardening_opts) = test_options_unsandboxed(
+            &SystemdVersion::new(257, 0),
+            &systemd::InstanceKind::System,
+            &["ProtectSystem"],
+            HardeningOptions::standard(),
+        );
+        for (sandboxed_action, unsandboxed, expected) in [
+            (
+                ProgramAction::Write("/home/user/state".into()),
+                vec![ProgramAction::Create("/home".into())],
+                "ProtectSystem=full",
+            ),
+            // A creation failing on the existing entry, like `mkdir -p` of a directory below it
+            (
+                ProgramAction::Write("/home/user/state".into()),
+                vec![
+                    ProgramAction::Read("/home".into()),
+                    ProgramAction::Create("/home".into()),
+                ],
+                "ProtectSystem=strict",
+            ),
+            (
+                ProgramAction::Write("/home/user/state".into()),
+                vec![
+                    ProgramAction::Remove("/home".into()),
+                    ProgramAction::RequireSameMount("/home".into(), "/".into()),
+                    ProgramAction::Create("/home".into()),
+                ],
+                "ProtectSystem=full",
+            ),
+            (
+                ProgramAction::Write("/home/user/state".into()),
+                vec![ProgramAction::RequireNoMountWithin("/home".into())],
+                "ProtectSystem=full",
+            ),
+            (
+                ProgramAction::Write("/home/user/state".into()),
+                vec![ProgramAction::Create("/etc/state".into())],
+                "ProtectSystem=strict",
+            ),
+            (
+                ProgramAction::Write("/var/lib/state".into()),
+                vec![ProgramAction::RequireSameMount(
+                    "/etc/a".into(),
+                    "/var/b".into(),
+                )],
+                "ProtectSystem=full",
+            ),
+            (
+                ProgramAction::Write("/var/lib/state".into()),
+                vec![ProgramAction::RequireNoMountWithin("/etc".into())],
+                "ProtectSystem=full",
+            ),
+        ] {
+            let sandboxed = [ProgramAction::CommandStart, sandboxed_action];
+            let actions = [
+                sandboxed.as_slice(),
+                &[ProgramAction::CommandStart],
+                &unsandboxed,
+            ]
+            .concat();
+            assert_eq!(
+                resolve_strings_unsandboxed(&opts, &actions, &sandboxed, &hardening_opts),
+                [expected]
+            );
+        }
     }
 
     #[test]
