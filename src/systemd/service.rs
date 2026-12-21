@@ -586,7 +586,17 @@ impl Service {
             .with_context(|| format!("Failed to parse {fragment_path:?}"))?;
         // Like systemd, an error stops parsing a drop-in, but keeps the unit
         for path in dropin_paths {
-            let dropin = fs::read(&path).with_context(|| format!("Failed to read {path:?}"))?;
+            let dropin = match fs::read(&path) {
+                Ok(dropin) => dropin,
+                // A drop-in deleted without a unit config reload stays listed until the next one, skip it like systemd does
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    log::warn!("Skipping missing drop-in {path:?}");
+                    continue;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| format!("Failed to read {path:?}"));
+                }
+            };
             if let Err(err) = config.add_file(&dropin) {
                 log::warn!("Ignoring the rest of {path:?}: {err:#}");
             }
