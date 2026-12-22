@@ -21,7 +21,7 @@ use strum::VariantArray as _;
 
 use super::InstanceKind;
 use crate::{
-    cl::{HardeningOptions, TracerCapability, UNSANDBOXED_PATH_PREFIX},
+    cl::{HardeningOptions, OPTIONAL_PATH_PREFIX, TracerCapability, UNSANDBOXED_PATH_PREFIX},
     systemd::{
         JournalCursor,
         config::{self, UnitConfig},
@@ -192,30 +192,6 @@ impl Service {
         let current_config = self
             .read_config()
             .context("Failed to read service config")?;
-        let exec_start_cmds = ["ExecStartPre", "ExecStart", "ExecStartPost"]
-            .into_iter()
-            .map(|opt| {
-                current_config
-                    .values("Service", opt)
-                    .into_iter()
-                    .map(config::exec_commands)
-                    .flatten_ok()
-                    .collect::<anyhow::Result<Vec<_>>>()
-                    .with_context(|| format!("Failed to parse {opt}="))
-                    .map(|cmds| (opt, cmds))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        // Control commands run without sandboxing too under this setting
-        let permissions_start_only = current_config
-            .boolean("Service", "PermissionsStartOnly")
-            .unwrap_or(false);
-
-        // Write new fragment
-        #[expect(clippy::unwrap_used)] // fragment_path guarantees by construction we have a parent
-        fs::create_dir_all(fragment_path.parent().unwrap())?;
-        let mut fragment_file = BufWriter::new(File::create(&fragment_path)?);
-        Self::write_fragment_header(&mut fragment_file)?;
-        writeln!(fragment_file, "[Service]")?;
         // strace gets the capabilities it needs that the service lacks, and the profiled commands start without them
         let unit_name = |cap: &TracerCapability| format!("CAP_{}", cap.to_string().to_uppercase());
         let lists_capability = |caps: &str, cap: &TracerCapability| {
@@ -235,6 +211,43 @@ impl Service {
         let launcher_arg = if added_caps.is_empty() {
             String::new()
         } else {
+            format!(" --drop-caps {}", added_caps.iter().join(","))
+        };
+
+        // Profile data dir
+        // %t maps to /run for system instances or $XDG_RUNTIME_DIR (usually /run/user/[UID]) for user instances
+        // %I separates profile data by the unescaped template instance name
+        let mut rng = rand::rng();
+        let profile_data_dir = format!(
+            "{}-profile-data_{:08x}_%I",
+            env!("CARGO_BIN_NAME"),
+            rng.random::<u32>()
+        );
+
+        let shh_bin = env::current_exe()?
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("Unable to decode current executable path"))?
+            .to_owned();
+        let shh_common_args = self
+            .instance
+            .to_cmd_args()
+            .into_iter()
+            .chain(hardening_opts.to_cmd_args())
+            .join(" ");
+        let exec_lines = profiling_exec_lines(
+            &current_config,
+            &format!("{shh_bin} run {shh_common_args}{launcher_arg}"),
+            &format!("{shh_bin} merge-profile-data {shh_common_args}"),
+            &profile_data_dir,
+        )?;
+
+        // Write new fragment
+        #[expect(clippy::unwrap_used)] // fragment_path guarantees by construction we have a parent
+        fs::create_dir_all(fragment_path.parent().unwrap())?;
+        let mut fragment_file = BufWriter::new(File::create(&fragment_path)?);
+        Self::write_fragment_header(&mut fragment_file)?;
+        writeln!(fragment_file, "[Service]")?;
+        if !added_caps.is_empty() {
             writeln!(
                 fragment_file,
                 "AmbientCapabilities={}",
@@ -254,8 +267,7 @@ impl Service {
                     unbounded_caps.join(" ")
                 )?;
             }
-            format!(" --drop-caps {}", added_caps.iter().join(","))
-        };
+        }
         let service_type = self.property("Type")?;
         if service_type.starts_with("notify") {
             // needed because strace becomes the main process
@@ -298,66 +310,18 @@ impl Service {
         writeln!(fragment_file, "KillMode=control-group")?;
         writeln!(fragment_file, "StandardOutput=journal")?;
 
-        // Profile data dir
-        // %t maps to /run for system instances or $XDG_RUNTIME_DIR (usually /run/user/[UID]) for user instances
-        // %I separates profile data by the unescaped template instance name
-        let mut rng = rand::rng();
-        let profile_data_dir = format!(
-            "{}-profile-data_{:08x}_%I",
-            env!("CARGO_BIN_NAME"),
-            rng.random::<u32>()
-        );
         writeln!(fragment_file, "RuntimeDirectory={profile_data_dir}")?;
 
-        let shh_bin = env::current_exe()?
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("Unable to decode current executable path"))?
-            .to_owned();
-        let shh_common_args = self
-            .instance
-            .to_cmd_args()
-            .into_iter()
-            .chain(hardening_opts.to_cmd_args())
-            .join(" ");
-
-        // Wrap ExecStartXxx directives
-        let mut profile_data_paths = Vec::new();
-        for (exec_start_opt, cmds) in exec_start_cmds {
-            let unsandboxed_directive = exec_start_opt != "ExecStart" && permissions_start_only;
-            if !cmds.is_empty() {
-                writeln!(fragment_file, "{exec_start_opt}=")?;
-            }
-            for config::ExecCommand {
-                prefixes,
-                program,
-                argv0,
-                args,
-            } in cmds
-            {
-                let cmd = iter::once(&program).chain(&argv0).chain(&args).join(" ");
-                let index = profile_data_paths.len() + 1;
-                let mut profile = format!("%t/{profile_data_dir}/{index:03}");
-                // The prefixes apply to the command through `shh run`
-                writeln!(
-                    fragment_file,
-                    "{exec_start_opt}={prefixes}{shh_bin} run {shh_common_args}{launcher_arg} -p {profile}{argv0_arg} -- {cmd}",
-                    argv0_arg = if argv0.is_some() { " --argv0" } else { "" },
-                )?;
-                if unsandboxed_directive || prefixes.contains(UNSANDBOXED_PREFIX) {
-                    profile.insert_str(0, UNSANDBOXED_PATH_PREFIX);
-                }
-                profile_data_paths.push(profile);
-            }
+        for line in exec_lines {
+            writeln!(fragment_file, "{line}")?;
         }
 
-        // Add invocation that merges previous profiles
-        writeln!(
-            fragment_file,
-            "ExecStopPost={shh_bin} merge-profile-data {shh_common_args} {paths}",
-            paths = profile_data_paths.join(" ")
-        )?;
-
         log::info!("Config fragment written in {fragment_path:?}");
+        if !current_config.values("Service", "ExecReload").is_empty() {
+            log::warn!(
+                "The service has ExecReload= commands: reload it while it is profiled, otherwise the generated options may break them"
+            );
+        }
         Ok(())
     }
 
@@ -623,6 +587,73 @@ impl Service {
     }
 }
 
+/// Build the `Exec*=` lines running the commands of a service through a profiling command, then merging their profiles
+fn profiling_exec_lines(
+    config: &UnitConfig,
+    run_cmd: &str,
+    merge_cmd: &str,
+    profile_data_dir: &str,
+) -> anyhow::Result<Vec<String>> {
+    // Control commands run without sandboxing too under this setting
+    let permissions_start_only = config
+        .boolean("Service", "PermissionsStartOnly")
+        .unwrap_or(false);
+    let mut lines = Vec::new();
+    let mut profile_data_paths = Vec::new();
+    // In execution order, with whether a profiled instance may stop without having run the commands
+    for (directive, optional) in [
+        ("ExecStartPre", false),
+        ("ExecStart", false),
+        ("ExecStartPost", false),
+        ("ExecReload", true),
+        ("ExecStop", true),
+        ("ExecStopPost", true),
+    ] {
+        let cmds: Vec<_> = config
+            .values("Service", directive)
+            .into_iter()
+            .map(config::exec_commands)
+            .flatten_ok()
+            .collect::<anyhow::Result<_>>()
+            .with_context(|| format!("Failed to parse {directive}="))?;
+        let unsandboxed_directive = directive != "ExecStart" && permissions_start_only;
+        if !cmds.is_empty() {
+            lines.push(format!("{directive}="));
+        }
+        for config::ExecCommand {
+            prefixes,
+            program,
+            argv0,
+            args,
+        } in cmds
+        {
+            let cmd = iter::once(&program).chain(&argv0).chain(&args).join(" ");
+            let index = profile_data_paths.len() + 1;
+            let mut profile = format!("%t/{profile_data_dir}/{index:03}");
+            log::debug!("Profiling {directive}= command {cmd:?} into {profile:?}");
+            // The prefixes apply to the command through `shh run`
+            lines.push(format!(
+                "{directive}={prefixes}{run_cmd} -p {profile}{argv0_arg} -- {cmd}",
+                argv0_arg = if argv0.is_some() { " --argv0" } else { "" },
+            ));
+            if optional {
+                profile.insert_str(0, OPTIONAL_PATH_PREFIX);
+            }
+            if unsandboxed_directive || prefixes.contains(UNSANDBOXED_PREFIX) {
+                profile.insert_str(0, UNSANDBOXED_PATH_PREFIX);
+            }
+            profile_data_paths.push(profile);
+        }
+    }
+
+    // Add invocation that merges previous profiles
+    lines.push(format!(
+        "ExecStopPost={merge_cmd} {paths}",
+        paths = profile_data_paths.join(" ")
+    ));
+    Ok(lines)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,5 +680,46 @@ mod tests {
         assert!(!service.is_not_loaded_error(
             "Failed to reset failed state of unit foo.service: Access denied"
         ));
+    }
+
+    #[test]
+    fn profiling_exec_lines_directives() {
+        for (permissions_start_only, marker) in [("yes", "+"), ("no", "")] {
+            let mut config = UnitConfig::default();
+            config
+                .add_file(
+                    format!(
+                        "[Service]\nPermissionsStartOnly={permissions_start_only}\n\
+                         ExecStopPost=-/bin/i\nExecStop=/bin/g ; +/bin/h\nExecReload=-/bin/f x\n\
+                         ExecStartPost=/bin/e\nExecStart=@/bin/c label y\nExecStart=+/bin/d\n\
+                         ExecStartPre=/bin/b\nExecCondition=/bin/a\n"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            assert_eq!(
+                profiling_exec_lines(&config, "RUN", "MERGE", "DIR").unwrap(),
+                [
+                    "ExecStartPre=".to_owned(),
+                    "ExecStartPre=RUN -p %t/DIR/001 -- /bin/b".to_owned(),
+                    "ExecStart=".to_owned(),
+                    "ExecStart=RUN -p %t/DIR/002 --argv0 -- /bin/c label y".to_owned(),
+                    "ExecStart=+RUN -p %t/DIR/003 -- /bin/d".to_owned(),
+                    "ExecStartPost=".to_owned(),
+                    "ExecStartPost=RUN -p %t/DIR/004 -- /bin/e".to_owned(),
+                    "ExecReload=".to_owned(),
+                    "ExecReload=-RUN -p %t/DIR/005 -- /bin/f x".to_owned(),
+                    "ExecStop=".to_owned(),
+                    "ExecStop=RUN -p %t/DIR/006 -- /bin/g".to_owned(),
+                    "ExecStop=+RUN -p %t/DIR/007 -- /bin/h".to_owned(),
+                    "ExecStopPost=".to_owned(),
+                    "ExecStopPost=-RUN -p %t/DIR/008 -- /bin/i".to_owned(),
+                    format!(
+                        "ExecStopPost=MERGE {marker}%t/DIR/001 %t/DIR/002 +%t/DIR/003 {marker}%t/DIR/004 \
+                         {marker}?%t/DIR/005 {marker}?%t/DIR/006 +?%t/DIR/007 {marker}?%t/DIR/008"
+                    ),
+                ]
+            );
+        }
     }
 }

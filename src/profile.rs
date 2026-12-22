@@ -74,4 +74,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(read(&dir.path().join("001")).unwrap(), None);
     }
+
+    #[test]
+    fn read_empty_file() {
+        // Left by a killed writer
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(read(file.path()).is_err());
+    }
 }

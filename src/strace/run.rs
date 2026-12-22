@@ -5,7 +5,7 @@ use std::{
     env,
     ffi::OsString,
     fs::File,
-    io::{self, BufReader},
+    io::{self, BufReader, IsTerminal as _},
     os::unix::process::CommandExt as _,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -84,7 +84,12 @@ impl Strace {
             ])
             .args(command)
             .env("LANG", "C") // avoids locale side effects
-            .stdin(Stdio::null())
+            // Reading a terminal from the process group of strace, in the background, would stop the command
+            .stdin(if io::stdin().is_terminal() {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            })
             .spawn()
             .context("Failed to start strace")?;
 

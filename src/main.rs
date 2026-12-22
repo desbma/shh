@@ -316,31 +316,44 @@ fn main() -> anyhow::Result<()> {
                 unsandboxed_commands: paths.iter().any(|p| p.unsandboxed),
             });
 
-            // Load and merge profile data
-            let profiles = paths
+            // An instance started before its unit was profiled has no profile but those of optional commands
+            let required_exist = paths
                 .iter()
-                .map(|p| profile::read(&p.path))
+                .filter(|p| !p.optional)
+                .map(|p| {
+                    p.path
+                        .try_exists()
+                        .with_context(|| format!("Failed to access {path:?}", path = p.path))
+                })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            // An instance started before its unit was profiled ran no profiled command
-            if profiles.iter().all(Option::is_none) {
-                log::info!(
-                    "No profile data in {paths:?}, the service instance was not profiled",
-                    paths = paths.iter().map(|p| &p.path).collect::<Vec<_>>()
-                );
+            if !required_exist.is_empty() && !required_exist.contains(&true) {
+                log::info!("No required profile data, the service instance was not profiled");
                 return Ok(());
             }
+
+            // Load and merge profile data
+            let mut read_paths = Vec::new();
             let mut actions: Vec<summarize::ProgramAction> = Vec::new();
             // Actions of the commands the service manager runs with sandboxing
             let mut sandboxed_actions = Vec::new();
-            for (cl::ProfileDataPath { path, unsandboxed }, profile) in paths.iter().zip(profiles) {
+            for cl::ProfileDataPath {
+                path,
+                unsandboxed,
+                optional,
+            } in paths
+            {
+                let Some(profile) = profile::read(&path)? else {
+                    anyhow::ensure!(optional, "Missing profile data file {path:?}");
+                    continue;
+                };
+                log::debug!("Read profile data file {path:?}");
                 let mut command_actions = vec![summarize::ProgramAction::CommandStart];
-                command_actions.extend(
-                    profile.with_context(|| format!("Missing profile data file {path:?}"))?,
-                );
+                command_actions.extend(profile);
                 if !unsandboxed {
                     sandboxed_actions.extend_from_slice(&command_actions);
                 }
                 actions.append(&mut command_actions);
+                read_paths.push(path);
             }
             log::debug!("{actions:?}");
 
@@ -358,7 +371,7 @@ fn main() -> anyhow::Result<()> {
             systemd::report_options(resolved_opts);
 
             // Remove profile data files
-            for cl::ProfileDataPath { path, .. } in paths {
+            for path in read_paths {
                 fs::remove_file(&path)
                     .with_context(|| format!("Failed to remove profile file {path:?}"))?;
             }

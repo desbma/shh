@@ -839,8 +839,36 @@ check(libc.shmctl(shmid, IPC_RMID, None))
     }
 
     #[test]
+    fn run_stdin() {
+        // The profiled command reads the standard input of `shh run`
+        let dir = tempfile::tempdir().unwrap();
+        Command::new(shh_bin())
+            .args(["run", "-p"])
+            .arg(dir.path().join("profile"))
+            .args(["--", "cat"])
+            .write_stdin("x")
+            .assert()
+            .success()
+            .stdout("x");
+    }
+
+    #[test]
+    fn run_terminal_stdin() {
+        // A terminal is not passed to the profiled command
+        let dir = tempfile::tempdir().unwrap();
+        process::Command::new(shh_bin())
+            .args(["run", "-p"])
+            .arg(dir.path().join("profile"))
+            .args(["--", "readlink", "/proc/self/fd/0"])
+            .stdin(fs::File::open("/dev/ptmx").unwrap())
+            .assert()
+            .success()
+            .stdout("/dev/null\n");
+    }
+
+    #[test]
     fn merge_profile_data_command_never_started() {
-        // A command whose program is missing merges as a command that did nothing
+        // Commands that never start do not affect the merged options
         let dir = tempfile::tempdir().unwrap();
         let [started, started_copy, missing] =
             ["started", "started_copy", "missing"].map(|name| dir.path().join(name));
@@ -868,9 +896,50 @@ check(libc.shmctl(shmid, IPC_RMID, None))
             suggested_options(&output.stdout)
         };
         assert_eq!(
-            merged_options(&[&started, &missing]),
+            merged_options(&[&started, &missing, Path::new("?/nonexistent")]),
             merged_options(&[&started_copy])
         );
+    }
+
+    #[test]
+    fn merge_profile_data_missing_start_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        Command::new(shh_bin())
+            .args(["run", "-p"])
+            .arg(&profile)
+            .args(["--", "true"])
+            .assert()
+            .success();
+        let merge = |arg: &OsStr| {
+            Command::new(shh_bin())
+                .args(["merge-profile-data", "--"])
+                .arg(dir.path().join("start"))
+                .arg(arg)
+                .assert()
+        };
+        merge(profile.as_os_str())
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("Missing profile data file"));
+        // An instance started before its unit was profiled only leaves the profile of its stop command
+        let mut optional_arg = OsString::from("?");
+        optional_arg.push(&profile);
+        merge(&optional_arg).success().stdout("");
+        // An inaccessible profile is not a missing one
+        unix::fs::symlink("start", dir.path().join("start")).unwrap();
+        merge(&optional_arg)
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("Failed to access"));
+        // A service may have no start command
+        assert!(fs::exists(&profile).unwrap());
+        let output = Command::new(shh_bin())
+            .current_dir(&dir)
+            .args(["merge-profile-data", "--", "?reload", "?profile"])
+            .unwrap();
+        assert!(!suggested_options(&output.stdout).is_empty());
+        assert!(!fs::exists(&profile).unwrap());
     }
 
     #[test]
@@ -3117,6 +3186,23 @@ else:
             sd_opts.push(format!(r#"ExecStartPre=+/bin/sh -c "{pre_script}""#));
             let _ = systemd_run(&cmd, &sd_opts, false);
             fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn systemd_run_stop_command() {
+        // An `ExecStop=` command writes a state file
+        let state_file = tempfile::NamedTempFile::new_in("/var/lib").unwrap();
+        let stop_script = format!("echo x > {}", state_file.path().to_str().unwrap());
+        let cmd = ["true"];
+        let stop_cmd = ["/bin/sh", "-c", &stop_script];
+        for mut sd_opts in
+            generate_service_options(Path::new("."), &[&cmd, &stop_cmd], &[], &ALL_SHH_RUN_OPTS)
+        {
+            sd_opts.push(format!(r#"ExecStop=/bin/sh -c "{stop_script}""#));
+            fs::write(&state_file, "").unwrap();
+            let _ = systemd_run(&cmd, &sd_opts, false);
+            assert_eq!(fs::read_to_string(&state_file).unwrap(), "x\n");
         }
     }
 

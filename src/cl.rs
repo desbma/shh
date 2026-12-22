@@ -13,6 +13,8 @@ use crate::systemd;
 
 /// Prefix of a profile data path whose command the service manager runs without sandboxing
 pub(crate) const UNSANDBOXED_PATH_PREFIX: &str = "+";
+/// Prefix of a profile data path whose command may not have run, after `UNSANDBOXED_PATH_PREFIX`
+pub(crate) const OPTIONAL_PATH_PREFIX: &str = "?";
 
 /// Command line arguments
 #[derive(Parser, Debug)]
@@ -46,22 +48,20 @@ pub(crate) struct ProfileDataPath {
     pub path: PathBuf,
     /// The service manager runs the command without sandboxing
     pub unsandboxed: bool,
+    /// The command may not have run
+    pub optional: bool,
 }
 
 impl From<OsString> for ProfileDataPath {
     fn from(arg: OsString) -> Self {
-        match arg
-            .as_bytes()
-            .strip_prefix(UNSANDBOXED_PATH_PREFIX.as_bytes())
-        {
-            Some(path) => Self {
-                path: OsStr::from_bytes(path).into(),
-                unsandboxed: true,
-            },
-            None => Self {
-                path: arg.into(),
-                unsandboxed: false,
-            },
+        let arg = arg.as_bytes();
+        let unsandboxed_path = arg.strip_prefix(UNSANDBOXED_PATH_PREFIX.as_bytes());
+        let path = unsandboxed_path.unwrap_or(arg);
+        let optional_path = path.strip_prefix(OPTIONAL_PATH_PREFIX.as_bytes());
+        Self {
+            path: OsStr::from_bytes(optional_path.unwrap_or(path)).into(),
+            unsandboxed: unsandboxed_path.is_some(),
+            optional: optional_path.is_some(),
         }
     }
 }
@@ -200,7 +200,7 @@ pub(crate) enum Action {
         #[command(flatten)]
         hardening_opts: HardeningOptions,
         /// Profile data paths, in service command execution order, each prefixed with '+' if the service manager
-        /// runs its command without sandboxing
+        /// runs its command without sandboxing, then with '?' to accept a missing file, if its command may not have run
         #[arg(required = true)]
         paths: Vec<ProfileDataPath>,
     },
@@ -341,18 +341,23 @@ mod tests {
     }
 
     #[test]
-    fn merge_profile_data_unsandboxed_paths() {
+    fn merge_profile_data_path_prefixes() {
+        // Argument, path, unsandboxed, optional
+        let cases: [(&[u8], &[u8], bool, bool); 8] = [
+            (b"+/run/a", b"/run/a", true, false),
+            (b"/run/+b", b"/run/+b", false, false),
+            (b"./+c", b"./+c", false, false),
+            (b"?/run/a", b"/run/a", false, true),
+            (b"+?/run/b", b"/run/b", true, true),
+            (b"?+c", b"+c", false, true),
+            (b"/run/?d", b"/run/?d", false, false),
+            (b"++d\xff", b"+d\xff", true, false),
+        ];
         let args = Args::try_parse_from(
-            [
-                env!("CARGO_BIN_NAME"),
-                "merge-profile-data",
-                "+/run/a",
-                "/run/+b",
-                "./+c",
-            ]
-            .map(OsStr::new)
-            .into_iter()
-            .chain([OsStr::from_bytes(b"++d\xff")]),
+            [env!("CARGO_BIN_NAME"), "merge-profile-data"]
+                .map(OsStr::new)
+                .into_iter()
+                .chain(cases.map(|(arg, ..)| OsStr::from_bytes(arg))),
         )
         .unwrap();
         let Action::MergeProfileData { paths, .. } = args.action else {
@@ -360,24 +365,11 @@ mod tests {
         };
         assert_eq!(
             paths,
-            [
-                ProfileDataPath {
-                    path: "/run/a".into(),
-                    unsandboxed: true,
-                },
-                ProfileDataPath {
-                    path: "/run/+b".into(),
-                    unsandboxed: false,
-                },
-                ProfileDataPath {
-                    path: "./+c".into(),
-                    unsandboxed: false,
-                },
-                ProfileDataPath {
-                    path: OsStr::from_bytes(b"+d\xff").into(),
-                    unsandboxed: true,
-                },
-            ]
+            cases.map(|(_, path, unsandboxed, optional)| ProfileDataPath {
+                path: OsStr::from_bytes(path).into(),
+                unsandboxed,
+                optional,
+            })
         );
     }
 
