@@ -128,13 +128,19 @@ impl Strace {
             .context("Failed to signal the process group of the profiled command")
     }
 
-    /// Wait for the profiled command to exit, leaving it unreaped
-    pub(crate) fn wait_command(&self) -> nix::Result<()> {
-        wait::waitid(
+    /// Wait for the profiled command to exit, leaving it unreaped, and return its exit code, or 128 plus the number of
+    /// the signal that killed it
+    pub(crate) fn wait_command(&self) -> anyhow::Result<i32> {
+        let status = wait::waitid(
             wait::Id::Pid(self.command_pid()),
             wait::WaitPidFlag::WEXITED | wait::WaitPidFlag::WNOWAIT,
-        )?;
-        Ok(())
+        )
+        .context("Failed to wait for the profiled command")?;
+        match status {
+            wait::WaitStatus::Exited(_, code) => Ok(code),
+            wait::WaitStatus::Signaled(_, sig, _) => Ok(128 + sig as i32),
+            _ => anyhow::bail!("Unexpected status of the profiled command: {status:?}"),
+        }
     }
 
     /// Send a signal to the profiled command, unless it has exited

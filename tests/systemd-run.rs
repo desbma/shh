@@ -257,7 +257,7 @@ with open(sys.argv[1], 'w', buffering=1) as log:
 
     /// Unit property relaxing a syscall filter as `shh service start-profile` does
     const PROFILING_SYSCALL_FILTER_PROPERTY: &str =
-        "SystemCallFilter=@debug capget capset prctl flock signalfd4 waitid";
+        "SystemCallFilter=@debug capget capset flock pipe2 prctl signalfd4 waitid";
 
     /// `shh run` arguments starting the command without the capabilities of `TRACER_CAPS_PROPERTY`
     const DROP_TRACER_CAPS_ARGS: [&str; 2] = ["--drop-caps", "sys_ptrace,dac_read_search"];
@@ -621,16 +621,27 @@ with open(sys.argv[1], 'w', buffering=1) as log:
         str::from_utf8(&show.stdout).unwrap().trim_end().to_owned()
     }
 
-    /// Profile `LOG_SIGNALS_SCRIPT` in a transient system unit with properties, and wait for its log
-    fn start_profiled_unit(unit: &str, properties: &[&str], profile: &Path, log: &Path) {
+    /// Profile a command with `shh run` arguments in a transient system unit with properties, and wait for the log
+    /// file it takes as last argument
+    fn start_profiled_unit(
+        unit: &str,
+        properties: &[&str],
+        run_args: &[&str],
+        cmd: &[&str],
+        profile: &Path,
+        log: &Path,
+    ) {
         Command::new("systemd-run")
             .args(["-G", "-q", "--unit", unit])
             .args(properties.iter().flat_map(|p| ["-p", p]))
             .arg("--")
             .arg(shh_bin())
-            .args(["run", "-p"])
+            .arg("run")
+            .args(run_args)
+            .arg("-p")
             .arg(profile)
-            .args(["--", "python3", "-c", LOG_SIGNALS_SCRIPT])
+            .arg("--")
+            .args(cmd)
             .arg(log)
             .unwrap();
         wait_until(|| fs::exists(log).unwrap());
@@ -638,7 +649,7 @@ with open(sys.argv[1], 'w', buffering=1) as log:
 
     /// Wait for a condition to hold, failing after a minute
     #[track_caller]
-    fn wait_until(condition: impl Fn() -> bool) {
+    fn wait_until(mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !condition() {
             assert!(Instant::now() < deadline);
@@ -942,6 +953,51 @@ with open(sys.argv[1], 'w', buffering=1) as log:
         assert!(exited());
         // Closes the standard input first
         assert!(shh.wait().unwrap().success());
+    }
+
+    #[test]
+    fn run_forking_exit_status() {
+        // `shh run` exits with the status of a command leaving a process running until the standard input is closed,
+        // and profiles that process until it exits
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let mut shh = process::Command::new(shh_bin())
+            .args(["run", "--forking", "-p"])
+            .arg(&profile)
+            .args(["--", "sh", "-c", "exec 3<&0; cat <&3 & exit 3"])
+            .stdin(process::Stdio::piped())
+            .stderr(process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = shh.stdin.take().unwrap();
+        wait_until(|| shh.try_wait().unwrap().is_some());
+        assert_eq!(shh.wait().unwrap().code(), Some(3));
+        assert!(matches!(
+            fs::File::open(&profile).unwrap().try_lock_shared(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(stdin);
+        assert_profile_generates_options(&profile);
+    }
+
+    #[test]
+    fn run_forking_signal_exit_code() {
+        Command::new(shh_bin())
+            .args(["run", "--forking", "--", "sh", "-c", "kill -KILL $$"])
+            .assert()
+            .code(137);
+    }
+
+    #[test]
+    fn run_forking_profile_error() {
+        // `shh run` fails when the process continuing it exits before the profiled command starts
+        Command::new(shh_bin())
+            .args(["run", "--forking", "-p", "/missing/profile"])
+            .args(["--", "true"])
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("Failed to read the status"));
     }
 
     #[test]
@@ -3911,23 +3967,6 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
     }
 
     #[test]
-    fn systemd_run_profile_lock_syscall_filter() {
-        // A service of the test user whose syscall filter denies the profile data file locks, profiled with the filter
-        // relaxed as `shh service start-profile` does
-        let dir = shared_tempdir();
-        let cmd = ["true"];
-        for sd_opts in generate_test_user_options(
-            dir.path(),
-            &cmd,
-            &["SystemCallFilter=~flock"],
-            &[PROFILING_SYSCALL_FILTER_PROPERTY],
-            &[],
-        ) {
-            systemd_run(&cmd, &sd_opts, false);
-        }
-    }
-
-    #[test]
     fn systemd_run_reload_signal() {
         // A unit whose reload command signals its main process, stopped by the service manager, each signal reaching
         // the profiled command once, and whose syscall filter denies the calls relaying them, relaxed as
@@ -3943,11 +3982,50 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
                 "SystemCallFilter=~signalfd4 waitid",
                 PROFILING_SYSCALL_FILTER_PROPERTY,
             ],
+            &[],
+            &["python3", "-c", LOG_SIGNALS_SCRIPT],
             &profile,
             &log,
         );
         Command::new("systemctl").args(["reload", UNIT]).unwrap();
         // The signal may be relayed after the reload command has exited
+        wait_until(|| fs::read_to_string(&log).unwrap().contains("SIGHUP"));
+        Command::new("systemctl").args(["stop", UNIT]).unwrap();
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "ready\nSIGHUP\nSIGTERM\ndone\n"
+        );
+        assert_profile_generates_options(&profile);
+    }
+
+    #[test]
+    fn systemd_run_forking_main_process() {
+        // A forking unit whose reload command signals its main process, the daemon its PID file names, stopped by the
+        // service manager, each signal reaching the daemon once
+        const UNIT: &str = "shh-test-forking";
+        let dir = tempfile::tempdir().unwrap();
+        let [log, profile, pid_file] = ["log", "profile", "pid"].map(|name| dir.path().join(name));
+        let pid_path = pid_file.to_str().unwrap();
+        // The daemon stays in the process group of the command, which `shh run` signals for some senders
+        let script =
+            format!(r#"python3 -c "$0" "$1" </dev/null >/dev/null 2>&1 & echo $! > {pid_path}"#);
+        start_profiled_unit(
+            UNIT,
+            &[
+                "Type=forking",
+                &format!("PIDFile={pid_path}"),
+                "ExecReload=/bin/kill -HUP $MAINPID",
+            ],
+            &["--forking"],
+            &["sh", "-c", &script, LOG_SIGNALS_SCRIPT],
+            &profile,
+            &log,
+        );
+        let show = Command::new("systemctl")
+            .args(["show", "-P", "MainPID", UNIT])
+            .unwrap();
+        assert_eq!(show.stdout, fs::read(&pid_file).unwrap());
+        Command::new("systemctl").args(["reload", UNIT]).unwrap();
         wait_until(|| fs::read_to_string(&log).unwrap().contains("SIGHUP"));
         Command::new("systemctl").args(["stop", UNIT]).unwrap();
         assert_eq!(
@@ -3967,6 +4045,8 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
         start_profiled_unit(
             UNIT,
             &[r#"ExecStop=/bin/sh -c "kill -QUIT $MAINPID; tail --pid=$MAINPID -f /dev/null""#],
+            &[],
+            &["python3", "-c", LOG_SIGNALS_SCRIPT],
             &profile,
             &log,
         );

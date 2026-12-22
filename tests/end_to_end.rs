@@ -701,6 +701,98 @@ mod tests {
     }
 
     #[test]
+    fn profile_forking_unit() {
+        // The daemon of a forking unit, named by its PID file, is its main process and writes a state file when the
+        // reload command signals it, as without profiling, while profiled and hardened, in a unit whose syscall filter
+        // denies calls profiling makes
+        let service_name = "shh-forking-test";
+        let unit_path = format!("/run/systemd/system/{service_name}.service");
+        let script_path = format!("/run/{service_name}.sh");
+        let pid_path = format!("/run/{service_name}.pid");
+        let dir = format!("/var/lib/{service_name}");
+        let state_path = format!("{dir}/state");
+        fs::create_dir_all(&dir).unwrap();
+        // The start command exits once the daemon handles the signal
+        fs::write(
+            &script_path,
+            format!(
+                "setsid sh -c 'trap \"echo x > {state_path}\" HUP; echo $$ > {pid_path}; \
+                 while true; do sleep 0.1; done' </dev/null >/dev/null 2>&1 &\n\
+                 until [ -s {pid_path} ]; do sleep 0.1; done\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &unit_path,
+            format!(
+                "[Service]\nType=forking\nPIDFile={pid_path}\nSystemCallFilter=~flock pipe2\n\
+                 ExecStart=/bin/sh {script_path}\nExecReload=/bin/kill -HUP $MAINPID\n"
+            ),
+        )
+        .unwrap();
+        daemon_reload();
+        let property = |name: &str| {
+            Command::new("systemctl")
+                .args(["show", "-P", name, service_name])
+                .output()
+                .unwrap()
+                .stdout
+        };
+        let check_reload = || {
+            assert_eq!(property("MainPID"), fs::read(&pid_path).unwrap());
+            assert_service_command_succeeds(
+                Command::new("systemctl").args(["reload", service_name]),
+                service_name,
+            );
+            wait_written(service_name, &state_path);
+            fs::remove_file(&state_path).unwrap();
+        };
+
+        harden_service(service_name, check_reload, &[vec!["-w"]]);
+
+        assert_service_command_succeeds(
+            Command::new("systemctl").args(["stop", service_name]),
+            service_name,
+        );
+        fs::remove_file(&unit_path).unwrap();
+        fs::remove_file(&script_path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        daemon_reload();
+    }
+
+    #[test]
+    fn profile_forking_pid_file_warning() {
+        // Profiling a forking unit warns when no PID file names its main process
+        const PID_FILE_WARNING: &str = "The service has no PIDFile=";
+        let service_name = "shh-forking-fragment-test";
+        let unit_path = format!("/run/systemd/system/{service_name}.service");
+        let profiling_fragment_dir = format!("/run/systemd/system/{service_name}.service.d");
+        for (service_config, warned) in [
+            ("Type=forking\nPIDFile=/run/test.pid", false),
+            ("Type=forking", true),
+            ("Type=simple", false),
+        ] {
+            fs::write(
+                &unit_path,
+                format!(
+                    "[Service]\n{service_config}\nExecStartPre=/bin/true\nExecStart=/bin/true\n"
+                ),
+            )
+            .unwrap();
+            daemon_reload();
+            Command::new(shh_bin())
+                .args(["service", "start-profile", service_name, "--no-restart"])
+                .env("RUST_LOG", "warn")
+                .assert()
+                .success()
+                .stderr(predicate::str::contains(PID_FILE_WARNING).count(usize::from(warned)));
+            fs::remove_dir_all(&profiling_fragment_dir).unwrap();
+        }
+        fs::remove_file(&unit_path).unwrap();
+        daemon_reload();
+    }
+
+    #[test]
     fn profile_fragment_command_error() {
         // A refused command fails `start-profile` before the fragment is written
         let service_name = "shh-command-error-test";

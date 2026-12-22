@@ -177,6 +177,9 @@ pub(crate) enum Action {
         /// Use the second word of the command line as the program's argv[0]
         #[arg(long, hide = true)]
         argv0: bool,
+        /// Exit with the status of the command as soon as it exits, still profiling the processes it leaves running
+        #[arg(long, hide = true)]
+        forking: bool,
     },
     /// Replace this process with a command, with another argv[0] or without some capabilities in its inheritable and
     /// ambient sets

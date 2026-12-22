@@ -15,7 +15,8 @@ mod extras;
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs, io,
+    fs,
+    io::{self, Read as _, Write as _},
     os::unix::process::CommandExt as _,
     path::Path,
     process::{self, Command},
@@ -101,7 +102,7 @@ fn delayed_stop(st: &strace::Strace) {
     st.stop();
 }
 
-/// Once the profiled command has exited, stop the processes outliving it, then strace
+/// Wait for the profiled command to exit, stop the processes outliving it, then strace
 fn stop_after_command(st: &strace::Strace) -> anyhow::Result<()> {
     st.wait_command()?;
     st.signal_group(signal::SIGTERM)?;
@@ -144,6 +145,34 @@ fn handle_signals(
         }
     }
     Ok(())
+}
+
+/// Continue in a child process, the current one exiting with the status written to the returned pipe
+///
+/// No other thread may run, as the child would not have it
+fn fork_until_status() -> anyhow::Result<io::PipeWriter> {
+    let (mut reader, writer) = io::pipe().context("Failed to create pipe")?;
+    // SAFETY: the process has a single thread, so the child can call any function
+    match unsafe { unistd::fork() }.context("Failed to fork")? {
+        unistd::ForkResult::Parent { .. } => {
+            // Leave the child as the only writer, for the read to fail if it exits early
+            drop(writer);
+            let mut status = [0; size_of::<i32>()];
+            reader
+                .read_exact(&mut status)
+                .context("Failed to read the status of the profiled command")?;
+            process::exit(i32::from_ne_bytes(status))
+        }
+        unistd::ForkResult::Child => Ok(writer),
+    }
+}
+
+/// Wait for the profiled command to exit and write its status to a pipe
+fn send_command_status(st: &strace::Strace, mut writer: io::PipeWriter) -> anyhow::Result<()> {
+    let status = st.wait_command()?;
+    writer
+        .write_all(&status.to_ne_bytes())
+        .context("Failed to write to pipe")
 }
 
 /// Read the privileges of the current process
@@ -296,6 +325,7 @@ fn main() -> anyhow::Result<()> {
             strace_log_path,
             drop_caps,
             argv0,
+            forking,
         } => {
             hardening_opts
                 .validate()
@@ -307,6 +337,14 @@ fn main() -> anyhow::Result<()> {
             } else {
                 None
             };
+
+            // Both identify the process started by our parent, not the child continuing it
+            let parent = unistd::getppid();
+            // The service manager sets this variable to the PID of the process it starts, whose children inherit it
+            let parent_is_manager =
+                env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == process::id().to_string());
+            let status_writer = forking.then(fork_until_status).transpose()?;
+
             let sysctl_state = sysctl::State::fetch()?;
 
             // Lock the profile data file before the trace starts, for readers to wait for it
@@ -335,15 +373,20 @@ fn main() -> anyhow::Result<()> {
                 .context("Failed to block signals")?;
             let signals = signalfd::SignalFd::new(&handled_signals)
                 .context("Failed to open signal file descriptor")?;
-            let parent = unistd::getppid();
-            // The service manager sets this variable to the PID of the process it starts, whose children inherit it
-            let parent_is_manager =
-                env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == process::id().to_string());
             let st_sig = Arc::clone(&st);
             thread::spawn(move || {
                 if let Err(err) = handle_signals(&signals, parent, parent_is_manager, &st_sig) {
                     log::error!("Signal handling stopped: {err:#}");
                 }
+            });
+
+            let status_thread = status_writer.map(|writer| {
+                let st = Arc::clone(&st);
+                thread::spawn(move || {
+                    if let Err(err) = send_command_status(&st, writer) {
+                        log::error!("Failed to report the status of the command: {err:#}");
+                    }
+                })
             });
 
             // Initialize state
@@ -362,6 +405,12 @@ fn main() -> anyhow::Result<()> {
             }
             .context("Failed to summarize syscalls")?;
             log::debug!("{actions:?}");
+            if let Some(status_thread) = status_thread {
+                // The command has exited, but its status may not be written yet
+                status_thread
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Command status thread panicked"))?;
+            }
             let privileges = process_privileges()?;
             let ambient_sys_ptrace = rustix::thread::capability_is_in_ambient_set(
                 rustix::thread::CapabilitySet::SYS_PTRACE,

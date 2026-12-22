@@ -32,6 +32,8 @@ use crate::{
 
 const PROFILING_FRAGMENT_NAME: &str = "profile";
 const HARDENING_FRAGMENT_NAME: &str = "harden";
+/// Syscall category and syscalls profiling adds to those of a service
+const PROFILING_SYSCALLS: &str = "@debug capget capset flock pipe2 prctl signalfd4 waitid";
 /// Command line prefix running the command without sandboxing
 /// See <https://www.freedesktop.org/software/systemd/man/255/systemd.service.html#Command%20lines>
 const UNSANDBOXED_PREFIX: char = '+';
@@ -234,22 +236,23 @@ impl Service {
             .into_iter()
             .chain(hardening_opts.to_cmd_args())
             .join(" ");
+        let service_type = self.property("Type")?;
+        let forking = service_type == "forking";
         let exec_lines = profiling_exec_lines(
             &current_config,
             &format!("{shh_bin} run {shh_common_args}{launcher_arg}"),
             &format!("{shh_bin} merge-profile-data {shh_common_args}"),
             &profile_data_dir,
+            forking,
         )?;
 
-        // Write new fragment
-        #[expect(clippy::unwrap_used)] // fragment_path guarantees by construction we have a parent
-        fs::create_dir_all(fragment_path.parent().unwrap())?;
-        let mut fragment_file = BufWriter::new(File::create(&fragment_path)?);
-        Self::write_fragment_header(&mut fragment_file)?;
-        writeln!(fragment_file, "[Service]")?;
+        // Build new fragment
+        let mut fragment = Vec::new();
+        Self::write_fragment_header(&mut fragment)?;
+        writeln!(fragment, "[Service]")?;
         if !added_caps.is_empty() {
             writeln!(
-                fragment_file,
+                fragment,
                 "AmbientCapabilities={}",
                 added_caps.iter().map(unit_name).join(" ")
             )?;
@@ -262,32 +265,24 @@ impl Service {
                 .collect();
             if !unbounded_caps.is_empty() {
                 writeln!(
-                    fragment_file,
+                    fragment,
                     "CapabilityBoundingSet={}",
                     unbounded_caps.join(" ")
                 )?;
             }
         }
-        let service_type = self.property("Type")?;
         if service_type.starts_with("notify") {
             // needed because strace becomes the main process
-            writeln!(fragment_file, "NotifyAccess=all")?;
+            writeln!(fragment, "NotifyAccess=all")?;
         }
-        if service_type == "forking" {
-            // strace wrapping keeps the main process alive, so forking semantics no longer apply
-            writeln!(fragment_file, "Type=simple")?;
-        }
-        writeln!(fragment_file, "Environment=RUST_BACKTRACE=1")?;
+        writeln!(fragment, "Environment=RUST_BACKTRACE=1")?;
         if !current_config
             .values("Service", "SystemCallFilter")
             .is_empty()
         {
             // Allow the syscalls profiling adds to the service's, only if a syscall filter is already in place,
             // otherwise it becomes a whitelist
-            writeln!(
-                fragment_file,
-                "SystemCallFilter=@debug capget capset prctl flock signalfd4 waitid"
-            )?;
+            writeln!(fragment, "SystemCallFilter={PROFILING_SYSCALLS}")?;
         }
         if cfg!(debug_assertions) {
             // strace parsing may slow down enough to risk reaching some service timeouts,
@@ -304,24 +299,34 @@ impl Service {
                     // Default to infinity
                     "infinity".into()
                 };
-                writeln!(fragment_file, "{timeout_config}={timeout}")?;
+                writeln!(fragment, "{timeout_config}={timeout}")?;
             }
         }
-        writeln!(fragment_file, "KillMode=control-group")?;
-        writeln!(fragment_file, "StandardOutput=journal")?;
+        writeln!(fragment, "KillMode=control-group")?;
+        writeln!(fragment, "StandardOutput=journal")?;
 
-        writeln!(fragment_file, "RuntimeDirectory={profile_data_dir}")?;
+        writeln!(fragment, "RuntimeDirectory={profile_data_dir}")?;
 
         for line in exec_lines {
-            writeln!(fragment_file, "{line}")?;
+            writeln!(fragment, "{line}")?;
         }
 
-        log::info!("Config fragment written in {fragment_path:?}");
         if !current_config.values("Service", "ExecReload").is_empty() {
             log::warn!(
                 "The service has ExecReload= commands: reload it while it is profiled, otherwise the generated options may break them"
             );
         }
+        if forking && self.property("PIDFile")?.is_empty() {
+            log::warn!(
+                "The service has no PIDFile=: systemd does not find its main process while it is profiled, and its commands using $MAINPID fail"
+            );
+        }
+
+        // Write it last, as a fragment left by a failure blocks the next profiling
+        #[expect(clippy::unwrap_used)] // fragment_path guarantees by construction we have a parent
+        fs::create_dir_all(fragment_path.parent().unwrap())?;
+        fs::write(&fragment_path, fragment)?;
+        log::info!("Config fragment written in {fragment_path:?}");
         Ok(())
     }
 
@@ -587,12 +592,14 @@ impl Service {
     }
 }
 
-/// Build the `Exec*=` lines running the commands of a service through a profiling command, then merging their profiles
+/// Build the `Exec*=` lines running the commands of a service through a profiling command, then merging their profiles,
+/// `forking` telling whether the service is of this type
 fn profiling_exec_lines(
     config: &UnitConfig,
     run_cmd: &str,
     merge_cmd: &str,
     profile_data_dir: &str,
+    forking: bool,
 ) -> anyhow::Result<Vec<String>> {
     // Control commands run without sandboxing too under this setting
     let permissions_start_only = config
@@ -633,8 +640,13 @@ fn profiling_exec_lines(
             log::debug!("Profiling {directive}= command {cmd:?} into {profile:?}");
             // The prefixes apply to the command through `shh run`
             lines.push(format!(
-                "{directive}={prefixes}{run_cmd} -p {profile}{argv0_arg} -- {cmd}",
+                "{directive}={prefixes}{run_cmd} -p {profile}{argv0_arg}{forking_arg} -- {cmd}",
                 argv0_arg = if argv0.is_some() { " --argv0" } else { "" },
+                forking_arg = if forking && directive == "ExecStart" {
+                    " --forking"
+                } else {
+                    ""
+                },
             ));
             if optional {
                 profile.insert_str(0, OPTIONAL_PATH_PREFIX);
@@ -684,7 +696,9 @@ mod tests {
 
     #[test]
     fn profiling_exec_lines_directives() {
-        for (permissions_start_only, marker) in [("yes", "+"), ("no", "")] {
+        for (permissions_start_only, marker, forking, forking_arg) in
+            [("yes", "+", false, ""), ("no", "", true, " --forking")]
+        {
             let mut config = UnitConfig::default();
             config
                 .add_file(
@@ -698,13 +712,13 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(
-                profiling_exec_lines(&config, "RUN", "MERGE", "DIR").unwrap(),
+                profiling_exec_lines(&config, "RUN", "MERGE", "DIR", forking).unwrap(),
                 [
                     "ExecStartPre=".to_owned(),
                     "ExecStartPre=RUN -p %t/DIR/001 -- /bin/b".to_owned(),
                     "ExecStart=".to_owned(),
-                    "ExecStart=RUN -p %t/DIR/002 --argv0 -- /bin/c label y".to_owned(),
-                    "ExecStart=+RUN -p %t/DIR/003 -- /bin/d".to_owned(),
+                    format!("ExecStart=RUN -p %t/DIR/002 --argv0{forking_arg} -- /bin/c label y"),
+                    format!("ExecStart=+RUN -p %t/DIR/003{forking_arg} -- /bin/d"),
                     "ExecStartPost=".to_owned(),
                     "ExecStartPost=RUN -p %t/DIR/004 -- /bin/e".to_owned(),
                     "ExecReload=".to_owned(),
