@@ -18,7 +18,7 @@ use std::{
     fs, io,
     os::unix::process::CommandExt as _,
     path::Path,
-    process::Command,
+    process::{self, Command},
     sync::Arc,
     thread::{self, sleep},
     time::Duration,
@@ -27,12 +27,124 @@ use std::{
 use anyhow::Context as _;
 use clap::Parser as _;
 use itertools::Itertools as _;
-use nix::{sys::prctl, unistd};
+use nix::{
+    sys::{prctl, signal, signalfd},
+    unistd,
+};
 
 /// Oldest supported systemd version
 const MIN_SYSTEMD_VERSION: systemd::SystemdVersion = systemd::SystemdVersion::new(252, 0);
 /// Oldest supported strace version
 const MIN_STRACE_VERSION: strace::StraceVersion = strace::StraceVersion::new(6, 6);
+
+/// Sender of the signals the kernel generates, like those of a terminal
+const KERNEL_PID: unistd::Pid = unistd::Pid::from_raw(0);
+
+/// Signals relayed to the profiled command, or stopping its profiling
+const HANDLED_SIGNALS: [signal::Signal; 15] = [
+    signal::SIGHUP,
+    signal::SIGINT,
+    signal::SIGQUIT,
+    signal::SIGUSR1,
+    signal::SIGUSR2,
+    signal::SIGALRM,
+    signal::SIGTERM,
+    signal::SIGSTKFLT,
+    signal::SIGCONT,
+    signal::SIGURG,
+    signal::SIGVTALRM,
+    signal::SIGPROF,
+    signal::SIGWINCH,
+    signal::SIGIO,
+    signal::SIGPWR,
+];
+
+/// Outcome of a signal received while a command is profiled
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
+enum SignalAction {
+    /// Send the signal to the profiled command
+    Relay,
+    /// Send the signal to the profiled command, then stop strace once the command has exited
+    StopCommand,
+    /// Send the signal to the process group of the profiled command, then stop strace after a delay
+    StopGroup,
+    /// Stop strace after a delay
+    StopStrace,
+}
+
+/// Choose the outcome of a signal from its sender
+fn signal_action(
+    sig: signal::Signal,
+    sender: unistd::Pid,
+    parent: unistd::Pid,
+    parent_is_manager: bool,
+) -> SignalAction {
+    if !matches!(sig, signal::SIGINT | signal::SIGQUIT | signal::SIGTERM) {
+        SignalAction::Relay
+    } else if sender == parent && parent_is_manager {
+        // The service manager sends its stop signals to the profiled command too
+        SignalAction::StopStrace
+    } else if sender == parent || sender == KERNEL_PID {
+        SignalAction::StopGroup
+    } else {
+        SignalAction::StopCommand
+    }
+}
+
+/// Stop strace after a delay
+fn delayed_stop(st: &strace::Strace) {
+    // Time left to the profiled processes to exit, before killing them along with strace
+    const SIGNAL_STRACE_STOP_DELAY: Duration = Duration::from_secs(5);
+
+    sleep(SIGNAL_STRACE_STOP_DELAY);
+    log::info!("Stopping strace");
+    st.stop();
+}
+
+/// Once the profiled command has exited, stop the processes outliving it, then strace
+fn stop_after_command(st: &strace::Strace) -> anyhow::Result<()> {
+    st.wait_command()?;
+    st.signal_group(signal::SIGTERM)?;
+    delayed_stop(st);
+    Ok(())
+}
+
+/// Handle the signals received while a command is profiled, until reading them fails
+fn handle_signals(
+    signals: &signalfd::SignalFd,
+    parent: unistd::Pid,
+    parent_is_manager: bool,
+    st: &Arc<strace::Strace>,
+) -> anyhow::Result<()> {
+    while let Some(info) = signals.read_signal().context("Failed to read signal")? {
+        let sig = signal::Signal::try_from(i32::try_from(info.ssi_signo)?)?;
+        let sender = unistd::Pid::from_raw(i32::try_from(info.ssi_pid)?);
+        log::info!("Got signal {sig} from process {sender}");
+        let action = signal_action(sig, sender, parent, parent_is_manager);
+        let relayed = match action {
+            SignalAction::Relay | SignalAction::StopCommand => st.signal_command(sig),
+            SignalAction::StopGroup => st.signal_group(sig),
+            SignalAction::StopStrace => Ok(()),
+        };
+        if let Err(err) = relayed {
+            log::error!("Failed to relay signal {sig}: {err:#}");
+        }
+        match action {
+            SignalAction::Relay => (),
+            SignalAction::StopCommand => {
+                // The sender may wait for our exit, which the processes outliving the command delay
+                let st = Arc::clone(st);
+                thread::spawn(move || {
+                    if let Err(err) = stop_after_command(&st) {
+                        log::error!("Failed to stop the processes outliving the command: {err:#}");
+                    }
+                });
+            }
+            SignalAction::StopGroup | SignalAction::StopStrace => delayed_stop(st),
+        }
+    }
+    Ok(())
+}
 
 /// Read the privileges of the current process
 fn process_privileges() -> anyhow::Result<systemd::ProcessPrivileges> {
@@ -216,22 +328,21 @@ fn main() -> anyhow::Result<()> {
             );
 
             // Start signal handling thread
-            let mut signals = signal_hook::iterator::Signals::new([
-                signal_hook::consts::signal::SIGINT,
-                signal_hook::consts::signal::SIGQUIT,
-                signal_hook::consts::signal::SIGTERM,
-            ])
-            .context("Failed to setup signal handlers")?;
+            // A process spawned past this point would inherit the blocked signals
+            let handled_signals = signal::SigSet::from_iter(HANDLED_SIGNALS);
+            handled_signals
+                .thread_block()
+                .context("Failed to block signals")?;
+            let signals = signalfd::SignalFd::new(&handled_signals)
+                .context("Failed to open signal file descriptor")?;
+            let parent = unistd::getppid();
+            // The service manager sets this variable to the PID of the process it starts, whose children inherit it
+            let parent_is_manager =
+                env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == process::id().to_string());
             let st_sig = Arc::clone(&st);
             thread::spawn(move || {
-                for sig in signals.forever() {
-                    // Propagate signal to strace after this delay, in most cases everything should have already stopped
-                    const SIGNAL_STRACE_STOP_DELAY: Duration = Duration::from_secs(5);
-
-                    log::info!("Got signal {sig:?}");
-                    sleep(SIGNAL_STRACE_STOP_DELAY);
-                    log::info!("Stopping strace");
-                    st_sig.stop();
+                if let Err(err) = handle_signals(&signals, parent, parent_is_manager, &st_sig) {
+                    log::error!("Signal handling stopped: {err:#}");
                 }
             });
 
@@ -572,5 +683,32 @@ mod tests {
             exec_losing_privileges(&actions[..1], &system, &non_root, false),
             None
         );
+    }
+
+    #[test]
+    fn signal_action_by_sender() {
+        let parent = unistd::Pid::from_raw(1);
+        let other = unistd::Pid::from_raw(2);
+        for sig in [signal::SIGINT, signal::SIGQUIT, signal::SIGTERM] {
+            for (sender, parent_is_manager, action) in [
+                (parent, true, SignalAction::StopStrace),
+                (parent, false, SignalAction::StopGroup),
+                (KERNEL_PID, true, SignalAction::StopGroup),
+                (KERNEL_PID, false, SignalAction::StopGroup),
+                (other, true, SignalAction::StopCommand),
+                (other, false, SignalAction::StopCommand),
+            ] {
+                assert_eq!(
+                    signal_action(sig, sender, parent, parent_is_manager),
+                    action
+                );
+            }
+        }
+        for sender in [parent, KERNEL_PID, other] {
+            assert_eq!(
+                signal_action(signal::SIGHUP, sender, parent, true),
+                SignalAction::Relay
+            );
+        }
     }
 }

@@ -286,7 +286,7 @@ impl Service {
             // otherwise it becomes a whitelist
             writeln!(
                 fragment_file,
-                "SystemCallFilter=@debug capget capset prctl flock"
+                "SystemCallFilter=@debug capget capset prctl flock signalfd4 waitid"
             )?;
         }
         if cfg!(debug_assertions) {

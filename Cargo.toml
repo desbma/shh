@@ -49,7 +49,6 @@ regex = { version = "1.13.1", default-features = false, features = ["std", "perf
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "thread"] }
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
 shlex = { version = "2.0.1", default-features = false, features = ["std"] }
-signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
 simple_logger = { version = "5.2.0", default-features = false, features = ["colors", "stderr"] }
 strum = { version = "0.28.0", default-features = false, features = ["std", "derive"] }
 systemd-duration = { version = "0.3.1", default-features = false }

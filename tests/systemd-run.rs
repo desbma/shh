@@ -8,7 +8,7 @@ mod tests {
         env,
         ffi::{OsStr, OsString},
         fs::{self, Permissions},
-        io::{BufRead as _, Write as _},
+        io::{BufRead as _, BufReader, Write as _},
         iter,
         net::{TcpListener, UdpSocket},
         os::{
@@ -23,7 +23,7 @@ mod tests {
         process,
         sync::{LazyLock, mpsc},
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use assert_cmd::{
@@ -232,12 +232,32 @@ shmid = check(libc.shmget(IPC_PRIVATE, 2 << 20, IPC_CREAT | SHM_HUGETLB | SHM_NO
 check(libc.shmctl(shmid, IPC_RMID, None))
 ";
 
+    /// Python script writing the name of each signal it receives to a log file, until a stop signal and the signal
+    /// following it within 1 s, if any
+    const LOG_SIGNALS_SCRIPT: &str = "
+import signal, sys
+
+STOP_SIGNALS = {signal.SIGQUIT, signal.SIGTERM}
+SIGNALS = STOP_SIGNALS | {signal.SIGHUP}
+
+signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+with open(sys.argv[1], 'w', buffering=1) as log:
+    print('ready', file=log)
+    sig = None
+    while sig not in STOP_SIGNALS:
+        sig = signal.sigwait(SIGNALS)
+        print(sig.name, file=log)
+    if info := signal.sigtimedwait(SIGNALS, 1):
+        print(signal.Signals(info.si_signo).name, file=log)
+    print('done', file=log)
+";
+
     /// Unit property giving strace the capabilities `shh service start-profile` adds
     const TRACER_CAPS_PROPERTY: &str = "AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH";
 
     /// Unit property relaxing a syscall filter as `shh service start-profile` does
     const PROFILING_SYSCALL_FILTER_PROPERTY: &str =
-        "SystemCallFilter=@debug capget capset prctl flock";
+        "SystemCallFilter=@debug capget capset prctl flock signalfd4 waitid";
 
     /// `shh run` arguments starting the command without the capabilities of `TRACER_CAPS_PROPERTY`
     const DROP_TRACER_CAPS_ARGS: [&str; 2] = ["--drop-caps", "sys_ptrace,dac_read_search"];
@@ -601,6 +621,40 @@ check(libc.shmctl(shmid, IPC_RMID, None))
         str::from_utf8(&show.stdout).unwrap().trim_end().to_owned()
     }
 
+    /// Profile `LOG_SIGNALS_SCRIPT` in a transient system unit with properties, and wait for its log
+    fn start_profiled_unit(unit: &str, properties: &[&str], profile: &Path, log: &Path) {
+        Command::new("systemd-run")
+            .args(["-G", "-q", "--unit", unit])
+            .args(properties.iter().flat_map(|p| ["-p", p]))
+            .arg("--")
+            .arg(shh_bin())
+            .args(["run", "-p"])
+            .arg(profile)
+            .args(["--", "python3", "-c", LOG_SIGNALS_SCRIPT])
+            .arg(log)
+            .unwrap();
+        wait_until(|| fs::exists(log).unwrap());
+    }
+
+    /// Wait for a condition to hold, failing after a minute
+    #[track_caller]
+    fn wait_until(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !condition() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(WRITE_INTERVAL);
+        }
+    }
+
+    /// Merge a profile, and check options are generated from it
+    fn assert_profile_generates_options(profile: &Path) {
+        let output = Command::new(shh_bin())
+            .args(["merge-profile-data", "--"])
+            .arg(profile)
+            .unwrap();
+        assert!(!suggested_options(&output.stdout).is_empty());
+    }
+
     /// PID of the oldest process of the test user, kept running by lingering in the test environment
     fn oldest_test_user_pid() -> String {
         let pgrep = Command::new("pgrep")
@@ -850,6 +904,105 @@ check(libc.shmctl(shmid, IPC_RMID, None))
             .assert()
             .success()
             .stdout("x");
+    }
+
+    #[test]
+    fn run_signal_exited_command() {
+        // A signal received once the profiled command has exited, a process it started running until the standard input
+        // is closed
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let mut shh = process::Command::new(shh_bin())
+            .args(["run", "-p"])
+            .arg(dir.path().join("profile"))
+            .args(["--", "sh", "-c", "exec 3<&0; cat <&3 & echo $$"])
+            .stdin(process::Stdio::piped())
+            .stdout(process::Stdio::piped())
+            .stderr(fs::File::create(&log).unwrap())
+            .env("RUST_LOG", "warn")
+            .spawn()
+            .unwrap();
+        let stdout = BufReader::new(shh.stdout.as_mut().unwrap());
+        let pid = stdout.lines().next().unwrap().unwrap();
+        let status_path = format!("/proc/{pid}/status");
+        // shh sees the command as exited only once strace has released it
+        let exited = || {
+            let status = fs::read_to_string(&status_path).unwrap();
+            status.contains("State:\tZ") && status.contains("TracerPid:\t0\n")
+        };
+        wait_until(exited);
+        Command::new("kill")
+            .args(["-HUP", &shh.id().to_string()])
+            .unwrap();
+        wait_until(|| {
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains("SIGHUP not relayed, the profiled command has exited")
+        });
+        assert!(exited());
+        // Closes the standard input first
+        assert!(shh.wait().unwrap().success());
+    }
+
+    #[test]
+    fn run_terminal_interrupt() {
+        // Ctrl+C in a terminal, reaching a process the profiled command has started
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = r#"exec "$SHH" run -p "$PROFILE" -- sh -c '(trap "echo interrupted; exit" INT; echo ready; while true; do sleep 0.1; done); :'"#;
+        let mut script = process::Command::new("timeout")
+            // A shell cannot trap a signal ignored when it starts
+            .args(["60", "env", "--default-signal=INT"])
+            .args(["script", "-qec", cmd, "/dev/null"])
+            .env("SHH", shh_bin())
+            .env("PROFILE", dir.path().join("profile"))
+            .env("RUST_LOG", "warn")
+            .stdin(process::Stdio::piped())
+            .stdout(process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(script.stdout.take().unwrap()).lines();
+        assert!(stdout.any(|l| l.unwrap().contains("ready")));
+        script.stdin.as_mut().unwrap().write_all(b"\x03").unwrap();
+        assert!(stdout.any(|l| l.unwrap().contains("interrupted")));
+        assert!(script.wait().unwrap().success());
+    }
+
+    #[test]
+    fn run_launcher_stop_signal() {
+        // A stop signal from a parent process other than the service manager
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        Command::new("timeout")
+            .args(["60", "sh", "-c"])
+            .arg(r#""$@" & until [ -e "$0" ]; do sleep 0.1; done; kill $!; wait $!"#)
+            .arg(&log)
+            .arg(shh_bin())
+            .args(["run", "-p"])
+            .arg(dir.path().join("profile"))
+            .args(["--", "python3", "-c", LOG_SIGNALS_SCRIPT])
+            .arg(&log)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "ready\nSIGTERM\ndone\n");
+    }
+
+    #[test]
+    fn run_stop_signal_left_process() {
+        // A stop signal from a process other than the parent, the profiled command leaving a process running
+        let dir = tempfile::tempdir().unwrap();
+        let mut timeout = process::Command::new("timeout")
+            .arg("60")
+            .arg(shh_bin())
+            .args(["run", "-p"])
+            .arg(dir.path().join("profile"))
+            .args(["--", "sh", "-c", "sleep 100 & echo $PPID; wait"])
+            .stdout(process::Stdio::piped())
+            .stderr(process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = BufReader::new(timeout.stdout.take().unwrap());
+        let shh_pid = stdout.lines().next().unwrap().unwrap();
+        Command::new("kill").arg(shh_pid).unwrap();
+        assert!(timeout.wait().unwrap().success());
     }
 
     #[test]
@@ -3772,6 +3925,54 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
         ) {
             systemd_run(&cmd, &sd_opts, false);
         }
+    }
+
+    #[test]
+    fn systemd_run_reload_signal() {
+        // A unit whose reload command signals its main process, stopped by the service manager, each signal reaching
+        // the profiled command once, and whose syscall filter denies the calls relaying them, relaxed as
+        // `shh service start-profile` does
+        const UNIT: &str = "shh-test-reload-signal";
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let profile = dir.path().join("profile");
+        start_profiled_unit(
+            UNIT,
+            &[
+                "ExecReload=/bin/kill -HUP $MAINPID",
+                "SystemCallFilter=~signalfd4 waitid",
+                PROFILING_SYSCALL_FILTER_PROPERTY,
+            ],
+            &profile,
+            &log,
+        );
+        Command::new("systemctl").args(["reload", UNIT]).unwrap();
+        // The signal may be relayed after the reload command has exited
+        wait_until(|| fs::read_to_string(&log).unwrap().contains("SIGHUP"));
+        Command::new("systemctl").args(["stop", UNIT]).unwrap();
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "ready\nSIGHUP\nSIGTERM\ndone\n"
+        );
+        assert_profile_generates_options(&profile);
+    }
+
+    #[test]
+    fn systemd_run_stop_signal() {
+        // A unit whose stop command signals its main process, then waits for its exit
+        const UNIT: &str = "shh-test-stop-signal";
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let profile = dir.path().join("profile");
+        start_profiled_unit(
+            UNIT,
+            &[r#"ExecStop=/bin/sh -c "kill -QUIT $MAINPID; tail --pid=$MAINPID -f /dev/null""#],
+            &profile,
+            &log,
+        );
+        Command::new("systemctl").args(["stop", UNIT]).unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "ready\nSIGQUIT\ndone\n");
+        assert_profile_generates_options(&profile);
     }
 
     #[test]

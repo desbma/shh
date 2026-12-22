@@ -16,7 +16,7 @@ mod tests {
 
     static ALL_SHH_RUN_OPTS: LazyLock<Vec<Vec<&'static str>>> = LazyLock::new(all_shh_run_opts);
 
-    const WAIT_ACTIVE_TIMEOUT: Duration = Duration::from_secs(60);
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
     /// Extract of the warning about the reload commands of a profiled service
     const RELOAD_WARNING: &str = "reload it while it is profiled";
 
@@ -56,24 +56,35 @@ mod tests {
         combinations
     }
 
+    /// Wait for a service to meet a condition
+    fn wait_service(service_name: &str, expected: &str, condition: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !condition() {
+            if start.elapsed() >= WAIT_TIMEOUT {
+                service_log(service_name);
+                panic!("Timed out waiting for {service_name} to {expected}");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Wait for a service to be active with no pending job (shh uses --no-block restarts and starts)
     fn wait_active(service_name: &str) {
-        let start = Instant::now();
-        loop {
+        wait_service(service_name, "become active", || {
             // An active unit with a pending restart job still runs its previous instance
             let output = Command::new("systemctl")
                 .args(["show", "-p", "ActiveState", "-p", "Job", service_name])
                 .output()
                 .unwrap();
-            if output.stdout == b"ActiveState=active\nJob=\n" {
-                return;
-            }
-            if start.elapsed() >= WAIT_ACTIVE_TIMEOUT {
-                service_log(service_name);
-                panic!("Timed out waiting for {service_name} to become active");
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
+            output.stdout == b"ActiveState=active\nJob=\n"
+        });
+    }
+
+    /// Wait for a service to write a file
+    fn wait_written(service_name: &str, path: &str) {
+        wait_service(service_name, &format!("write {path:?}"), || {
+            fs::metadata(path).is_ok_and(|m| m.len() > 0)
+        });
     }
 
     fn service_log(service_name: &str) {
@@ -233,7 +244,7 @@ mod tests {
                     Ok(response) => break response,
                     Err(ureq::Error::Io(e))
                         if e.kind() == std::io::ErrorKind::ConnectionRefused
-                            && start.elapsed() < WAIT_ACTIVE_TIMEOUT =>
+                            && start.elapsed() < WAIT_TIMEOUT =>
                     {
                         eprintln!("Waiting for weborf to accept connections: {e}");
                         thread::sleep(Duration::from_millis(500));
@@ -617,20 +628,24 @@ mod tests {
 
     #[test]
     fn profile_stop_commands() {
-        // Reload and stop commands, each writing a state file in its own directory, run as without profiling, once
-        // hardened
+        // Reload and stop commands, and the handler of a signal sent by a reload command, each writing a state file in
+        // its own directory, run as without profiling, once hardened, in a unit whose syscall filter denies the calls
+        // relaying the signal
         let service_name = "shh-stop-test";
         let unit_path = format!("/run/systemd/system/{service_name}.service");
         let dir = format!("/var/lib/{service_name}");
-        let file_paths = ["reload", "stop", "stop_post"].map(|name| {
+        let file_paths = ["signal", "reload", "stop", "stop_post"].map(|name| {
             fs::create_dir_all(format!("{dir}/{name}")).unwrap();
             format!("{dir}/{name}/state")
         });
         fs::write(
             &unit_path,
             format!(
-                "[Service]\nExecStart=/bin/sleep infinity\n\
+                "[Service]\nType=notify\nNotifyAccess=all\nSystemCallFilter=~signalfd4 waitid\n\
+                 ExecStart=/bin/sh -c 'trap \"echo x > {dir}/signal/state\" HUP; systemd-notify --ready; \
+                 while true; do sleep 0.1; done'\n\
                  ExecReload=/bin/sh -c 'echo x > {dir}/reload/state'\n\
+                 ExecReload=/bin/kill -HUP $MAINPID\n\
                  ExecStop=/bin/sh -c 'echo x > {dir}/stop/state'\n\
                  ExecStopPost=/bin/sh -c 'echo x > {dir}/stop_post/state'\n"
             ),
@@ -647,11 +662,14 @@ mod tests {
         systemctl("start");
         Command::new(shh_bin())
             .args(["service", "start-profile", service_name, "-w"])
+            .env("RUST_LOG", "warn")
             .assert()
             .success()
             .stderr(predicate::str::contains(RELOAD_WARNING));
         wait_active(service_name);
         systemctl("reload");
+        // The signal may be relayed after the reload commands have exited
+        wait_written(service_name, &file_paths[0]);
         assert_service_command_succeeds(
             Command::new(shh_bin()).args(["service", "finish-profile", service_name, "-a"]),
             service_name,
@@ -662,6 +680,7 @@ mod tests {
             fs::remove_file(path).unwrap();
         }
         systemctl("reload");
+        wait_written(service_name, &file_paths[0]);
         systemctl("stop");
         let output = Command::new("systemctl")
             .args(["show", "-p", "Result", service_name])

@@ -12,13 +12,16 @@ use std::{
 };
 
 use anyhow::Context as _;
-use nix::sys::stat::Mode;
+use nix::{
+    sys::{signal, stat::Mode, wait},
+    unistd,
+};
 
 use crate::strace::{STRACE_BIN, parser::LogParser};
 
 pub(crate) struct Strace {
-    /// Strace process
-    process: Child,
+    /// Profiled command, strace being its grandchild
+    command: Child,
     /// Pipe path
     pipe_path: tempfile::NamedTempFile<()>,
     /// Strace log mirror path
@@ -94,26 +97,61 @@ impl Strace {
             .context("Failed to start strace")?;
 
         Ok(Self {
-            process: child,
+            command: child,
             pipe_path,
             log_path,
         })
     }
 
     fn make_pipe(path: &Path) -> io::Result<()> {
-        nix::unistd::mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR).map_err(Into::into)
+        unistd::mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR).map_err(Into::into)
     }
 
     pub(crate) fn stop(&self) {
-        // Strace runs with `--deamonize=grandchild`, so will become child of the init process.
-        // Consequently, the pid we have is already gone, but because we have started it with a unique process group,
-        // we can still reliably kill strace.
+        // Strace runs with `--daemonize=grandchild`, so we do not know its pid, but because we have started the command
+        // with a unique process group, which strace belongs to, we can still reliably kill strace.
         // Strace also runs with `--kill-on-exit` so the subtree will be reliably killed even if the tracee created
         // another process group (sshd does this).
-        #[expect(clippy::cast_possible_wrap)]
-        let pgid = nix::unistd::Pid::from_raw(-(self.process.id() as i32));
         // Ignore errors because it may have already naturally stopped
-        let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGKILL);
+        let _ = self.signal_group(signal::SIGKILL);
+    }
+
+    /// PID of the profiled command, and of its process group
+    #[expect(clippy::cast_possible_wrap)]
+    fn command_pid(&self) -> unistd::Pid {
+        unistd::Pid::from_raw(self.command.id() as i32)
+    }
+
+    /// Send a signal to the process group of the profiled command
+    pub(crate) fn signal_group(&self, sig: signal::Signal) -> anyhow::Result<()> {
+        signal::killpg(self.command_pid(), sig)
+            .context("Failed to signal the process group of the profiled command")
+    }
+
+    /// Wait for the profiled command to exit, leaving it unreaped
+    pub(crate) fn wait_command(&self) -> nix::Result<()> {
+        wait::waitid(
+            wait::Id::Pid(self.command_pid()),
+            wait::WaitPidFlag::WEXITED | wait::WaitPidFlag::WNOWAIT,
+        )?;
+        Ok(())
+    }
+
+    /// Send a signal to the profiled command, unless it has exited
+    pub(crate) fn signal_command(&self, sig: signal::Signal) -> anyhow::Result<()> {
+        let pid = self.command_pid();
+        // Leave an exited command unreaped, for its pid not to be reused
+        let status = wait::waitid(
+            wait::Id::Pid(pid),
+            wait::WaitPidFlag::WEXITED | wait::WaitPidFlag::WNOHANG | wait::WaitPidFlag::WNOWAIT,
+        )
+        .context("Failed to read the status of the profiled command")?;
+        if status == wait::WaitStatus::StillAlive {
+            signal::kill(pid, sig).context("Failed to signal the profiled command")?;
+        } else {
+            log::warn!("Signal {sig} not relayed, the profiled command has exited");
+        }
+        Ok(())
     }
 
     pub(crate) fn log_lines(
@@ -127,7 +165,7 @@ impl Strace {
 
 impl Drop for Strace {
     fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        let _ = self.command.kill();
+        let _ = self.command.wait();
     }
 }
