@@ -113,16 +113,13 @@ impl SyscallHandler for ShmCtlHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        strace::Syscall,
-        summarize::{
-            handlers::tests::{
-                actions, binary_or_flags, buf_expr, int_literal, make_syscall, named_symbol,
-                summarize_syscall,
-            },
-            program_state,
-            syscall_map::SYSCALL_MAP,
+    use crate::summarize::{
+        handlers::tests::{
+            actions, binary_or_flags, buf_expr, int_literal, make_syscall, named_symbol,
+            summarize_syscall,
         },
+        program_state,
+        syscall_map::SYSCALL_MAP,
     };
 
     #[test]

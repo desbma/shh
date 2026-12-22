@@ -77,15 +77,20 @@ nightly = [] # for benchmarks only
 
 [lints.rust]
 # https://doc.rust-lang.org/rustc/lints/listing/allowed-by-default.html
+ambiguous_negative_literals = "warn"
+closure_returning_async_block = "warn"
 explicit_outlives_requirements = "warn"
+impl_trait_redundant_captures = "warn"
 missing_docs = "warn"
 non_ascii_idents = "deny"
+redundant_imports = "warn"
 redundant_lifetimes = "warn"
 single_use_lifetimes = "warn"
 unit_bindings = "warn"
 unreachable_pub = "warn"
 # unused_crate_dependencies = "warn"
 unused_lifetimes = "warn"
+unused_macro_rules = "warn"
 unused_qualifications = "warn"
 
 [lints.clippy]
@@ -108,7 +113,6 @@ field_scoped_visibility_modifiers = "warn"
 fn_to_numeric_cast_any = "warn"
 if_then_some_else_none = "warn"
 impl_trait_in_params = "warn"
-implicit_clone = "warn"
 indexing_slicing = "warn"
 infinite_loop = "warn"
 inline_trait_bounds = "warn"

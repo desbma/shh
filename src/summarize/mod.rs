@@ -384,7 +384,7 @@ pub(crate) fn program_state() -> ProgramState {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsStr, fs, path::Path};
+    use std::fs;
 
     use super::*;
     use crate::{

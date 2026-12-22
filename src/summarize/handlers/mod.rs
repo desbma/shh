@@ -159,17 +159,12 @@ pub(super) fn write_path_action(path: PathBuf) -> ProgramAction {
 pub(crate) mod tests {
     use std::{net::Ipv4Addr, num::NonZeroU16};
 
-    use nix::libc::pid_t;
-
     use super::*;
     use crate::{
-        strace::{
-            IntegerExpression, IntegerExpressionValue, NamedSymbol, ReturnDetail, TraceItem,
-            fd_link_metadata, parse_fd_metadata,
-        },
+        strace::{NamedSymbol, ReturnDetail, TraceItem, fd_link_metadata, parse_fd_metadata},
         summarize::{
-            ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramState,
-            SocketFamily, SocketType, program_state, summarize, syscall_map::SYSCALL_MAP,
+            ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, SocketFamily,
+            SocketType, program_state, summarize, syscall_map::SYSCALL_MAP,
         },
     };
 

@@ -301,13 +301,11 @@ mod tests {
         net::IpAddr,
         num::{NonZeroU16, NonZeroUsize},
         os::unix::{self, ffi::OsStrExt as _},
-        path::{Path, PathBuf},
         slice,
     };
 
     use super::*;
     use crate::{
-        cl::HardeningOptions,
         summarize::{
             ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, SchedulingPolicy,
             SocketFamily, SocketType,

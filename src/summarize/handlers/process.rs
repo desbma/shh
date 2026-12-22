@@ -2,7 +2,6 @@
 
 use std::{
     any::{type_name, type_name_of_val},
-    borrow::ToOwned,
     fs::{self, File},
     io::{self, BufRead as _, BufReader, Read},
     os::{fd::RawFd, unix::fs::MetadataExt as _},
