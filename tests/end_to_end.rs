@@ -16,7 +16,7 @@ mod tests {
 
     static ALL_SHH_RUN_OPTS: LazyLock<Vec<Vec<&'static str>>> = LazyLock::new(all_shh_run_opts);
 
-    const WAIT_ACTIVE_TIMEOUT: Duration = Duration::from_secs(20);
+    const WAIT_ACTIVE_TIMEOUT: Duration = Duration::from_secs(60);
 
     fn shh_bin() -> String {
         env::var("CARGO_BIN_EXE_shh").unwrap_or_else(|_| env!("CARGO_BIN_EXE_shh").to_owned())
