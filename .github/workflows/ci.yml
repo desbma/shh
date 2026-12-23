@@ -31,8 +31,16 @@ jobs:
 
   test-integration:
     runs-on: ubuntu-latest
+    env:
+      TAR_OPTIONS: --numeric-owner --exclude=*.deb
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The cache action needs root to archive and restore the test environment
+      - run: sudo chmod u+s /usr/bin/tar
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test-env/target/debian-trixie
+          key: debian-trixie-${{ hashFiles('test-env/setup') }}
       - run: |
           sudo apt update
           sudo apt install debootstrap systemd-container qemu-system-x86 virtiofsd

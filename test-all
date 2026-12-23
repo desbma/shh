@@ -1,11 +1,31 @@
 #!/bin/bash -eux
 
+#
+# Usage: test-all [trixie|sid] [TEST_ARGS...]
+#
+
+DISTRIBUTION=trixie
+if [ "${1:-}" = trixie ] || [ "${1:-}" = sid ]
+then
+    DISTRIBUTION="$1"
+    shift 1
+fi
+readonly DISTRIBUTION
+
+if [ "${DISTRIBUTION}" = sid ]
+then
+    # The snapshots of the options tests depend on the versions of the programs in trixie
+    readonly TARGETS=(--test end_to_end --test systemd-run)
+else
+    readonly TARGETS=(--test '*')
+fi
+
 cargo test --bins -- "$@"
 
 MAX_CPUS=16 \
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='./test-env/run-test debian-trixie' \
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="./test-env/run-test debian-${DISTRIBUTION}" \
   cargo test \
     --features test-env-vm \
-    --test '*' \
+    "${TARGETS[@]}" \
     -- \
     "$@"
