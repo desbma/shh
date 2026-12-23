@@ -22,9 +22,9 @@ readonly TARGET_DIR="${TARGET_DIR:-${PROJECT_DIR}/test-env/target/${TARGET_DISTR
 MACHINE_NAME="ssh-test-env-setup-$(echo "${TARGET_DIR}" | md5sum | head -c 12)"
 readonly MACHINE_NAME
 
-if [ "${TARGET_DISTRIBUTION}" != "debian-trixie" ]
+if [ "${TARGET_DISTRIBUTION}" != "debian-trixie" ] && [ "${TARGET_DISTRIBUTION}" != "debian-sid" ]
 then
-    echo "Unsupported target distribution: ${TARGET_DISTRIBUTION} (only debian-trixie is supported)" >&2
+    echo "Unsupported target distribution: ${TARGET_DISTRIBUTION} (only debian-trixie and debian-sid are supported)" >&2
     exit 1
 fi
 
@@ -55,10 +55,11 @@ readonly PACKAGES=(
     xvfb
 )
 
+# Without a terminal as standard input, wget does not write wget-log files to the current directory
 sudo debootstrap \
     --include="$(IFS=,; echo "${PACKAGES[*]}")" \
-    trixie \
-    "${TARGET_DIR}"
+    "${TARGET_DISTRIBUTION#debian-}" \
+    "${TARGET_DIR}" < /dev/null
 
 sudo systemd-nspawn --machine="${MACHINE_NAME}" -D "${TARGET_DIR}" --pipe useradd --create-home --shell /bin/bash testuser < /dev/null
 sudo mkdir -p "${TARGET_DIR}/var/lib/systemd/linger"

@@ -2774,13 +2774,13 @@ else:
 
     #[test]
     fn systemd_run_file_setattr() {
-        // Set the attributes of a file in /var/lib to their current, zero, values
+        // Set the attributes of a file on the tmpfs of the test environment to their current, zero, values
         // Decoded by strace from 6.17
         if kernel_version() < (6, 17) || strace_version() < (6, 17) {
             eprintln!("Kernel or strace without file_setattr, skipping");
             return;
         }
-        let file = tempfile::NamedTempFile::new_in("/var/lib").unwrap();
+        let file = tempfile::NamedTempFile::new_in("/mnt/tmp").unwrap();
         profile_and_run(&path_syscall_cmd("file_setattr", file.path()), false);
     }
 
@@ -2803,8 +2803,8 @@ else:
     /// Profile and run commands making a syscall of each kind on the `file` or `link` entry of a directory, as a
     /// system service
     fn read_path(cases: &[(&str, &str)]) {
-        // Query a file in /var/lib, or a symlink to it, with a single syscall
-        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        // Query a file on the tmpfs of the test environment, or a symlink to it, with a single syscall
+        let dir = tempfile::tempdir_in("/mnt/tmp").unwrap();
         create_entry("file", &dir.path().join("file"));
         unix::fs::symlink("file", dir.path().join("link")).unwrap();
         for &(kind, entry) in cases {

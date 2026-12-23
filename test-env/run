@@ -65,7 +65,7 @@ readonly VMRESULT="/src/test-env/.vmtest-$$"
             *)        break ;;
         esac
     done
-    echo 'systemctl start systemd-networkd.service systemd-resolved.service systemd-logind.service systemd-machined.service'
+    echo 'systemctl start systemd-networkd.service systemd-resolved.service systemd-logind.service'
     # For tests needing filesystem features the virtiofs root lacks, like O_TMPFILE
     echo 'mkdir -p /mnt/tmp && mount -t tmpfs tmpfs /mnt/tmp'
     printf 'mkdir -p %q\nexec %s >%q/stdout 2>%q/stderr\n' \

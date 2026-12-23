@@ -25,7 +25,7 @@ SHH can generate an optimal set of hardening options for each of your services, 
 
 Strace needs to be installed and its executable reachable in `PATH`. **Strace version >= 6.6 is currently required.**
 
-**Systemd version >= 252 is required.**
+**Systemd 252 to 263 is supported.** Newer versions usually work but are not validated yet.
 
 ### From source
 

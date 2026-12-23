@@ -1,6 +1,6 @@
 //! Systemd options specs
 
-// Last updated for systemd v257
+// Option effects checked up to systemd v263
 
 use std::{
     collections::HashSet,
