@@ -3,10 +3,8 @@
 // Option effects checked up to systemd v263
 
 use std::{
-    collections::HashSet,
     fs, iter,
     path::{Path, PathBuf},
-    sync::LazyLock,
 };
 
 use anyhow::Context as _;
@@ -14,6 +12,7 @@ use itertools::Itertools as _;
 
 use crate::{
     cl::HardeningMode,
+    strace::INJECTED_FAILURES,
     summarize::{
         ActivityAddress, LocalPort, NetworkActivityKind, ProgramAction, REFUSED_SYSCALL_ERRNO,
         SchedulingPolicy, SocketFamily, SocketType, split_last_command,
@@ -1607,10 +1606,6 @@ impl OptionSpec for CapabilityBoundingSet {
 struct SystemCallFilter;
 
 impl OptionSpec for SystemCallFilter {
-    fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
-        !matches!(ctx.hardening_opts.mode, HardeningMode::Generic)
-    }
-
     fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
         /// Some services trigger different code paths depending on external run time conditions,
         /// for examples systemctl may internally use `ppoll` or not in `sd_bus_call` (`sd-bus.c`).
@@ -1619,31 +1614,39 @@ impl OptionSpec for SystemCallFilter {
         /// - are not security sensitive
         /// - have a high risk of breaking the service if denied
         /// - have a possible risk of being missed at run time due to a divergent code path
-        static SYSCALL_CLASSES_MISSED_RISK: LazyLock<HashSet<&str>> = LazyLock::new(|| {
-            ["io-event", "signal", "sync", "timer"]
-                .into_iter()
-                .collect()
-        });
+        const SYSCALL_CLASSES_MISSED_RISK: [&str; 4] = ["io-event", "signal", "sync", "timer"];
 
-        let mut syscall_classes: Vec<_> = SYSCALL_CLASSES
+        let (values, effects) = SYSCALL_CLASSES
             .keys()
+            .copied()
             .filter(|c| match ctx.hardening_opts.mode {
-                HardeningMode::Generic => unreachable!(),
-                HardeningMode::Standard => !SYSCALL_CLASSES_MISSED_RISK.contains(*c),
+                HardeningMode::Generic => false,
+                HardeningMode::Standard => !SYSCALL_CLASSES_MISSED_RISK.contains(c),
                 HardeningMode::Aggressive => true,
             })
-            .copied()
-            .collect();
-        syscall_classes.sort_unstable();
+            .sorted_unstable()
+            .map(|c| {
+                (
+                    format!("@{c}:{REFUSED_SYSCALL_ERRNO}"),
+                    DenySyscalls::Class(c),
+                )
+            })
+            .chain(INJECTED_FAILURES.iter().map(|(syscall, errno)| {
+                (format!("{syscall}:{errno}"), DenySyscalls::Single(syscall))
+            }))
+            .map(|(value, denied)| {
+                (
+                    value,
+                    seccomp_effect(ctx, OptionValueEffect::DenySyscalls(denied)),
+                )
+            })
+            .unzip();
 
         OptionDescription {
             name: "SystemCallFilter",
             possible_values: vec![OptionValueDescription {
                 value: OptionValue::List(Box::new(ListOptionValue {
-                    values: syscall_classes
-                        .iter()
-                        .map(|c| format!("@{c}:{REFUSED_SYSCALL_ERRNO}"))
-                        .collect(),
+                    values,
                     value_if_empty: None,
                     option_prefix: "~",
                     elem_prefix: "",
@@ -1652,14 +1655,7 @@ impl OptionSpec for SystemCallFilter {
                     mode: ListMode::BlackList,
                     paths: None,
                 })),
-                desc: OptionEffect::Cumulative(
-                    syscall_classes
-                        .into_iter()
-                        .map(DenySyscalls::Class)
-                        .map(OptionValueEffect::DenySyscalls)
-                        .map(|effect| seccomp_effect(ctx, effect))
-                        .collect(),
-                ),
+                desc: OptionEffect::Cumulative(effects),
             }],
             updater: None,
             reaches_unsandboxed_commands: false,

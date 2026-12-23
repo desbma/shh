@@ -24,6 +24,7 @@ SHH was designed from personal experience, to eliminate these risks, and save ti
 
 - The hardening settings are generated only after runtime profiling.
 - When building the set of hardening options, SHH sets each setting only if there is no doubt it can be enabled without breaking the program actions. In some cases, it can't be 100% sure, and for those the option is not enabled. This means that sometimes, an option that could have been enabled will me missed, but an option that has any risk of breaking something will never be set (barring a bug in SHH of course). In short, when in doubt, SHH favours _under_ hardening, over _over_ hardening.
+- The only exception is `io_uring`, which is always denied, because it can't be profiled, can be used to work around syscall restrictions, and is a major source of kernel vulnerabilities. Rare programs that require it and don't fall back to regular system calls may fail to run.
 
 ## I know the service to be hardened very well, can I tell SHH to harden further?
 

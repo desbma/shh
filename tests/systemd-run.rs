@@ -171,6 +171,9 @@ if ret < 0:
     /// C program copying a file then executing the copy
     const COPY_EXEC_SRC: &str = include_str!("copy_exec.c");
 
+    /// C program making then removing a directory if it cannot create an `io_uring` ring
+    const IO_URING_MKDIR_SRC: &str = include_str!("io_uring_mkdir.c");
+
     /// Python script using sockets a parent passes to its child, or takes from it
     const PASSED_SOCKET_SCRIPT: &str = include_str!("passed_socket.py");
 
@@ -3270,6 +3273,32 @@ else:
         compile_c(COMPAT_SYSCALL_SRC, &[], &bin);
         for abi in ["ia32", "x32"] {
             profile_and_run(&[bin.to_str().unwrap(), abi], false);
+        }
+    }
+
+    #[test]
+    fn systemd_run_io_uring_mkdir() {
+        // Make then remove a directory in /var/lib from a program doing so only if it cannot create an io_uring ring
+        let dir = tempfile::tempdir_in("/var/lib").unwrap();
+        let bin = dir.path().join("io_uring_mkdir");
+        compile_c(IO_URING_MKDIR_SRC, &[], &bin);
+        let created = dir.path().join("created");
+        let cmd = [bin.to_str().unwrap(), created.to_str().unwrap()];
+
+        // Warned about once for two programs profiled together
+        let once = shlex::try_join(cmd).unwrap();
+        Command::new(shh_bin())
+            .args(["run", "-p"])
+            .arg(dir.path().join("profile"))
+            .args(["--", "sh", "-c", &format!("{once} && {once}")])
+            .env("RUST_LOG", "warn")
+            .assert()
+            .success()
+            .stdout("syscalls\nsyscalls\n")
+            .stderr(predicate::str::contains("Denied syscall io_uring_setup").count(1));
+
+        for sd_opts in generate_options(&cmd, &shh_run_opts(false)) {
+            systemd_run(&cmd, &sd_opts, false).stdout("syscalls\n");
         }
     }
 

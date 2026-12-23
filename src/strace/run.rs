@@ -19,6 +19,9 @@ use nix::{
 
 use crate::strace::{STRACE_BIN, parser::LogParser};
 
+/// Syscalls failed on purpose in the traced program, with their error
+pub(crate) const INJECTED_FAILURES: &[(&str, &str)] = &[("io_uring_setup", "EPERM")];
+
 pub(crate) struct Strace {
     /// Profiled command, strace being its grandchild
     command: Child,
@@ -46,6 +49,12 @@ impl Strace {
             pipe_path_builder.make(Self::make_pipe)
         }
         .context("Failed to create strace named pipe")?;
+
+        // By default an injection replaces the call with an invalid syscall number, for which a seccomp filter may kill
+        // the process
+        let injections = INJECTED_FAILURES
+            .iter()
+            .map(|(syscall, errno)| format!("--inject={syscall}:error={errno}:syscall=getpid"));
 
         // Start process
         let child = Command::new(STRACE_BIN)
@@ -83,8 +92,9 @@ impl Strace {
                 "-o",
                 #[expect(clippy::unwrap_used)]
                 pipe_path.path().to_str().unwrap(),
-                "--",
             ])
+            .args(injections)
+            .arg("--")
             .args(command)
             .env("LANG", "C") // avoids locale side effects
             // Reading a terminal from the process group of strace, in the background, would stop the command

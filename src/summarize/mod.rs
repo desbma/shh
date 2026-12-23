@@ -27,7 +27,9 @@ pub(crate) use self::{
     handlers::{PathWalk, traverse_path_within},
 };
 use self::{by_pid::SharedByPid, fd::ProcessFdTracker, syscall_map::SYSCALL_MAP};
-use crate::strace::{ProcessEvent, ReturnDetail, Syscall, SyscallName, TraceItem};
+use crate::strace::{
+    INJECTED_FAILURES, ProcessEvent, ReturnDetail, Syscall, SyscallName, TraceItem,
+};
 
 /// Maximum number of items held for processes whose creation the trace has not shown yet
 const MAX_HELD_ITEMS: usize = 10_000;
@@ -330,14 +332,24 @@ where
     let mut actions = Vec::new();
     let mut stats: HashMap<SyscallName, u64> = HashMap::new();
     let mut held = HeldItems::default();
+    let mut denied = HashSet::new();
     for item in items {
         let item = item?;
-        let errno = match &item {
-            TraceItem::Complete(syscall) => syscall.errno(),
-            TraceItem::Name { ret_detail, .. } => ret_detail.as_ref().and_then(ReturnDetail::errno),
+        let failure = match &item {
+            TraceItem::Complete(syscall) => syscall.errno().map(|e| (syscall.name.as_str(), e)),
+            TraceItem::Name { name, ret_detail } => ret_detail
+                .as_ref()
+                .and_then(ReturnDetail::errno)
+                .map(|e| (name.as_str(), e)),
             TraceItem::Process(_) | TraceItem::CompatAbiSwitch => None,
         };
-        if errno == Some(REFUSED_SYSCALL_ERRNO) {
+        if let Some((syscall, _)) = INJECTED_FAILURES.iter().find(|f| Some(**f) == failure) {
+            if denied.insert(syscall) {
+                log::warn!("Denied syscall {syscall}, the program may fail");
+            }
+            continue;
+        }
+        if failure.is_some_and(|(_, errno)| errno == REFUSED_SYSCALL_ERRNO) {
             continue;
         }
         let name = match item {

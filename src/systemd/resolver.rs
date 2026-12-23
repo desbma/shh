@@ -306,6 +306,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        cl::HardeningMode,
         summarize::{
             ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, SchedulingPolicy,
             SocketFamily, SocketType,
@@ -3893,6 +3894,41 @@ mod tests {
                 resolve_in(major, ProcessPrivileges::ROOT, &[])
             );
         }
+    }
+
+    #[test]
+    fn resolve_ring_creation_denial() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let resolve_in = |mode, actions: &[ProgramAction]| {
+            let hardening_opts = HardeningOptions {
+                mode,
+                systemd_options: Some(vec!["SystemCallFilter".to_owned()]),
+                ..HardeningOptions::standard()
+            };
+            let opts = build_test_options(
+                257,
+                &systemd::InstanceKind::System,
+                &ProcessPrivileges::ROOT,
+                &hardening_opts,
+            );
+            resolve_strings(&opts, actions, Path::new("/"), &hardening_opts)
+        };
+        assert_eq!(
+            resolve_in(HardeningMode::Generic, &[]),
+            ["SystemCallFilter=~io_uring_setup:EPERM"]
+        );
+
+        // Denied apart from the syscall classes
+        let standard = resolve_in(HardeningMode::Standard, &[]);
+        assert_eq!(standard.len(), 1);
+        assert!(standard[0].starts_with("SystemCallFilter=~@aio:EPERM "));
+        assert!(standard[0].ends_with(" io_uring_setup:EPERM"));
+        let aio = [ProgramAction::Syscalls(["io_setup".into()].into())];
+        assert_eq!(
+            resolve_in(HardeningMode::Standard, &aio),
+            [standard[0].replace("@aio:EPERM ", "")]
+        );
     }
 
     #[test]

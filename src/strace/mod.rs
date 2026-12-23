@@ -13,7 +13,7 @@ use nix::libc::pid_t;
 pub(crate) use self::parser::{fd_link_metadata, parse_fd_metadata};
 pub(crate) use self::{
     parser::{ProcessEvent, TraceItem},
-    run::Strace,
+    run::{INJECTED_FAILURES, Strace},
 };
 
 const STRACE_BIN: &str = if let Some(p) = option_env!("SHH_STRACE_BIN_PATH") {
