@@ -702,44 +702,36 @@ mod tests {
 
     #[test]
     fn profile_forking_unit() {
-        // The daemon of a forking unit, named by its PID file, is its main process and writes a state file when the
-        // reload command signals it, as without profiling, while profiled and hardened, in a unit whose syscall filter
-        // denies calls profiling makes
+        // The daemon of a forking unit is its main process, named by a PID file or guessed by the service manager, and
+        // writes a state file when the reload command signals it, as without profiling, while profiled and hardened, in
+        // a unit whose control group tree is read-only and whose syscall filter denies calls profiling makes
         let service_name = "shh-forking-test";
         let unit_path = format!("/run/systemd/system/{service_name}.service");
         let script_path = format!("/run/{service_name}.sh");
-        let pid_path = format!("/run/{service_name}.pid");
         let dir = format!("/var/lib/{service_name}");
-        let state_path = format!("{dir}/state");
-        fs::create_dir_all(&dir).unwrap();
-        // The start command exits once the daemon handles the signal
+        // In separate directories, for the hardened daemon to need its own write to be profiled
+        let pid_path = format!("{dir}/startup/pid");
+        let state_path = format!("{dir}/reload/state");
+        for name in ["startup", "reload"] {
+            fs::create_dir_all(format!("{dir}/{name}")).unwrap();
+        }
+        // Wait for a fresh PID file, written after the daemon installs its reload handler
         fs::write(
             &script_path,
             format!(
-                "setsid sh -c 'trap \"echo x > {state_path}\" HUP; echo $$ > {pid_path}; \
+                "rm -f {pid_path}\n\
+                 setsid sh -c 'trap \"echo x > {state_path}\" HUP; echo $$ > {pid_path}; \
                  while true; do sleep 0.1; done' </dev/null >/dev/null 2>&1 &\n\
                  until [ -s {pid_path} ]; do sleep 0.1; done\n"
             ),
         )
         .unwrap();
-        fs::write(
-            &unit_path,
-            format!(
-                "[Service]\nType=forking\nPIDFile={pid_path}\nSystemCallFilter=~flock pipe2\n\
-                 ExecStart=/bin/sh {script_path}\nExecReload=/bin/kill -HUP $MAINPID\n"
-            ),
-        )
-        .unwrap();
-        daemon_reload();
-        let property = |name: &str| {
-            Command::new("systemctl")
-                .args(["show", "-P", name, service_name])
-                .output()
-                .unwrap()
-                .stdout
-        };
         let check_reload = || {
-            assert_eq!(property("MainPID"), fs::read(&pid_path).unwrap());
+            let show = Command::new("systemctl")
+                .args(["show", "-P", "MainPID", service_name])
+                .output()
+                .unwrap();
+            assert_eq!(show.stdout, fs::read(&pid_path).unwrap());
             assert_service_command_succeeds(
                 Command::new("systemctl").args(["reload", service_name]),
                 service_name,
@@ -748,12 +740,25 @@ mod tests {
             fs::remove_file(&state_path).unwrap();
         };
 
-        harden_service(service_name, check_reload, &[vec!["-w"]]);
+        for pid_file_line in [format!("PIDFile={pid_path}"), String::new()] {
+            fs::write(
+                &unit_path,
+                format!(
+                    "[Service]\nType=forking\n{pid_file_line}\nProtectControlGroups=yes\n\
+                     SystemCallFilter=~flock mkdir mkdirat pipe2\n\
+                     ExecStart=/bin/sh {script_path}\nExecReload=/bin/kill -HUP $MAINPID\n"
+                ),
+            )
+            .unwrap();
+            daemon_reload();
 
-        assert_service_command_succeeds(
-            Command::new("systemctl").args(["stop", service_name]),
-            service_name,
-        );
+            harden_service(service_name, check_reload, &[vec!["-w"]]);
+
+            assert_service_command_succeeds(
+                Command::new("systemctl").args(["stop", service_name]),
+                service_name,
+            );
+        }
         fs::remove_file(&unit_path).unwrap();
         fs::remove_file(&script_path).unwrap();
         fs::remove_dir_all(&dir).unwrap();
@@ -761,31 +766,50 @@ mod tests {
     }
 
     #[test]
-    fn profile_forking_pid_file_warning() {
-        // Profiling a forking unit warns when no PID file names its main process
-        const PID_FILE_WARNING: &str = "The service has no PIDFile=";
+    fn profile_fragment_forking_sub_cgroup() {
+        // Without a PID file, the processes profiling the start command move to a sub-control-group, and a unit not
+        // delegating its control group does so while keeping its OOM policy
         let service_name = "shh-forking-fragment-test";
         let unit_path = format!("/run/systemd/system/{service_name}.service");
         let profiling_fragment_dir = format!("/run/systemd/system/{service_name}.service.d");
-        for (service_config, warned) in [
-            ("Type=forking\nPIDFile=/run/test.pid", false),
-            ("Type=forking", true),
-            ("Type=simple", false),
+        for (service_config, moved, delegate_added) in [
+            ("PIDFile=/run/test.pid", false, false),
+            ("", true, true),
+            ("OOMPolicy=kill", true, true),
+            ("Delegate=pids", true, false),
         ] {
             fs::write(
                 &unit_path,
-                format!(
-                    "[Service]\n{service_config}\nExecStartPre=/bin/true\nExecStart=/bin/true\n"
-                ),
+                format!("[Service]\nType=forking\n{service_config}\nExecStart=/bin/true\n"),
             )
             .unwrap();
             daemon_reload();
+            let show = Command::new("systemctl")
+                .args(["show", "-p", "OOMPolicy", service_name])
+                .output()
+                .unwrap();
+            let oom_policy_line = str::from_utf8(&show.stdout).unwrap().trim_end();
             Command::new(shh_bin())
                 .args(["service", "start-profile", service_name, "--no-restart"])
-                .env("RUST_LOG", "warn")
                 .assert()
-                .success()
-                .stderr(predicate::str::contains(PID_FILE_WARNING).count(usize::from(warned)));
+                .success();
+
+            let fragment =
+                fs::read_to_string(format!("{profiling_fragment_dir}/zz_shh-profile.conf"))
+                    .unwrap();
+            assert_eq!(fragment.contains("\nExecStartPost=+"), moved);
+            let delegate_lines: Vec<_> = fragment
+                .lines()
+                .filter(|l| l.starts_with("Delegate=") || l.starts_with("OOMPolicy="))
+                .collect();
+            assert_eq!(
+                delegate_lines,
+                if delegate_added {
+                    vec!["Delegate=", oom_policy_line]
+                } else {
+                    vec![]
+                }
+            );
             fs::remove_dir_all(&profiling_fragment_dir).unwrap();
         }
         fs::remove_file(&unit_path).unwrap();

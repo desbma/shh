@@ -196,6 +196,9 @@ pub(crate) enum Action {
         /// The program arguments
         args: Vec<OsString>,
     },
+    /// Move the profiling processes of the service running this control command to a sub-control-group
+    #[command(hide = true)]
+    MoveProfilingProcesses,
     /// Merge profile data from previous runs to generate systemd options
     MergeProfileData {
         #[command(flatten)]

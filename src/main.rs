@@ -18,7 +18,7 @@ use std::{
     fs,
     io::{self, Read as _, Write as _},
     os::unix::process::CommandExt as _,
-    path::Path,
+    path::{Path, PathBuf},
     process::{self, Command},
     sync::Arc,
     thread::{self, sleep},
@@ -173,6 +173,43 @@ fn send_command_status(st: &strace::Strace, mut writer: io::PipeWriter) -> anyho
     writer
         .write_all(&status.to_ne_bytes())
         .context("Failed to write to pipe")
+}
+
+/// Find the directory of the control group of a service from the content of `/proc/PID/cgroup` for a control command
+/// started after its main process
+fn service_cgroup_dir(membership: &str) -> Option<PathBuf> {
+    membership
+        .lines()
+        // The service manager runs such a command in a sub-control-group of a service with delegation
+        .find_map(|l| l.strip_prefix("0::/")?.strip_suffix("/.control"))
+        .map(|path| Path::new("/sys/fs/cgroup").join(path))
+}
+
+/// Move the profiling processes in the control group directory of a service to a sub-control-group
+fn move_profiling_processes(dir: &Path) -> anyhow::Result<()> {
+    let sub_dir = dir.join("shh-profile");
+    fs::create_dir(&sub_dir)
+        .with_context(|| format!("Failed to create control group {sub_dir:?}"))?;
+    let [procs_path, sub_procs_path] = [dir, &sub_dir].map(|d| d.join("cgroup.procs"));
+    let pids = fs::read_to_string(&procs_path)
+        .with_context(|| format!("Failed to read {procs_path:?}"))?;
+    for pid in pids.lines() {
+        let proc_dir = Path::new("/proc").join(pid);
+        let moved = fs::read_to_string(proc_dir.join("status")).and_then(|status| {
+            // strace follows every other process of the service
+            if status.lines().any(|l| l == "TracerPid:\t0") {
+                fs::write(&sub_procs_path, pid)?;
+            }
+            Ok(())
+        });
+        // Any process may exit in the meantime
+        if let Err(err) = moved
+            && proc_dir.try_exists()?
+        {
+            return Err(err).with_context(|| format!("Failed to move process {pid}"));
+        }
+    }
+    Ok(())
 }
 
 /// Read the privileges of the current process
@@ -455,6 +492,14 @@ fn main() -> anyhow::Result<()> {
             }
             anyhow::ensure!(started, "The profiled command never started");
         }
+        cl::Action::MoveProfilingProcesses => {
+            const MEMBERSHIP_PATH: &str = "/proc/self/cgroup";
+            let membership = fs::read_to_string(MEMBERSHIP_PATH)
+                .with_context(|| format!("Failed to read {MEMBERSHIP_PATH:?}"))?;
+            let dir = service_cgroup_dir(&membership)
+                .with_context(|| format!("Unexpected control group membership {membership:?}"))?;
+            move_profiling_processes(&dir)?;
+        }
         cl::Action::MergeProfileData {
             instance,
             hardening_opts,
@@ -685,8 +730,6 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     #[test]
@@ -731,6 +774,46 @@ mod tests {
         assert_eq!(
             exec_losing_privileges(&actions[..1], &system, &non_root, false),
             None
+        );
+    }
+
+    #[test]
+    fn service_cgroup_dir_from_membership() {
+        for (membership, dir) in [
+            (
+                "0::/system.slice/a.service/.control\n",
+                Some("/sys/fs/cgroup/system.slice/a.service"),
+            ),
+            ("0::/system.slice/a.service\n", None),
+            ("1:name=systemd:/a.service/.control\n", None),
+        ] {
+            assert_eq!(service_cgroup_dir(membership), dir.map(PathBuf::from));
+        }
+    }
+
+    #[test]
+    fn move_profiling_processes_exited_or_failed() {
+        let mut exited = Command::new("true").spawn().unwrap();
+        exited.wait().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let procs_path = dir.path().join("cgroup.procs");
+        let own_pid = process::id().to_string();
+        fs::write(&procs_path, format!("{}\n{own_pid}\n", exited.id())).unwrap();
+        move_profiling_processes(dir.path()).unwrap();
+        let sub_dir = dir.path().join("shh-profile");
+        assert_eq!(
+            fs::read_to_string(sub_dir.join("cgroup.procs")).unwrap(),
+            own_pid
+        );
+
+        // An entry of `/proc` that stays, without a process status
+        fs::remove_dir_all(&sub_dir).unwrap();
+        fs::write(&procs_path, "sys\n").unwrap();
+        assert_eq!(
+            move_profiling_processes(dir.path())
+                .unwrap_err()
+                .to_string(),
+            "Failed to move process sys"
         );
     }
 

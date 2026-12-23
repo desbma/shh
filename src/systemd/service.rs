@@ -238,12 +238,16 @@ impl Service {
             .join(" ");
         let service_type = self.property("Type")?;
         let forking = service_type == "forking";
+        // Without a PID file, systemd only finds the main process if no profiling process is in the unit's control group
+        let move_cmd = (forking && self.property("PIDFile")?.is_empty())
+            .then(|| format!("{shh_bin} move-profiling-processes"));
         let exec_lines = profiling_exec_lines(
             &current_config,
             &format!("{shh_bin} run {shh_common_args}{launcher_arg}"),
             &format!("{shh_bin} merge-profile-data {shh_common_args}"),
             &profile_data_dir,
             forking,
+            move_cmd.as_deref(),
         )?;
 
         // Build new fragment
@@ -274,6 +278,13 @@ impl Service {
         if service_type.starts_with("notify") {
             // needed because strace becomes the main process
             writeln!(fragment, "NotifyAccess=all")?;
+        }
+        if move_cmd.is_some() && self.property("Delegate")? == "no" {
+            // Allow the sub-control-group, with no controller
+            writeln!(fragment, "Delegate=")?;
+            // Delegation changes the default policy
+            let oom_policy = self.property("OOMPolicy")?;
+            writeln!(fragment, "OOMPolicy={oom_policy}")?;
         }
         writeln!(fragment, "Environment=RUST_BACKTRACE=1")?;
         if !current_config
@@ -314,11 +325,6 @@ impl Service {
         if !current_config.values("Service", "ExecReload").is_empty() {
             log::warn!(
                 "The service has ExecReload= commands: reload it while it is profiled, otherwise the generated options may break them"
-            );
-        }
-        if forking && self.property("PIDFile")?.is_empty() {
-            log::warn!(
-                "The service has no PIDFile=: systemd does not find its main process while it is profiled, and its commands using $MAINPID fail"
             );
         }
 
@@ -593,13 +599,15 @@ impl Service {
 }
 
 /// Build the `Exec*=` lines running the commands of a service through a profiling command, then merging their profiles,
-/// `forking` telling whether the service is of this type
+/// `forking` telling whether the service is of this type, and `move_cmd` moving the profiling processes of its start
+/// command
 fn profiling_exec_lines(
     config: &UnitConfig,
     run_cmd: &str,
     merge_cmd: &str,
     profile_data_dir: &str,
     forking: bool,
+    move_cmd: Option<&str>,
 ) -> anyhow::Result<Vec<String>> {
     // Control commands run without sandboxing too under this setting
     let permissions_start_only = config
@@ -626,6 +634,11 @@ fn profiling_exec_lines(
         let unsandboxed_directive = directive != "ExecStart" && permissions_start_only;
         if !cmds.is_empty() {
             lines.push(format!("{directive}="));
+        }
+        if let Some(move_cmd) = move_cmd
+            && directive == "ExecStartPost"
+        {
+            lines.push(format!("{directive}={UNSANDBOXED_PREFIX}{move_cmd}"));
         }
         for config::ExecCommand {
             prefixes,
@@ -696,9 +709,11 @@ mod tests {
 
     #[test]
     fn profiling_exec_lines_directives() {
-        for (permissions_start_only, marker, forking, forking_arg) in
-            [("yes", "+", false, ""), ("no", "", true, " --forking")]
-        {
+        for (permissions_start_only, marker, forking, forking_arg, move_line) in [
+            ("yes", "+", false, "", ""),
+            ("no", "", true, " --forking", "ExecStartPost=+MOVE\n"),
+        ] {
+            let move_cmd = forking.then_some("MOVE");
             let mut config = UnitConfig::default();
             config
                 .add_file(
@@ -712,27 +727,28 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(
-                profiling_exec_lines(&config, "RUN", "MERGE", "DIR", forking).unwrap(),
-                [
-                    "ExecStartPre=".to_owned(),
-                    "ExecStartPre=RUN -p %t/DIR/001 -- /bin/b".to_owned(),
-                    "ExecStart=".to_owned(),
-                    format!("ExecStart=RUN -p %t/DIR/002 --argv0{forking_arg} -- /bin/c label y"),
-                    format!("ExecStart=+RUN -p %t/DIR/003{forking_arg} -- /bin/d"),
-                    "ExecStartPost=".to_owned(),
-                    "ExecStartPost=RUN -p %t/DIR/004 -- /bin/e".to_owned(),
-                    "ExecReload=".to_owned(),
-                    "ExecReload=-RUN -p %t/DIR/005 -- /bin/f x".to_owned(),
-                    "ExecStop=".to_owned(),
-                    "ExecStop=RUN -p %t/DIR/006 -- /bin/g".to_owned(),
-                    "ExecStop=+RUN -p %t/DIR/007 -- /bin/h".to_owned(),
-                    "ExecStopPost=".to_owned(),
-                    "ExecStopPost=-RUN -p %t/DIR/008 -- /bin/i".to_owned(),
-                    format!(
-                        "ExecStopPost=MERGE {marker}%t/DIR/001 %t/DIR/002 +%t/DIR/003 {marker}%t/DIR/004 \
-                         {marker}?%t/DIR/005 {marker}?%t/DIR/006 +?%t/DIR/007 {marker}?%t/DIR/008"
-                    ),
-                ]
+                profiling_exec_lines(&config, "RUN", "MERGE", "DIR", forking, move_cmd)
+                    .unwrap()
+                    .join("\n"),
+                format!(
+                    "ExecStartPre=\n\
+                     ExecStartPre=RUN -p %t/DIR/001 -- /bin/b\n\
+                     ExecStart=\n\
+                     ExecStart=RUN -p %t/DIR/002 --argv0{forking_arg} -- /bin/c label y\n\
+                     ExecStart=+RUN -p %t/DIR/003{forking_arg} -- /bin/d\n\
+                     ExecStartPost=\n\
+                     {move_line}\
+                     ExecStartPost=RUN -p %t/DIR/004 -- /bin/e\n\
+                     ExecReload=\n\
+                     ExecReload=-RUN -p %t/DIR/005 -- /bin/f x\n\
+                     ExecStop=\n\
+                     ExecStop=RUN -p %t/DIR/006 -- /bin/g\n\
+                     ExecStop=+RUN -p %t/DIR/007 -- /bin/h\n\
+                     ExecStopPost=\n\
+                     ExecStopPost=-RUN -p %t/DIR/008 -- /bin/i\n\
+                     ExecStopPost=MERGE {marker}%t/DIR/001 %t/DIR/002 +%t/DIR/003 {marker}%t/DIR/004 \
+                     {marker}?%t/DIR/005 {marker}?%t/DIR/006 +?%t/DIR/007 {marker}?%t/DIR/008"
+                )
             );
         }
     }

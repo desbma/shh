@@ -19,7 +19,7 @@ mod tests {
                 net::{UnixDatagram, UnixListener, UnixStream},
             },
         },
-        path::Path,
+        path::{Path, PathBuf},
         process,
         sync::{LazyLock, mpsc},
         thread,
@@ -624,30 +624,32 @@ with open(sys.argv[1], 'w', buffering=1) as log:
         str::from_utf8(&show.stdout).unwrap().trim_end().to_owned()
     }
 
-    /// Profile a command with `shh run` arguments in a transient system unit with properties, and wait for the log
-    /// file it takes as last argument
+    /// Profile a command with a `shh` binary and `shh run` arguments in a transient system unit with properties, wait for
+    /// the log file it takes as last argument, and return the paths of the log and the profile, both in a directory
     fn start_profiled_unit(
         unit: &str,
+        bin: &str,
         properties: &[&str],
         run_args: &[&str],
         cmd: &[&str],
-        profile: &Path,
-        log: &Path,
-    ) {
+        dir: &Path,
+    ) -> (PathBuf, PathBuf) {
+        let [log, profile] = ["log", "profile"].map(|name| dir.join(name));
         Command::new("systemd-run")
             .args(["-G", "-q", "--unit", unit])
             .args(properties.iter().flat_map(|p| ["-p", p]))
             .arg("--")
-            .arg(shh_bin())
+            .arg(bin)
             .arg("run")
             .args(run_args)
             .arg("-p")
-            .arg(profile)
+            .arg(&profile)
             .arg("--")
             .args(cmd)
-            .arg(log)
+            .arg(&log)
             .unwrap();
-        wait_until(|| fs::exists(log).unwrap());
+        wait_until(|| fs::exists(&log).unwrap());
+        (log, profile)
     }
 
     /// Wait for a condition to hold, failing after a minute
@@ -667,6 +669,59 @@ with open(sys.argv[1], 'w', buffering=1) as log:
             .arg(profile)
             .unwrap();
         assert!(!suggested_options(&output.stdout).is_empty());
+    }
+
+    /// Reload then stop a unit profiling `LOG_SIGNALS_SCRIPT`, and check each signal is logged once and its profile is
+    /// usable
+    fn check_reload_and_stop(unit: &str, log: &Path, profile: &Path) {
+        Command::new("systemctl").args(["reload", unit]).unwrap();
+        // The signal may be logged after the reload command has exited
+        wait_until(|| fs::read_to_string(log).unwrap().contains("SIGHUP"));
+        Command::new("systemctl").args(["stop", unit]).unwrap();
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "ready\nSIGHUP\nSIGTERM\ndone\n"
+        );
+        assert_profile_generates_options(profile);
+    }
+
+    /// Profile a forking unit with a `shh` binary, properties and `shh run` arguments, and check its daemon, whose PID is
+    /// written to `pid` in a directory, is its main process, holds no inheritable or ambient capability, gets its reload
+    /// and stop signals once, and has a profile
+    fn check_forking_main_process(
+        unit: &str,
+        bin: &str,
+        dir: &Path,
+        properties: &[&str],
+        run_args: &[&str],
+    ) {
+        let pid_file = dir.join("pid");
+        // The daemon stays in the process group of the command, which `shh run` signals for some senders
+        let script = format!(
+            r#"python3 -c "$0" "$1" </dev/null >/dev/null 2>&1 & echo $! > {}"#,
+            pid_file.to_str().unwrap()
+        );
+        let (log, profile) = start_profiled_unit(
+            unit,
+            bin,
+            &[
+                &["Type=forking", "ExecReload=/bin/kill -HUP $MAINPID"],
+                properties,
+            ]
+            .concat(),
+            run_args,
+            &["sh", "-c", &script, LOG_SIGNALS_SCRIPT],
+            dir,
+        );
+        let show = Command::new("systemctl")
+            .args(["show", "-P", "MainPID", unit])
+            .unwrap();
+        assert_eq!(show.stdout, fs::read(&pid_file).unwrap());
+        let pid = str::from_utf8(&show.stdout).unwrap().trim_end();
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        assert!(status.contains("CapInh:\t0000000000000000\n"));
+        assert!(status.contains("CapAmb:\t0000000000000000\n"));
+        check_reload_and_stop(unit, &log, &profile);
     }
 
     /// PID of the oldest process of the test user, kept running by lingering in the test environment
@@ -4002,10 +4057,9 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
         // `shh service start-profile` does
         const UNIT: &str = "shh-test-reload-signal";
         let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("log");
-        let profile = dir.path().join("profile");
-        start_profiled_unit(
+        let (log, profile) = start_profiled_unit(
             UNIT,
+            &shh_bin(),
             &[
                 "ExecReload=/bin/kill -HUP $MAINPID",
                 "SystemCallFilter=~signalfd4 waitid",
@@ -4013,55 +4067,63 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
             ],
             &[],
             &["python3", "-c", LOG_SIGNALS_SCRIPT],
-            &profile,
-            &log,
+            dir.path(),
         );
-        Command::new("systemctl").args(["reload", UNIT]).unwrap();
-        // The signal may be relayed after the reload command has exited
-        wait_until(|| fs::read_to_string(&log).unwrap().contains("SIGHUP"));
-        Command::new("systemctl").args(["stop", UNIT]).unwrap();
-        assert_eq!(
-            fs::read_to_string(&log).unwrap(),
-            "ready\nSIGHUP\nSIGTERM\ndone\n"
-        );
-        assert_profile_generates_options(&profile);
+        check_reload_and_stop(UNIT, &log, &profile);
     }
 
     #[test]
     fn systemd_run_forking_main_process() {
-        // A forking unit whose reload command signals its main process, the daemon its PID file names, stopped by the
-        // service manager, each signal reaching the daemon once
-        const UNIT: &str = "shh-test-forking";
+        // A forking unit whose PID file names its main process
         let dir = tempfile::tempdir().unwrap();
-        let [log, profile, pid_file] = ["log", "profile", "pid"].map(|name| dir.path().join(name));
-        let pid_path = pid_file.to_str().unwrap();
-        // The daemon stays in the process group of the command, which `shh run` signals for some senders
-        let script =
-            format!(r#"python3 -c "$0" "$1" </dev/null >/dev/null 2>&1 & echo $! > {pid_path}"#);
-        start_profiled_unit(
-            UNIT,
+        let pid_file = format!("PIDFile={}", dir.path().join("pid").to_str().unwrap());
+        check_forking_main_process(
+            "shh-test-forking",
+            &shh_bin(),
+            dir.path(),
+            &[&pid_file],
+            &["--forking"],
+        );
+    }
+
+    #[test]
+    fn systemd_run_forking_guessed_main_process() {
+        // A forking unit whose main process the service manager guesses, and whose control group tree is read-only
+        let dir = tempfile::tempdir().unwrap();
+        let bin = shh_bin();
+        check_forking_main_process(
+            "shh-test-forking-guess",
+            &bin,
+            dir.path(),
             &[
-                "Type=forking",
-                &format!("PIDFile={pid_path}"),
-                "ExecReload=/bin/kill -HUP $MAINPID",
+                "ProtectControlGroups=yes",
+                "Delegate=",
+                &format!("ExecStartPost=+{bin} move-profiling-processes"),
             ],
             &["--forking"],
-            &["sh", "-c", &script, LOG_SIGNALS_SCRIPT],
-            &profile,
-            &log,
         );
-        let show = Command::new("systemctl")
-            .args(["show", "-P", "MainPID", UNIT])
-            .unwrap();
-        assert_eq!(show.stdout, fs::read(&pid_file).unwrap());
-        Command::new("systemctl").args(["reload", UNIT]).unwrap();
-        wait_until(|| fs::read_to_string(&log).unwrap().contains("SIGHUP"));
-        Command::new("systemctl").args(["stop", UNIT]).unwrap();
-        assert_eq!(
-            fs::read_to_string(&log).unwrap(),
-            "ready\nSIGHUP\nSIGTERM\ndone\n"
+    }
+
+    #[test]
+    fn systemd_run_forking_guessed_main_process_test_user() {
+        // A forking unit of the test user whose main process the service manager guesses
+        let dir = shared_tempdir();
+        let bin = dir.path().join("shh");
+        fs::copy(shh_bin(), &bin).unwrap();
+        let bin = bin.to_str().unwrap();
+        let user = format!("User={}", env::var("TEST_USER").unwrap());
+        check_forking_main_process(
+            "shh-test-forking-guess-user",
+            bin,
+            dir.path(),
+            &[
+                &user,
+                "Delegate=",
+                &format!("ExecStartPost=+{bin} move-profiling-processes"),
+                TRACER_CAPS_PROPERTY,
+            ],
+            &[&["--forking"], DROP_TRACER_CAPS_ARGS.as_slice()].concat(),
         );
-        assert_profile_generates_options(&profile);
     }
 
     #[test]
@@ -4069,15 +4131,13 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
         // A unit whose stop command signals its main process, then waits for its exit
         const UNIT: &str = "shh-test-stop-signal";
         let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("log");
-        let profile = dir.path().join("profile");
-        start_profiled_unit(
+        let (log, profile) = start_profiled_unit(
             UNIT,
+            &shh_bin(),
             &[r#"ExecStop=/bin/sh -c "kill -QUIT $MAINPID; tail --pid=$MAINPID -f /dev/null""#],
             &[],
             &["python3", "-c", LOG_SIGNALS_SCRIPT],
-            &profile,
-            &log,
+            dir.path(),
         );
         Command::new("systemctl").args(["stop", UNIT]).unwrap();
         assert_eq!(fs::read_to_string(&log).unwrap(), "ready\nSIGQUIT\ndone\n");
