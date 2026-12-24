@@ -21,15 +21,12 @@ use crate::{
 enum ActionOptionEffectCompatibility {
     Compatible,
     /// Compatible once the option is replaced by these options
-    CompatibleIfChanged(Vec<OptionWithValue<&'static str>>),
+    CompatibleIfChanged(Vec<OptionWithValue>),
     Incompatible,
 }
 
 /// Merge options into a list, appending those no option of the list absorbs
-fn merge_options(
-    options: &mut Vec<OptionWithValue<&'static str>>,
-    others: Vec<OptionWithValue<&'static str>>,
-) {
+fn merge_options(options: &mut Vec<OptionWithValue>, others: Vec<OptionWithValue>) {
     let mut to_append = Vec::with_capacity(others.len());
     for other in others {
         if !options.iter_mut().any(|option| option.merge(&other)) {
@@ -171,7 +168,7 @@ fn resolve_list(
     sandboxed_actions: &[ProgramAction],
     working_dir: &Path,
     required_paths: &[&Path],
-) -> Option<Vec<OptionWithValue<&'static str>>> {
+) -> Option<Vec<OptionWithValue>> {
     debug_assert_eq!(list.values.len(), effects.len());
     let mut changed_options = Vec::new();
     let mut enabled_list_vals = Vec::new();
@@ -227,7 +224,7 @@ pub(crate) fn resolve(
     sandboxed_actions: &[ProgramAction],
     working_dir: &Path,
     hardening_opts: &HardeningOptions,
-) -> Vec<OptionWithValue<&'static str>> {
+) -> Vec<OptionWithValue> {
     let mut resolved_opts = Vec::new();
     // Host paths the effects of the values resolved so far require
     let mut required_paths = Vec::new();
@@ -429,7 +426,7 @@ mod tests {
         actions: &[ProgramAction],
         working_dir: &Path,
         hardening_opts: &HardeningOptions,
-    ) -> Vec<OptionWithValue<&'static str>> {
+    ) -> Vec<OptionWithValue> {
         super::resolve(opts, actions, actions, working_dir, hardening_opts)
     }
 

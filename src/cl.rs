@@ -165,11 +165,11 @@ pub(crate) enum Action {
         #[command(flatten)]
         hardening_opts: HardeningOptions,
         /// Generate profile data file to be merged with others instead of generating systemd options directly
-        #[arg(short, long, default_value = None)]
+        #[arg(short, long)]
         profile_data_path: Option<PathBuf>,
         /// Log strace output to this file.
         /// Only use for debugging: this will slow down processing, and may generate a huge file.
-        #[arg(short = 'l', long, default_value = None)]
+        #[arg(short = 'l', long)]
         strace_log_path: Option<PathBuf>,
         /// Start the command without these capabilities in its inheritable and ambient sets
         #[arg(long, hide = true, value_delimiter = ',')]
@@ -205,6 +205,9 @@ pub(crate) enum Action {
         instance: ServiceInstance,
         #[command(flatten)]
         hardening_opts: HardeningOptions,
+        /// Write the generated options to this file instead of the standard output
+        #[arg(short, long)]
+        output_path: Option<PathBuf>,
         /// Profile data paths, in service command execution order, each prefixed with '+' if the service manager
         /// runs its command without sandboxing, then with '?' to accept a missing file, if its command may not have run
         #[arg(required = true)]
@@ -226,7 +229,7 @@ pub(crate) enum Action {
     #[group(required = true, multiple = false)]
     GenShellCompletions {
         /// Shell to generate for, leave empty for all
-        #[arg(short = 's', long, default_value = None)]
+        #[arg(short = 's', long)]
         shell: Option<clap_complete::Shell>,
         /// Target directory, leave empty to write to standard output
         dir: Option<PathBuf>,

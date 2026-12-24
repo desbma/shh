@@ -503,6 +503,7 @@ fn main() -> anyhow::Result<()> {
         cl::Action::MergeProfileData {
             instance,
             hardening_opts,
+            output_path,
             paths,
         } => {
             hardening_opts
@@ -573,7 +574,12 @@ fn main() -> anyhow::Result<()> {
             );
 
             // Report
-            systemd::report_options(resolved_opts);
+            if let Some(path) = output_path {
+                fs::write(&path, resolved_opts.iter().join("\n"))
+                    .with_context(|| format!("Failed to write {path:?}"))?;
+            } else {
+                systemd::report_options(resolved_opts);
+            }
 
             // Remove profile data files
             for path in read_paths {
@@ -633,29 +639,31 @@ fn main() -> anyhow::Result<()> {
         }) => {
             let service = systemd::Service::new(&service.name, service.instance.instance)
                 .context("Invalid service name")?;
-            let cursor = systemd::JournalCursor::current()?;
-            // Capture invocation ID before stop, as systemd may clear it for template instances
-            let invocation = service
-                .invocation_id()
-                .context("Failed to get invocation id (is the service running?)")?;
+            anyhow::ensure!(
+                service.is_profiled()?,
+                "The service has no profiling config, or systemd has not loaded it"
+            );
+            // Check for failures before stopping the service
+            let exit_result = service
+                .property("Result")
+                .context("Failed to get service result")?;
+            anyhow::ensure!(
+                exit_result == "success",
+                "The service failed while profiled with result {exit_result:?}, see its error output"
+            );
             service
                 .action("stop", true)
                 .context("Failed to stop service")?;
+            let resolved_opts = service.read_options().context(
+                "Failed to get generated options, see the error output of the service if it was started since start-profile",
+            )?;
             service
                 .remove_profile_fragment()
                 .context("Failed to remove systemd unit profiling fragment")?;
-            let resolved_opts = service.profiling_result_retry(&cursor, &invocation)?;
-            log::info!(
-                "Resolved systemd options:\n{}",
-                resolved_opts
-                    .iter()
-                    .map(|o| format!("{o}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
+            log::info!("Resolved systemd options:\n{resolved_opts}");
             if apply && !resolved_opts.is_empty() {
                 let fragment_path = service
-                    .add_hardening_fragment(resolved_opts)
+                    .add_hardening_fragment(&resolved_opts)
                     .context("Failed to write systemd unit hardening fragment")?;
                 if edit {
                     edit_file(&fragment_path).with_context(|| {

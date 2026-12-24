@@ -98,7 +98,7 @@ fn merge_similar_paths(
 }
 
 /// Collect the values of the path lists with a given mount
-fn mount_paths(opts: &[OptionWithValue<&'static str>], mount: PathMount) -> HashSet<PathBuf> {
+fn mount_paths(opts: &[OptionWithValue], mount: PathMount) -> HashSet<PathBuf> {
     opts.iter()
         .filter_map(|o| match &o.value {
             OptionValue::List(list) if list.paths == Some(mount) => Some(&list.values),
@@ -111,7 +111,7 @@ fn mount_paths(opts: &[OptionWithValue<&'static str>], mount: PathMount) -> Hash
 
 /// Merge similar paths in the lists with a given mount, never into a forbidden path
 fn merge_mount_paths(
-    opts: &mut [OptionWithValue<&'static str>],
+    opts: &mut [OptionWithValue],
     mount: PathMount,
     threshold: NonZeroUsize,
     forbidden: &HashSet<PathBuf>,
@@ -140,7 +140,7 @@ fn merge_mount_paths(
 
 /// Merge similar paths in the path lists of resolved options
 pub(crate) fn merge_option_paths(
-    opts: &mut [OptionWithValue<&'static str>],
+    opts: &mut [OptionWithValue],
     actions: &[ProgramAction],
     threshold: NonZeroUsize,
 ) {

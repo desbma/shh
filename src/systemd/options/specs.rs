@@ -705,7 +705,7 @@ impl OptionUpdater for ReadOnlyPaths {
         }
     }
 
-    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
+    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue> {
         match effect {
             OptionValueEffect::ReadOnlyMount(MountedSubtree {
                 base, exceptions, ..
@@ -902,7 +902,7 @@ impl OptionUpdater for InaccessiblePaths {
         Some(OptionValueEffect::EmptyMount(empty_paths))
     }
 
-    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
+    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue> {
         match effect {
             OptionValueEffect::EmptyMount(EmptyPathDescription {
                 base,
@@ -1025,7 +1025,7 @@ impl OptionUpdater for NoExecPaths {
         }
     }
 
-    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
+    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue> {
         match effect {
             OptionValueEffect::NoExecMount(MountedSubtree {
                 base, exceptions, ..
@@ -1227,7 +1227,7 @@ impl OptionUpdater for SocketBindDeny {
         ))
     }
 
-    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
+    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue> {
         let OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(na)) = effect else {
             unreachable!()
         };
@@ -1336,7 +1336,7 @@ impl OptionUpdater for IpAddressDeny {
         ))
     }
 
-    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue<&'static str>> {
+    fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue> {
         let OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(na)) = effect else {
             unreachable!()
         };
@@ -1698,7 +1698,7 @@ fn seccomp_effect(ctx: &OptionContext<'_>, effect: OptionValueEffect) -> OptionV
 }
 
 /// Get the options replacing the denial of an action by a path option
-fn path_option_denial_options(denied: &DeniableAction) -> Vec<OptionWithValue<&'static str>> {
+fn path_option_denial_options(denied: &DeniableAction) -> Vec<OptionWithValue> {
     match denied {
         // Denied by the replacement options as well
         DeniableAction::ExecGrantingPrivileges

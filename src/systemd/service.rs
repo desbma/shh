@@ -5,13 +5,9 @@ use std::{
     fs::{self, File},
     io::{self, BufRead as _, BufWriter, Write},
     iter,
-    num::ParseIntError,
     ops::RangeInclusive,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    str::FromStr,
-    thread::sleep,
-    time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
@@ -22,18 +18,16 @@ use strum::VariantArray as _;
 use super::InstanceKind;
 use crate::{
     cl::{HardeningOptions, OPTIONAL_PATH_PREFIX, TracerCapability, UNSANDBOXED_PATH_PREFIX},
-    systemd::{
-        JournalCursor,
-        config::{self, UnitConfig},
-        journal::ProfilingLogError,
-        options::OptionWithValue,
-    },
+    systemd::config::{self, UnitConfig},
 };
 
 const PROFILING_FRAGMENT_NAME: &str = "profile";
 const HARDENING_FRAGMENT_NAME: &str = "harden";
+/// Profile data directory prefix
+const PROFILE_DATA_DIR_PREFIX: &str = concat!(env!("CARGO_BIN_NAME"), "-profile-data_");
 /// Syscall category and syscalls profiling adds to those of a service
-const PROFILING_SYSCALLS: &str = "@debug capget capset flock pipe2 prctl signalfd4 waitid";
+const PROFILING_SYSCALLS: &str =
+    "@debug capget capset flock pipe2 prctl signalfd4 unlink unlinkat waitid";
 /// Command line prefix running the command without sandboxing
 /// See <https://www.freedesktop.org/software/systemd/man/255/systemd.service.html#Command%20lines>
 const UNSANDBOXED_PREFIX: char = '+';
@@ -67,29 +61,6 @@ impl TryFrom<f64> for ExposureLevel {
 impl fmt::Display for ExposureLevel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:.1}", f64::from(self.0) / 10.0)
-    }
-}
-
-/// Systemd unique instance invocation identifier
-pub(crate) struct InvocationId(u128);
-
-impl FromStr for InvocationId {
-    type Err = ParseIntError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(Self(u128::from_str_radix(s, 16)?))
-    }
-}
-
-impl fmt::Display for InvocationId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:032x}", self.0)
-    }
-}
-
-impl InvocationId {
-    pub(crate) fn from_env() -> Option<Self> {
-        env::var("INVOCATION_ID").ok()?.parse::<Self>().ok()
     }
 }
 
@@ -219,12 +190,14 @@ impl Service {
         // Profile data dir
         // %t maps to /run for system instances or $XDG_RUNTIME_DIR (usually /run/user/[UID]) for user instances
         // %I separates profile data by the unescaped template instance name
-        let mut rng = rand::rng();
-        let profile_data_dir = format!(
-            "{}-profile-data_{:08x}_%I",
-            env!("CARGO_BIN_NAME"),
-            rng.random::<u32>()
-        );
+        let id = rand::rng().random::<u32>();
+        let profile_data_dir = format!("{PROFILE_DATA_DIR_PREFIX}{id:08x}_%I");
+        let options_dir = self.options_dir();
+        let mut options_path = options_dir.join("%n");
+        if matches!(self.instance, InstanceKind::System) {
+            // The service may mount over /run
+            options_path = Path::new("/proc/1/root").join(options_path.strip_prefix("/")?);
+        }
 
         let shh_bin = env::current_exe()?
             .to_str()
@@ -246,6 +219,7 @@ impl Service {
             &format!("{shh_bin} run {shh_common_args}{launcher_arg}"),
             &format!("{shh_bin} merge-profile-data {shh_common_args}"),
             &profile_data_dir,
+            &options_path,
             forking,
             move_cmd.as_deref(),
         )?;
@@ -314,7 +288,6 @@ impl Service {
             }
         }
         writeln!(fragment, "KillMode=control-group")?;
-        writeln!(fragment, "StandardOutput=journal")?;
 
         writeln!(fragment, "RuntimeDirectory={profile_data_dir}")?;
 
@@ -329,8 +302,7 @@ impl Service {
         }
 
         // Write it last, as a fragment left by a failure blocks the next profiling
-        #[expect(clippy::unwrap_used)] // fragment_path guarantees by construction we have a parent
-        fs::create_dir_all(fragment_path.parent().unwrap())?;
+        fs::create_dir_all(options_dir)?;
         fs::write(&fragment_path, fragment)?;
         log::info!("Config fragment written in {fragment_path:?}");
         Ok(())
@@ -340,6 +312,7 @@ impl Service {
         let fragment_path = self.fragment_path(PROFILING_FRAGMENT_NAME, false);
         fs::remove_file(&fragment_path)?;
         log::info!("{fragment_path:?} removed");
+        fs::remove_dir_all(self.options_dir())?;
         // let mut parent_dir = fragment_path;
         // while let Some(parent_dir) = parent_dir.parent() {
         //     if fs::remove_dir(parent_dir).is_err() {
@@ -370,20 +343,14 @@ impl Service {
         Ok(true)
     }
 
-    pub(crate) fn add_hardening_fragment(
-        &self,
-        opts: Vec<OptionWithValue<String>>,
-    ) -> anyhow::Result<PathBuf> {
+    pub(crate) fn add_hardening_fragment(&self, opts: &str) -> anyhow::Result<PathBuf> {
         let fragment_path = self.fragment_path(HARDENING_FRAGMENT_NAME, true);
         #[expect(clippy::unwrap_used)]
         fs::create_dir_all(fragment_path.parent().unwrap())?;
 
         let mut fragment_file = BufWriter::new(File::create(&fragment_path)?);
         Self::write_fragment_header(&mut fragment_file)?;
-        writeln!(fragment_file, "[Service]")?;
-        for opt in opts {
-            writeln!(fragment_file, "{opt}")?;
-        }
+        writeln!(fragment_file, "[Service]\n{opts}")?;
 
         log::info!("Config fragment written in {fragment_path:?}");
         Ok(fragment_path)
@@ -401,12 +368,16 @@ impl Service {
         )
     }
 
-    pub(crate) fn reload_unit_config(&self) -> anyhow::Result<()> {
+    fn systemctl(&self) -> Command {
         let mut cmd = Command::new("systemctl");
         if matches!(self.instance, InstanceKind::User) {
             cmd.arg("--user");
         }
-        let status = cmd.arg("daemon-reload").status()?;
+        cmd
+    }
+
+    pub(crate) fn reload_unit_config(&self) -> anyhow::Result<()> {
+        let status = self.systemctl().arg("daemon-reload").status()?;
         anyhow::ensure!(status.success(), "systemctl failed: {status}");
         Ok(())
     }
@@ -414,12 +385,10 @@ impl Service {
     pub(crate) fn reset_failed(&self) -> anyhow::Result<()> {
         let unit_name = self.unit_name();
         log::info!("reset-failed {unit_name}");
-        let mut cmd = Command::new("systemctl");
-        cmd.arg("reset-failed");
-        if matches!(self.instance, InstanceKind::User) {
-            cmd.arg("--user");
-        }
-        let output = cmd.arg(&unit_name).output()?;
+        let output = self
+            .systemctl()
+            .args(["reset-failed", &unit_name])
+            .output()?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stderr = stderr.trim_end();
         anyhow::ensure!(
@@ -441,60 +410,33 @@ impl Service {
     pub(crate) fn action(&self, verb: &str, block: bool) -> anyhow::Result<()> {
         let unit_name = self.unit_name();
         log::info!("{verb} {unit_name}");
-        let mut cmd = vec![verb];
-        if matches!(self.instance, InstanceKind::User) {
-            cmd.push("--user");
-        }
+        let mut cmd = self.systemctl();
         if !block {
-            cmd.push("--no-block");
+            cmd.arg("--no-block");
         }
-        cmd.push(&unit_name);
-        let status = Command::new("systemctl").args(cmd).status()?;
+        let status = cmd.args([verb, &unit_name]).status()?;
         anyhow::ensure!(status.success(), "systemctl failed: {status}");
         Ok(())
     }
 
-    pub(crate) fn profiling_result_retry(
-        &self,
-        cursor: &JournalCursor,
-        invocation: &InvocationId,
-    ) -> anyhow::Result<Vec<OptionWithValue<String>>> {
-        // DefaultTimeoutStopSec is typically 90s and services can dynamically extend it
-        // See https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#TimeoutStopSec=
-        const PROFILING_RESULT_TIMEOUT: Duration = Duration::from_secs(90);
-        const PROFILING_RESULT_USLEEP: Duration = Duration::from_millis(300);
-        const PROFILING_RESULT_WARN_DELAY: Duration = Duration::from_secs(3);
+    /// Get the generated options directory
+    fn options_dir(&self) -> PathBuf {
+        self.fragment_path(PROFILING_FRAGMENT_NAME, false)
+            .with_extension("options")
+    }
 
-        // For user units or under load, sometimes journalctl does not have the logs yet, so retry with a delay
-        let time_start = Instant::now();
-        let mut slow_result_warned = false;
-        loop {
-            match cursor.profiling_result(self, invocation) {
-                Ok(opts) => return Ok(opts),
-                Err(err) => match err {
-                    ProfilingLogError::Incomplete { .. } => {
-                        let now = Instant::now();
-                        let waited = now.saturating_duration_since(time_start);
-                        if waited > PROFILING_RESULT_TIMEOUT {
-                            return Err(err).context("Timeout waiting for profiling result");
-                        } else if !slow_result_warned && (waited > PROFILING_RESULT_WARN_DELAY) {
-                            log::warn!(
-                                "Profiling result is not available after {}s ({}), this can be caused by slow service shutdown. Will retry and wait up to {}s",
-                                PROFILING_RESULT_WARN_DELAY.as_secs(),
-                                err,
-                                PROFILING_RESULT_TIMEOUT.as_secs()
-                            );
-                            slow_result_warned = true;
-                        }
-                    }
-                    ProfilingLogError::Other(_) => {
-                        return Err(err)
-                            .context("Failed to parse profiling result from journalctl output");
-                    }
-                },
-            }
-            sleep(PROFILING_RESULT_USLEEP);
-        }
+    pub(crate) fn is_profiled(&self) -> anyhow::Result<bool> {
+        let fragment_path = self.fragment_path(PROFILING_FRAGMENT_NAME, false);
+        Ok(self
+            .dropin_paths()?
+            .iter()
+            .any(|path| fragment_path == Path::new(path)))
+    }
+
+    /// Read the generated options
+    pub(crate) fn read_options(&self) -> anyhow::Result<String> {
+        let path = self.options_dir().join(self.property("Id")?);
+        fs::read_to_string(&path).with_context(|| format!("Failed to read {path:?}"))
     }
 
     fn fragment_path(&self, name: &str, persistent: bool) -> PathBuf {
@@ -546,13 +488,16 @@ impl Service {
         .collect()
     }
 
+    fn dropin_paths(&self) -> anyhow::Result<Vec<String>> {
+        let paths = self.property("DropInPaths")?;
+        shlex::split(&paths)
+            .ok_or_else(|| anyhow::anyhow!("Unable to split drop-in paths {paths:?}"))
+    }
+
     fn read_config(&self) -> anyhow::Result<UnitConfig> {
         // Note: we could use 'systemctl show -p xxx' but its output is different from config
         // files, and we would need to interpret it anyway
         let fragment_path = self.property("FragmentPath")?;
-        let dropin_paths = self.property("DropInPaths")?;
-        let dropin_paths = shlex::split(&dropin_paths)
-            .ok_or_else(|| anyhow::anyhow!("Unable to split drop-in paths {dropin_paths:?}"))?;
         let mut config = UnitConfig::default();
         let fragment = fs::read(&fragment_path)
             .with_context(|| format!("Failed to read {fragment_path:?}"))?;
@@ -560,7 +505,7 @@ impl Service {
             .add_file(&fragment)
             .with_context(|| format!("Failed to parse {fragment_path:?}"))?;
         // Like systemd, an error stops parsing a drop-in, but keeps the unit
-        for path in dropin_paths {
+        for path in self.dropin_paths()? {
             let dropin = fs::read(&path).with_context(|| format!("Failed to read {path:?}"))?;
             if let Err(err) = config.add_file(&dropin) {
                 log::warn!("Ignoring the rest of {path:?}: {err:#}");
@@ -569,32 +514,19 @@ impl Service {
         Ok(config)
     }
 
-    fn property(&self, prop: &str) -> anyhow::Result<String> {
-        let unit_name = self.unit_name();
-        let mut cmd = vec!["show", "-p", prop];
-        if matches!(self.instance, InstanceKind::User) {
-            cmd.push("--user");
-        }
-        cmd.push(&unit_name);
-        let output = Command::new("systemctl").args(cmd).output()?;
+    pub(crate) fn property(&self, prop: &str) -> anyhow::Result<String> {
+        let output = self
+            .systemctl()
+            .args(["show", "-P", prop, &self.unit_name()])
+            .output()?;
         anyhow::ensure!(
             output.status.success(),
             "systemctl failed: {}",
             output.status
         );
-        let value = String::from_utf8_lossy(&output.stdout)
-            .split_once('=')
-            .ok_or_else(|| anyhow::anyhow!("Unexpected systemctl show output"))?
-            .1
-            .trim_ascii_end()
-            .to_owned();
-        Ok(value)
-    }
-
-    pub(crate) fn invocation_id(&self) -> anyhow::Result<InvocationId> {
-        self.property("InvocationID")?
-            .parse()
-            .context("Failed to parse invocation id")
+        let value = String::from_utf8_lossy(&output.stdout);
+        anyhow::ensure!(value.ends_with('\n'), "Unexpected systemctl show output");
+        Ok(value.trim_ascii_end().to_owned())
     }
 }
 
@@ -606,6 +538,7 @@ fn profiling_exec_lines(
     run_cmd: &str,
     merge_cmd: &str,
     profile_data_dir: &str,
+    options_path: &Path,
     forking: bool,
     move_cmd: Option<&str>,
 ) -> anyhow::Result<Vec<String>> {
@@ -634,6 +567,12 @@ fn profiling_exec_lines(
         let unsandboxed_directive = directive != "ExecStart" && permissions_start_only;
         if !cmds.is_empty() {
             lines.push(format!("{directive}="));
+        }
+        if directive == "ExecStartPre" {
+            // Remove the previous run's generated options
+            lines.push(format!(
+                "{directive}={UNSANDBOXED_PREFIX}/usr/bin/env rm -f {options_path:?}"
+            ));
         }
         if let Some(move_cmd) = move_cmd
             && directive == "ExecStartPost"
@@ -672,9 +611,14 @@ fn profiling_exec_lines(
     }
 
     // Add invocation that merges previous profiles
+    let merged_path = format!("%t/{profile_data_dir}/options");
     lines.push(format!(
-        "ExecStopPost={merge_cmd} {paths}",
+        "ExecStopPost={merge_cmd} -o {merged_path} {paths}",
         paths = profile_data_paths.join(" ")
+    ));
+    // Nothing to move for an instance started before its unit was profiled
+    lines.push(format!(
+        "ExecStopPost=-{UNSANDBOXED_PREFIX}/usr/bin/env mv {merged_path} {options_path:?}"
     ));
     Ok(lines)
 }
@@ -727,11 +671,20 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(
-                profiling_exec_lines(&config, "RUN", "MERGE", "DIR", forking, move_cmd)
-                    .unwrap()
-                    .join("\n"),
+                profiling_exec_lines(
+                    &config,
+                    "RUN",
+                    "MERGE",
+                    "DIR",
+                    Path::new("/OUT/%n"),
+                    forking,
+                    move_cmd
+                )
+                .unwrap()
+                .join("\n"),
                 format!(
                     "ExecStartPre=\n\
+                     ExecStartPre=+/usr/bin/env rm -f \"/OUT/%n\"\n\
                      ExecStartPre=RUN -p %t/DIR/001 -- /bin/b\n\
                      ExecStart=\n\
                      ExecStart=RUN -p %t/DIR/002 --argv0{forking_arg} -- /bin/c label y\n\
@@ -746,8 +699,9 @@ mod tests {
                      ExecStop=+RUN -p %t/DIR/007 -- /bin/h\n\
                      ExecStopPost=\n\
                      ExecStopPost=-RUN -p %t/DIR/008 -- /bin/i\n\
-                     ExecStopPost=MERGE {marker}%t/DIR/001 %t/DIR/002 +%t/DIR/003 {marker}%t/DIR/004 \
-                     {marker}?%t/DIR/005 {marker}?%t/DIR/006 +?%t/DIR/007 {marker}?%t/DIR/008"
+                     ExecStopPost=MERGE -o %t/DIR/options {marker}%t/DIR/001 %t/DIR/002 +%t/DIR/003 {marker}%t/DIR/004 \
+                     {marker}?%t/DIR/005 {marker}?%t/DIR/006 +?%t/DIR/007 {marker}?%t/DIR/008\n\
+                     ExecStopPost=-+/usr/bin/env mv %t/DIR/options \"/OUT/%n\""
                 )
             );
         }

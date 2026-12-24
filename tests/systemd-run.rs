@@ -283,11 +283,11 @@ with open(sys.argv[1], 'w', buffering=1) as log:
 
     /// Parse the systemd options suggested by `shh`, from an output holding nothing else
     fn suggested_options(stdout: &[u8]) -> Vec<String> {
-        const START_MARKER: &str = "-------- Start of suggested service options ";
-        const END_MARKER: &str = "-------- End of suggested service options ";
+        const START_MARKER: &str = "-------- Start of suggested service options --------";
+        const END_MARKER: &str = "-------- End of suggested service options --------";
         let mut lines = str::from_utf8(stdout).unwrap().lines();
-        assert!(lines.next().unwrap().starts_with(START_MARKER));
-        assert!(lines.next_back().unwrap().starts_with(END_MARKER));
+        assert_eq!(lines.next(), Some(START_MARKER));
+        assert_eq!(lines.next_back(), Some(END_MARKER));
         lines.map(str::to_owned).collect()
     }
 
@@ -1207,6 +1207,61 @@ with open(sys.argv[1], 'w', buffering=1) as log:
             .unwrap();
         assert!(!suggested_options(&output.stdout).is_empty());
         assert!(!fs::exists(&profile).unwrap());
+    }
+
+    #[test]
+    fn merge_profile_data_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let shh = |args: &[&str]| {
+            let mut cmd = Command::new(shh_bin());
+            cmd.current_dir(&dir).args(args);
+            cmd
+        };
+        shh(&["run", "-p", "profile", "--", "true"])
+            .assert()
+            .success();
+        fs::copy(dir.path().join("profile"), dir.path().join("profile_copy")).unwrap();
+        let output = shh(&["merge-profile-data", "--", "profile_copy"]).unwrap();
+        // A failed write keeps the profile
+        shh(&["merge-profile-data", "-o", ".", "--", "profile"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Failed to write"));
+        shh(&["merge-profile-data", "-o", "options", "--", "profile"])
+            .assert()
+            .success()
+            .stdout("");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("options"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            suggested_options(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn profile_user_service() {
+        let name = "shh-user-service-test";
+        let unit_path = format!("/etc/systemd/user/{name}.service");
+        let systemctl = |args: &[&str]| {
+            user_manager_command("systemctl").args(args).unwrap();
+        };
+        let shh_service = |action: &str| {
+            user_manager_command("systemd-run")
+                .args(["-P", "-G", "--wait", "--", &shh_bin(), "service", action])
+                .args([name, "-i", "user", "--no-restart"])
+                .unwrap();
+        };
+        fs::write(&unit_path, "[Service]\nType=oneshot\nExecStart=/bin/true\n").unwrap();
+        systemctl(&["daemon-reload"]);
+        shh_service("start-profile");
+        systemctl(&["daemon-reload"]);
+        // Returns once the command has exited
+        systemctl(&["start", name]);
+        shh_service("finish-profile");
+        fs::remove_file(&unit_path).unwrap();
+        systemctl(&["daemon-reload"]);
     }
 
     #[test]
