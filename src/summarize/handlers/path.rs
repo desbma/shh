@@ -63,7 +63,7 @@ impl PathHandler {
         }
     }
 
-    /// Build a handler for a directory descriptor first argument and a path second argument
+    /// Build a handler for a directory descriptor and a path as first two arguments
     pub(crate) const fn at(follow: FollowSymlink, action: fn(PathBuf) -> ProgramAction) -> Self {
         Self {
             relfd: Some(0),
@@ -268,7 +268,7 @@ pub(crate) struct MountHandler {
 }
 
 impl MountHandler {
-    /// Push the actions the syscall takes on the existing paths the values of its data may name
+    /// Push the actions of the syscall on the existing paths its data values may name
     fn handle_data(
         &self,
         sc: &Syscall,

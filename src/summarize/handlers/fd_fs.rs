@@ -30,7 +30,7 @@ impl SyscallHandler for StatFdHandler {
     }
 }
 
-/// Handler for syscalls changing the attributes of the file of a descriptor
+/// Handler for syscalls changing the attributes of a descriptor's file
 pub(crate) struct FdSetAttributesHandler {
     pub fd: usize,
 }
@@ -63,7 +63,7 @@ impl SyscallHandler for IoctlHandler {
         actions: &mut Vec<ProgramAction>,
         state: &mut ProgramState,
     ) -> Result<(), HandlerError> {
-        /// Requests getting a namespace of the process of a pidfd
+        /// Requests getting a namespace of a pidfd's process
         const PIDFD_NAMESPACE_REQUESTS: [&str; 10] = [
             "PIDFD_GET_CGROUP_NAMESPACE",
             "PIDFD_GET_IPC_NAMESPACE",
@@ -76,7 +76,7 @@ impl SyscallHandler for IoctlHandler {
             "PIDFD_GET_USER_NAMESPACE",
             "PIDFD_GET_UTS_NAMESPACE",
         ];
-        /// Requests changing the attributes of the file of the descriptor
+        /// Requests changing the attributes of the descriptor's file
         const SET_ATTRIBUTES_REQUESTS: [&str; 7] = [
             "FS_IOC32_SETFLAGS",
             "FS_IOC32_SETVERSION",
@@ -151,7 +151,7 @@ impl SyscallHandler for IoctlHandler {
             actions.push(ProgramAction::SetAttributes(path));
         }
         // Requests only a pseudo-terminal multiplexer accepts: the multiplexer, and the slave named after the returned
-        // index in the directory of the multiplexer or in its `pts` entry, share a mount with their directory
+        // index in the multiplexer's directory or its `pts` entry, share a mount with their directory
         if request.is_any_flag_set(&["TIOCGPTN", "TIOCGPTPEER"])
             && let Some(path) = fd_path(self.fd.extract(sc)?)
             && let Some(dir) = path.parent().map(Path::to_path_buf)

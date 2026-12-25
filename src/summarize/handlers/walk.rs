@@ -65,8 +65,8 @@ pub(super) fn traverse_path(
     traverse_path_within(in_path, &walk, Some((caller, state)), follow_last, actions);
 }
 
-/// Resolve the path within the bounds of a walk, as passed to a syscall by a traced `caller` if a process did,
-/// following its final symlink only if `follow_last`, and record the actions of the walk
+/// Resolve the path within the bounds of a walk, as passed to a syscall by a traced `caller` if any, following its
+/// final symlink only if `follow_last`, and record the actions of the walk
 pub(crate) fn traverse_path_within(
     in_path: &mut PathBuf,
     walk: &PathWalk<'_>,

@@ -42,8 +42,8 @@ pub(crate) enum SockaddrArg {
 }
 
 impl ExtractArg for SockaddrArg {
-    /// The socket addresses, whether the call may carry messages from addresses not among them, and the
-    /// descriptors passed in `SCM_RIGHTS` control messages
+    /// The socket addresses, whether the call may carry messages from other addresses, and the descriptors
+    /// passed in `SCM_RIGHTS` control messages
     type Output<'a> = (Vec<&'a Expression>, bool, Vec<&'a Expression>);
 
     fn extract<'a>(&self, sc: &'a Syscall) -> Result<Self::Output<'a>, HandlerError> {
@@ -187,7 +187,7 @@ fn msg_parts(msghdr: &Expression) -> Result<(&Expression, Vec<&Expression>), Han
     Ok((name, fds))
 }
 
-/// Handle a socket address of a network syscall, and return whether the trace decodes it
+/// Record the actions of a network syscall on a socket address, and return whether the trace decodes the address
 fn handle_sockaddr(
     sc: &Syscall,
     fd: &Expression,
@@ -221,7 +221,7 @@ fn handle_sockaddr(
     if af_str == "AF_UNIX"
         // A peer address returned by other calls is not looked up
         && matches!(sc.name.as_str(), "bind" | "connect" | "sendto" | "sendmsg" | "sendmmsg")
-        // Extract path for socket address structure if it's a non abstract one
+        // Extract the path of a non-abstract socket address
         && let Some(Expression::Buffer(BufferExpression {
             value: b,
             type_: BufferType::Unknown,

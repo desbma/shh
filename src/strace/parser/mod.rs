@@ -102,7 +102,7 @@ enum ParsedLine {
     SyscallStart(SyscallStart),
 }
 
-/// A syscall started that did not yet return
+/// A syscall that has not returned yet
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(test, derive(serde::Serialize))]
 pub(crate) struct SyscallStart {
@@ -113,7 +113,7 @@ pub(crate) struct SyscallStart {
 }
 
 impl SyscallStart {
-    /// Merge syscall start and end to build a complete syscall invocation description
+    /// Merge a syscall start and end into a complete syscall
     pub(crate) fn end(self, end: SyscallEnd) -> Syscall {
         Syscall {
             pid: end.pid,
@@ -195,8 +195,7 @@ impl Iterator for LogParser {
                     log::warn!("Ignored line: {line:?}");
                 }
                 Err(e) => {
-                    // Unfortunately, some versions of strace output inconsistent line format,
-                    // so we have to ignore some parsing errors
+                    // Some strace versions output inconsistent line formats, so we have to ignore some parsing errors
                     // log::error!("Failed to parse line: {line:?}");
                     // return Some(Err(e));
                     log::warn!("Failed to parse line ({e}): {line:?}");

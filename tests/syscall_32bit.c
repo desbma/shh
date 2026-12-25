@@ -1,4 +1,4 @@
-/* Make a syscall of a given kind on a path, both given as arguments, through the 32-bit x86 ABI */
+/* Make a syscall of a kind on a path, both given as arguments, through the 32-bit x86 ABI */
 
 #define _GNU_SOURCE
 #include <err.h>

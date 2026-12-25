@@ -40,7 +40,7 @@ const API_VFS_PATHS: [&str; 3] = ["/dev", "/proc", "/sys"];
 // Syscall groups generated at build time
 include!(concat!(env!("OUT_DIR"), "/systemd_syscall_groups.rs"));
 
-/// Callbacks to dynamically update an option to make it compatible with the profiled commands
+/// Callbacks making an option compatible with the profiled commands
 pub(crate) trait OptionUpdater: fmt::Debug {
     /// Widen a single effect into one compatible with an action, or return `None` if impossible
     fn effect(
@@ -66,7 +66,7 @@ pub(crate) trait OptionUpdater: fmt::Debug {
     fn dynamic_option_names(&self) -> &[&str];
 }
 
-/// Systemd option with its possibles values, and their effect
+/// Systemd option with its possible values, and their effect
 #[derive(Debug)]
 pub(crate) struct OptionDescription {
     pub name: &'static str,
@@ -182,7 +182,7 @@ pub(crate) enum ListMode {
 /// Systemd option value
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub(crate) enum OptionValue {
-    Boolean(bool), // In most case we only model the 'true' value, because false is no-op and the default
+    Boolean(bool), // In most cases we only model the 'true' value, because false is no-op and the default
     List(Box<ListOptionValue>),
     String(String), // enum-like, or free string
 }
@@ -261,7 +261,7 @@ impl OptionEffect {
 #[derive(Debug, Clone)]
 pub(crate) struct MountedSubtree {
     pub base: PathBuf,
-    /// Skipped subtrees with a mount of their own over the base
+    /// Skipped subtrees mounted over the base
     pub exceptions: Vec<PathBuf>,
     /// Skipped subtrees left on the base mount
     pub unmounted_exceptions: Vec<PathBuf>,
@@ -977,7 +977,7 @@ impl OptionContext<'_> {
         self.mount_path_walk(path).pop().unwrap()
     }
 
-    /// List the paths the resolution of an absolute path an option mounts goes through, ending with the resolved path
+    /// List the paths walked to resolve an absolute path an option mounts, ending with the resolved path
     #[expect(clippy::unwrap_used)] // the walk stays below its root
     fn mount_path_walk(&self, path: &str) -> Vec<PathBuf> {
         let mut resolved = self.root.join(path.trim_start_matches('/'));

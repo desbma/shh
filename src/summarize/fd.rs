@@ -145,7 +145,7 @@ impl ProcessFdTracker {
         }
     }
 
-    /// Register a child process, and wether or it shares its parent fds
+    /// Register a child process, and whether it shares its parent's fds
     pub(crate) fn add_child_proc(
         &mut self,
         parent_pid: pid_t,
@@ -156,7 +156,7 @@ impl ProcessFdTracker {
             .add_child_proc(parent_pid, child_pid, share_fd_table);
     }
 
-    /// Ensure a process has its own private fd table
+    /// Ensure a process has a private fd table
     pub(crate) fn split_fd_table(&mut self, pid: pid_t) {
         self.tables.split(pid);
     }
@@ -196,7 +196,7 @@ mod tests {
         },
     };
 
-    // Helper to create a clone/clone3 syscall
+    // Build a clone/clone3 syscall
     fn make_clone(parent_pid: pid_t, child_pid: pid_t, clone_files: bool) -> Syscall {
         let flags = if clone_files {
             binary_or_flags(&["CLONE_FILES", "SIGCHLD"])
@@ -215,14 +215,14 @@ mod tests {
         sc
     }
 
-    // Helper to create a fork/vfork syscall
+    // Build a fork/vfork syscall
     fn make_fork(parent_pid: pid_t, child_pid: pid_t) -> Syscall {
         let mut sc = make_syscall("vfork", vec![], i64::from(child_pid));
         sc.pid = parent_pid;
         sc
     }
 
-    // Helper to create an unshare(CLONE_FILES) syscall
+    // Build an unshare(CLONE_FILES) syscall
     fn make_unshare_files(pid: pid_t) -> Syscall {
         let mut sc = make_syscall("unshare", vec![named_symbol("CLONE_FILES")], 0);
         sc.pid = pid;

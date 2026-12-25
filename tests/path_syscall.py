@@ -1,4 +1,4 @@
-"""Make a syscall of a given kind on a path, both given as arguments."""
+"""Make a syscall of a kind on a path, both given as arguments."""
 
 import ctypes
 import errno

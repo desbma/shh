@@ -11,7 +11,7 @@ use clap::Parser;
 
 use crate::systemd;
 
-/// Prefix of a profile data path whose command the service manager runs without sandboxing
+/// Prefix of an unsandboxed command's profile data path
 pub(crate) const UNSANDBOXED_PATH_PREFIX: &str = "+";
 /// Prefix of a profile data path whose command may not have run, after `UNSANDBOXED_PATH_PREFIX`
 pub(crate) const OPTIONAL_PATH_PREFIX: &str = "?";
@@ -29,15 +29,15 @@ pub(crate) struct Args {
 #[strum(serialize_all = "snake_case")]
 #[expect(clippy::arbitrary_source_item_ordering)]
 pub(crate) enum HardeningMode {
-    /// Try to generate hardening options that are more likely be portable across different systems for this service.
-    /// WARNING: This is a best effort attempt, and NOT a guarantee. The only way to ensure the options will
-    /// work is to run profiling on the same exact system.
+    /// Try to generate hardening options that are more likely to be portable across systems.
+    /// WARNING: This is a best effort attempt, NOT a guarantee. The only way to ensure the options will
+    /// work is to profile on the same exact system.
     Generic,
-    /// Only generate hardening options if they have a negligible risk of breaking things
+    /// Only generate hardening options with a negligible risk of breaking things
     #[default]
     Standard,
-    /// Will harden further and prevent circumventing restrictions of some options, but may increase the risk of
-    /// breaking services. It is highly recommended to manually review the generated options.
+    /// Harden further and prevent circumventing restrictions of some options, with a higher risk of breaking
+    /// services. Manual review of the generated options is highly recommended.
     Aggressive,
 }
 
@@ -101,7 +101,7 @@ pub(crate) struct HardeningOptions {
 }
 
 impl HardeningOptions {
-    /// Build the standard options options
+    /// Build the standard options
     #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn standard() -> Self {
         Self {
@@ -113,7 +113,7 @@ impl HardeningOptions {
         }
     }
 
-    /// Build the most strict options
+    /// Build the strictest options
     pub(crate) fn strict() -> Self {
         Self {
             mode: HardeningMode::Aggressive,

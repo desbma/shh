@@ -2146,7 +2146,7 @@ else:
 
     #[test]
     fn systemd_run_process_madvise() {
-        // Advise the kernel on the use of the memory of a non-dumpable child, requiring CAP_SYS_NICE, and access to the
+        // Advise the kernel on how a non-dumpable child uses its memory, requiring CAP_SYS_NICE, and access to the
         // child through CAP_SYS_PTRACE or CAP_PERFMON in a service of the test user, which lacks CAP_SYS_ADMIN
         let script = r#"
 import ctypes, mmap, os
@@ -3260,7 +3260,7 @@ else:
 
     #[test]
     fn systemd_run_list_usr_mkdir() {
-        // List /usr, which then gets no mount of its own, and make a directory below /var/lib, which gives
+        // List /usr, which then gets no separate mount, and make a directory below /var/lib, which gives
         // ProtectSystem=full
         let dir = tempfile::tempdir_in("/var/lib").unwrap();
         profile_and_run(&path_syscall_cmd("list-usr-mkdir", dir.path()), false);

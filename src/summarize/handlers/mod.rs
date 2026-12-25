@@ -69,9 +69,9 @@ pub(crate) enum HandlerError {
     },
 }
 
-/// Trait for handling a syscall and producing summary actions
+/// Trait summarizing a syscall into actions
 pub(crate) trait SyscallHandler: Send + Sync {
-    /// Handle a syscall and append resulting actions
+    /// Append the actions of a syscall, and update the program state
     fn handle(
         &self,
         sc: &Syscall,
@@ -80,7 +80,7 @@ pub(crate) trait SyscallHandler: Send + Sync {
     ) -> Result<(), HandlerError>;
 }
 
-/// Trait for extracting a syscall argument from an index
+/// Trait extracting a syscall argument by index
 trait ExtractArg {
     type Output<'a>;
 
@@ -168,7 +168,7 @@ pub(crate) mod tests {
         },
     };
 
-    // Helper to create a basic Syscall
+    // Build a basic Syscall
     pub(crate) fn make_syscall(name: &str, args: Vec<Expression>, ret_val: i64) -> Syscall {
         Syscall {
             pid: 1000,
@@ -189,7 +189,7 @@ pub(crate) mod tests {
         sc
     }
 
-    // Helper to create a buffer expression
+    // Build a buffer expression
     pub(crate) fn buf_expr(content: &[u8]) -> Expression {
         Expression::Buffer(BufferExpression {
             value: content.to_vec(),
@@ -198,7 +198,7 @@ pub(crate) mod tests {
         })
     }
 
-    // Helper to create an integer expression from a literal
+    // Build an integer expression from a literal
     pub(crate) fn int_literal(val: i64) -> Expression {
         Expression::Integer(IntegerExpression {
             value: IntegerExpressionValue::Literal(val),
@@ -206,7 +206,7 @@ pub(crate) mod tests {
         })
     }
 
-    // Helper to create a macro integer expression
+    // Build a macro integer expression
     pub(crate) fn macro_expr(name: &str, args: Vec<Expression>) -> Expression {
         Expression::Integer(IntegerExpression {
             value: IntegerExpressionValue::Macro {
@@ -217,7 +217,7 @@ pub(crate) mod tests {
         })
     }
 
-    // Helper to create a descriptor expression with the target of its procfs link as metadata
+    // Build a descriptor expression with the target of its procfs link as metadata
     pub(crate) fn fd_expr(fd: i64, target: impl AsRef<OsStr>) -> Expression {
         Expression::Integer(IntegerExpression {
             value: IntegerExpressionValue::Literal(fd),
@@ -227,7 +227,7 @@ pub(crate) mod tests {
         })
     }
 
-    // Helper to create a descriptor expression with the details strace decodes as metadata, like those of a socket
+    // Build a descriptor expression with the details strace decodes as metadata, like those of a socket
     pub(crate) fn decoded_fd_expr(fd: i64, details: &str) -> Expression {
         Expression::Integer(IntegerExpression {
             value: IntegerExpressionValue::Literal(fd),
@@ -235,7 +235,7 @@ pub(crate) mod tests {
         })
     }
 
-    // Helper to create an `AT_FDCWD` expression with the working directory as metadata
+    // Build an `AT_FDCWD` expression with the working directory as metadata
     pub(crate) fn at_fdcwd_expr(cwd: impl AsRef<OsStr>) -> Expression {
         Expression::Integer(IntegerExpression {
             value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(
@@ -245,7 +245,7 @@ pub(crate) mod tests {
         })
     }
 
-    // Helper to create a named symbol integer expression
+    // Build a named symbol integer expression
     pub(crate) fn named_symbol(name: &str) -> Expression {
         Expression::Integer(IntegerExpression {
             value: IntegerExpressionValue::NamedSymbol(NamedSymbol::Unambiguous(name.to_owned())),
@@ -276,7 +276,7 @@ pub(crate) mod tests {
         )
     }
 
-    // Helper to create a BinaryOr flag expression
+    // Build a BinaryOr flag expression
     pub(crate) fn binary_or_flags(flags: &[&str]) -> Expression {
         Expression::Integer(IntegerExpression {
             value: IntegerExpressionValue::BinaryOr(
@@ -291,7 +291,7 @@ pub(crate) mod tests {
         })
     }
 
-    // Helper to create an AF_INET bind syscall for a given pid, fd, and port
+    // Build an AF_INET bind syscall for a pid, fd, and port
     pub(crate) fn make_bind_inet(pid: pid_t, fd: i64, port: i64) -> Syscall {
         let mut sc = make_syscall(
             "bind",
@@ -316,7 +316,7 @@ pub(crate) mod tests {
         sc
     }
 
-    // Helper to create the action of a make_bind_inet call on a socket of a given type
+    // Build the action of a make_bind_inet call on a socket of a given type
     pub(crate) fn bind_inet_action(socket_type: SocketType, port: u16) -> ProgramAction {
         ProgramAction::NetworkActivity(
             NetworkActivity {
@@ -330,7 +330,7 @@ pub(crate) mod tests {
         )
     }
 
-    // Helper to create a socket syscall for a given pid, returning ret_fd
+    // Build a socket syscall for a pid, returning ret_fd
     pub(crate) fn make_socket_inet(pid: pid_t, sock_type: &str, ret_fd: i64) -> Syscall {
         let mut sc = make_syscall(
             "socket",

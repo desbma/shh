@@ -12,7 +12,7 @@ use std::{
 
 use const_gen::{CompileConst as _, const_declaration};
 
-/// Ignored classes it would make no sense to backlist
+/// Syscall classes it makes no sense to deny
 const IGNORED_CLASSES: [&str; 3] = ["default", "known", "system-service"];
 
 fn is_syscall_line(l: &str) -> bool {
@@ -82,7 +82,7 @@ fn main() {
             continue;
         }
 
-        // Get syscalls names
+        // Get syscall names
         lines = Box::new(lines.skip_while(|l| !is_syscall_line(l)));
         let mut group_syscalls = HashSet::new();
         for line in lines.by_ref() {

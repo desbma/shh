@@ -138,7 +138,7 @@ impl SyscallHandler for PivotRootHandler {
         if let Some(new_root) = &new_root {
             actions.push(ProgramAction::PivotRoot(new_root.to_owned()));
         }
-        // Both paths resolve from the directories of before the call
+        // Both paths resolve from the directories set before the call
         self.put_old.handle(sc, actions, state)?;
         if let Some(new_root) = new_root {
             let mut dirs = state.dirs.get_mut(sc.pid);
@@ -582,7 +582,7 @@ fn known_cap(name: &str) -> Option<capctl::Cap> {
     name.parse().ok()
 }
 
-/// Get the capabilities a member of the data argument of a `capset` call names
+/// Get the capabilities named in a member of a `capset` call's data argument
 fn capability_set_caps(set: &Expression) -> Result<capctl::CapSet, HandlerError> {
     let parts = match integer_arg(set)? {
         IntegerExpressionValue::BinaryOr(parts) => parts.as_slice(),
@@ -683,7 +683,7 @@ mod tests {
         },
     };
 
-    /// Process ID above the kernel's `PID_MAX_LIMIT`, of no process
+    /// Process ID no process has, above the kernel's `PID_MAX_LIMIT`
     const NO_SUCH_PID: i64 = 4_194_305;
 
     /// Flags of a `clone3` call creating a thread
@@ -1081,7 +1081,7 @@ x86_Thread_features_locked:
         }
     }
 
-    /// Build a member of the data argument of a `capset` call, naming capabilities and holding unnamed bits
+    /// Build a member of a `capset` call's data argument, with named capabilities and unnamed bits
     fn capability_set(names: &[&str], unnamed: Option<i64>) -> Expression {
         let mut parts: Vec<_> = names
             .iter()

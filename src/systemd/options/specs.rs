@@ -62,7 +62,7 @@ include!(concat!(env!("OUT_DIR"), "/address_families.rs"));
 
 /// Static registry of option specifications with their enable conditions
 ///
-/// Each specification is a type of its own, named after the systemd option it builds. Options resolve in this order,
+/// Each specification is a separate type, named after the systemd option it builds. Options resolve in this order,
 /// the host paths one requires constraining those after it
 pub(crate) static OPTION_SPECS: &[&dyn OptionSpec] = &[
     &ProtectSystem,
@@ -103,7 +103,7 @@ pub(crate) trait OptionSpec: Sync {
         true
     }
 
-    /// Returns true if systemd enforces this option on the control group of the service
+    /// Returns true if systemd enforces this option on the service's control group
     fn enforced_on_cgroup(&self) -> bool {
         false
     }
@@ -124,7 +124,7 @@ impl OptionSpec for ProtectSystem {
 
     fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
         let yes_paths = PROTECT_SYSTEM_PATHS.map(|p| ctx.mount_path(p));
-        // A path below another one gets no mount of its own
+        // A path below another one gets no separate mount
         let mut protect_system_yes_nowrite: Vec<_> = drop_descendant_paths(&yes_paths)
             .into_iter()
             .map(|p| OptionValueEffect::ReadOnlyMount(MountedSubtree::base(p)))
@@ -272,8 +272,7 @@ impl OptionSpec for PrivateTmp {
                     .collect(),
             ))
         };
-        // `true` binds one host directory for every command of the service run with sandboxing, the others keeping
-        // the host's
+        // `true` binds one host directory for every sandboxed command of the service, the others keeping the host's
         let mut possible_values = vec![OptionValueDescription {
             value: OptionValue::Boolean(true),
             desc: effect(!ctx.unsandboxed_commands),
@@ -755,8 +754,8 @@ impl InaccessiblePaths {
             OptionValueEffect::HiddenMount(MountedSubtree {
                 base, exceptions, ..
             }) => {
-                // This will be reached only when first transforming an initial InaccessiblePaths option (HiddenMount) into
-                // less restrictive EmptyMount + exceptions
+                // Only reached when first transforming an initial InaccessiblePaths option (HiddenMount) into a less
+                // restrictive EmptyMount + exceptions
                 assert!(exceptions.is_empty());
                 // systemd 257 and 262 fail to start a unit whose TemporaryFileSystem path holds ':' or '\'
                 if base.to_string_lossy().contains([':', '\\']) {
@@ -911,7 +910,7 @@ impl OptionUpdater for InaccessiblePaths {
                 exceptions_rw,
                 ..
             }) => {
-                // TemporayFileSystem nullifies ReadOnlyPaths, so we must apply read only restrictions here too
+                // TemporaryFileSystem nullifies ReadOnlyPaths, so we must apply read only restrictions here too
                 let mut new_opts = Vec::with_capacity(3);
                 new_opts.push(OptionWithValue {
                     name: "TemporaryFileSystem",
@@ -1440,7 +1439,7 @@ impl OptionSpec for CapabilityBoundingSet {
             ),
             // CAP_NET_ADMIN: too complex?
             // CAP_NET_BIND_SERVICE would be too complex/unreliable to handle:
-            // - for IPv4 sockets, either PROT_SOCK or net.ipv4.ip_unprivileged_port_start sysctl control the provileged port threshold
+            // - for IPv4 sockets, either PROT_SOCK or net.ipv4.ip_unprivileged_port_start sysctl control the privileged port threshold
             // - for other socket families, rules are different
             // CAP_NET_BROADCAST: unused
             (
@@ -1458,7 +1457,7 @@ impl OptionSpec for CapabilityBoundingSet {
                     )),
                     OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(
                         NetworkDenial {
-                            // AF_NETLINK sockets use SOCK_RAW, but does not require CAP_NET_RAW
+                            // AF_NETLINK sockets use SOCK_RAW, but do not require CAP_NET_RAW
                             af: SetSpecifier::AllExcept(vec![SocketFamily::Other(
                                 "AF_NETLINK".into(),
                             )]),

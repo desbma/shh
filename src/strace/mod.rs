@@ -1,4 +1,4 @@
-//! Strace related code
+//! Strace invocation and output parsing
 
 mod parser;
 mod run;

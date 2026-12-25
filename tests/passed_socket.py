@@ -1,4 +1,4 @@
-"""Use sockets a parent process passes to its child, or takes from it, in a given case."""
+"""Use sockets a parent process passes to its child, or takes from it, in the case given as argument."""
 
 import ctypes
 import os

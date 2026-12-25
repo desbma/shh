@@ -19,11 +19,11 @@ pub(crate) const REFUSED_SYSCALL_ERRNO: &str = "EPERM";
 pub(crate) enum ProgramAction {
     /// Register for a signal on console keyboard requests
     AcceptKeyboardSignal,
-    /// Access an entry of an object of a network namespace in a pseudo file system
+    /// Access a network namespace object's entry in a pseudo file system
     AccessNetworkNamespaceEntry,
-    /// Advise the kernel on the use of the memory of a process outside the caller's thread group
+    /// Advise the kernel on how a process outside the caller's thread group uses its memory
     AdviseOnOtherProcessMemory,
-    /// Bind a Unix socket to a path, the creation of its entry aside
+    /// Bind a Unix socket to a path, excluding the creation of its entry
     BindUnixSocket(PathBuf),
     /// Start of a service command, before its actions
     CommandStart,
@@ -49,7 +49,7 @@ pub(crate) enum ProgramAction {
     InspectUntracedProcess,
     /// Join a user namespace, or a namespace of unknown type
     JoinUserNamespace,
-    /// Send signal to other process ("other" being defined as requiring `CAP_KILL`)
+    /// Send a signal requiring `CAP_KILL` to another process
     KillOther,
     /// Lock memory mapping
     LockMemoryMapping,
@@ -120,7 +120,7 @@ pub(crate) struct NetworkActivity {
     pub kind: NetworkActivityKind,
     /// Local port a bind names
     pub local_port: Option<LocalPort>,
-    // Note: this account for source and destination addresses
+    // Source or destination address
     pub address: ActivityAddress,
 }
 
@@ -153,7 +153,7 @@ pub(crate) enum NetworkActivityKind {
 }
 
 impl NetworkActivityKind {
-    /// All kinds that are linked with one or more addresses
+    /// All kinds with at least one address
     pub(crate) const ADDRESSED: [Self; 4] = [
         NetworkActivityKind::Bind,
         NetworkActivityKind::Connect,

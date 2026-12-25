@@ -1,4 +1,4 @@
-//! Strace invocation code
+//! Strace invocation
 
 use std::{
     collections::HashSet,

@@ -12,7 +12,7 @@ use nix::libc::pid_t;
 #[derive(Debug, Default)]
 #[cfg_attr(test, derive(Eq, PartialEq))]
 pub(crate) struct SharedByPid<T> {
-    /// Value of the processes not registered
+    /// Value of unregistered processes
     initial: RefCell<T>,
     /// Value of each registered process
     pids: HashMap<pid_t, Rc<RefCell<T>>>,

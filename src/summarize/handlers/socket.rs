@@ -411,7 +411,7 @@ mod tests {
         assert!(actions.is_empty());
     }
 
-    // Helper to create an IPv6 stream socket in state for a given fd
+    // Register an IPv6 stream socket in state for an fd
     fn setup_ipv6_socket(state: &mut ProgramState, fd: RawFd) {
         state.proc_fd.add_sock_info(
             1000,
@@ -425,7 +425,7 @@ mod tests {
         );
     }
 
-    // Helper to create a setsockopt syscall
+    // Build a setsockopt syscall
     fn make_setsockopt(fd: i64, level: &str, optname: &str, optval: i64) -> Syscall {
         make_syscall(
             "setsockopt",
@@ -530,7 +530,7 @@ mod tests {
         assert!(actions.is_empty());
     }
 
-    // Helper to create an AF_INET6 socket syscall
+    // Build an AF_INET6 socket syscall
     fn make_socket_inet6(pid: pid_t, sock_type: &str, ret_fd: i64) -> Syscall {
         let mut sc = make_syscall(
             "socket",
@@ -544,7 +544,7 @@ mod tests {
         sc
     }
 
-    // Helper to create an AF_INET6 socket address
+    // Build an AF_INET6 socket address
     fn inet6_sockaddr(port: i64, addr: &str) -> Expression {
         Expression::Struct(HashMap::from([
             ("sa_family".to_owned(), named_symbol("AF_INET6")),
@@ -563,14 +563,14 @@ mod tests {
         ]))
     }
 
-    // Helper to create an AF_INET6 bind syscall with an IPv6 address
+    // Build an AF_INET6 bind syscall with an IPv6 address
     fn make_bind_inet6(pid: pid_t, fd: i64, port: i64, addr: &str) -> Syscall {
         let mut sc = make_syscall("bind", vec![int_literal(fd), inet6_sockaddr(port, addr)], 0);
         sc.pid = pid;
         sc
     }
 
-    // Helper to create an AF_INET6 connect syscall with an IPv6 address
+    // Build an AF_INET6 connect syscall with an IPv6 address
     fn make_connect_inet6(pid: pid_t, fd: i64, addr: &str) -> Syscall {
         let mut sc = make_syscall(
             "connect",
@@ -581,7 +581,7 @@ mod tests {
         sc
     }
 
-    // Helper to summarize calls opening a socket first, returning the actions following its creation
+    // Summarize calls opening a socket first, returning the actions following its creation
     fn summarize_after_socket_creation(
         calls: impl IntoIterator<Item = Syscall>,
         bindv6only_default: bool,
@@ -777,7 +777,7 @@ mod tests {
         );
     }
 
-    // Helper to create an AF_INET6 sendto syscall
+    // Build an AF_INET6 sendto syscall
     fn make_sendto_inet6(pid: pid_t, fd: i64, addr: &str) -> Syscall {
         let mut sc = make_syscall(
             "sendto",

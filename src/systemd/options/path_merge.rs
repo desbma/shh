@@ -78,11 +78,11 @@ fn merge_similar_paths(
         // Bail out if:
         // not progressing anymore (paths don't have children)
         if !advancing
-        // previous candidate count were lower, and new one is above threshold
+        // previous candidate count was lower, and new one is above threshold
         || ((new_candidates.len() > threshold.get())
             && (candidates.len() < new_candidates.len())
             && (candidates != initial_candidates))
-        // not less path than initial input
+        // not fewer paths than initial input
         || (new_candidates.len() >= paths.len())
         {
             break;
@@ -150,8 +150,7 @@ pub(crate) fn merge_option_paths(
     // then read-only paths, never between a writable path and its closest merged writable ancestor.
     // No merge result may separate paths that need the same mount.
     // Other paths are never merged into a path `ProtectSystem=` or `ProtectHome=` can put a read-only entry on.
-    // Note: this can still simplify paths to a point where that negates another option of the same mount kind, for
-    // example:
+    // Note: a merge can still negate another option of the same mount kind, for example:
     // TemporaryFileSystem=/dev:ro
     // BindReadOnlyPaths=/dev
     let split_paths: HashSet<PathBuf> = actions

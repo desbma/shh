@@ -175,7 +175,7 @@ mod tests {
         )
     }
 
-    /// Generic function to check hardening workflow for a service
+    /// Check the hardening workflow of a service
     fn harden_service<F>(service_name: &str, checker: F, shh_opts_sets: &[Vec<&str>])
     where
         F: Fn(),

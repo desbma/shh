@@ -112,7 +112,7 @@ impl HeldItem {
 struct HeldItems {
     /// Items of the processes whose creation is awaited, in trace order
     items: Vec<HeldItem>,
-    /// Whether the process of the first handled item was made known
+    /// Whether the process of the first handled item was registered
     started: bool,
 }
 
@@ -141,7 +141,7 @@ impl HeldItems {
                     return Ok(());
                 };
                 log::trace!("{syscall:?}");
-                // The paths of a call resolve from the root of before the call
+                // The paths of a call resolve from the root set before the call
                 let root = state.dirs.get(syscall.pid).root.clone();
                 let first_new = actions.len();
                 handler
@@ -220,7 +220,7 @@ fn strip_procfs_path<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
 /// Get the directory listing kernel objects a program may create, for a path at or below one of its entries, in the
 /// pseudo file systems below a root, or the host's for a path outside the root
 fn kernel_object_dir(path: &Path, root: &Path) -> Option<PathBuf> {
-    /// Directories listing the sysctls of a network namespace or its network interfaces, relative to a root
+    /// Directories listing the sysctls or network interfaces of a network namespace, relative to a root
     const NET_DIRS: [&str; 2] = ["proc/sys/net", "sys/class/net"];
     [root, Path::new("/")].into_iter().find_map(|root| {
         let path = path.strip_prefix(root).ok()?;
@@ -246,10 +246,10 @@ fn kernel_object_dir(path: &Path, root: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Tell whether a path is strictly below a directory of the objects of a network namespace, in the pseudo file systems
-/// below a root or the host's
+/// Tell whether a path is strictly below a directory of network namespace objects, in the pseudo file systems below a
+/// root or the host's
 fn is_network_namespace_entry(path: &Path, root: &Path) -> bool {
-    /// Paths strictly below the directories of the objects of a network namespace, relative to a root
+    /// Paths strictly below the directories of network namespace objects, relative to a root
     #[expect(clippy::unwrap_used)]
     static ENTRY_REGEX_BYTES: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
         regex::bytes::Regex::new(concat!(
@@ -265,15 +265,14 @@ fn is_network_namespace_entry(path: &Path, root: &Path) -> bool {
     })
 }
 
-/// Returns the set of syscall names that have handlers
+/// Get the names of the syscalls that have a handler
 pub(crate) fn handled_syscall_names() -> HashSet<&'static str> {
     SYSCALL_MAP.keys().copied().collect()
 }
 
 /// Tell whether a call is summarized into actions
 fn should_handle(sc: &Syscall) -> bool {
-    // Strace `--successful-only` argument can make us miss interesting stuff,
-    // so identify syscalls to retain with our own logic
+    // Strace's `--successful-only` argument would drop failed calls that matter, so select the calls to retain here
     sc.ret_val
         .as_ref()
         .is_none_or(|rv| rv.value().is_some_and(|v| v != -1))

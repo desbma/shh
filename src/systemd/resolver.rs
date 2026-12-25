@@ -216,8 +216,8 @@ fn resolve_list(
     Some(options)
 }
 
-/// Find the options compatible with the actions of all commands, those sparing the commands run without sandboxing
-/// checked against the actions of the others, and for keeping their exceptions mounted against those of every command
+/// Find the options compatible with the actions of all commands; those sparing unsandboxed commands are checked against
+/// the actions of the sandboxed ones, and against those of every command for keeping their exceptions mounted
 pub(crate) fn resolve(
     opts: &Vec<OptionDescription>,
     actions: &[ProgramAction],
@@ -390,7 +390,7 @@ mod tests {
         })
     }
 
-    /// Build options for a unit holding unsandboxed commands, within a root holding the usual entries
+    /// Build options for a unit with unsandboxed commands, within a root with the usual entries
     fn test_options_unsandboxed(
         sd_version: &SystemdVersion,
         instance_kind: &systemd::InstanceKind,
@@ -1157,7 +1157,7 @@ mod tests {
                 vec![ProgramAction::Write("/var/config/service.conf".into())],
                 Some("ProtectSystem=true"),
             ),
-            // /bin resolves below /usr, and gets no mount of its own
+            // /bin resolves below /usr, and gets no separate mount
             (
                 "ProtectSystem",
                 vec![

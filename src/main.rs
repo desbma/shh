@@ -110,7 +110,7 @@ fn stop_after_command(st: &strace::Strace) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Handle the signals received while a command is profiled, until reading them fails
+/// Relay signals to the profiled command or stop its profiling, until reading them fails
 fn handle_signals(
     signals: &signalfd::SignalFd,
     parent: unistd::Pid,
@@ -175,8 +175,8 @@ fn send_command_status(st: &strace::Strace, mut writer: io::PipeWriter) -> anyho
         .context("Failed to write to pipe")
 }
 
-/// Find the directory of the control group of a service from the content of `/proc/PID/cgroup` for a control command
-/// started after its main process
+/// Find a service's control group directory from the `/proc/PID/cgroup` content of a control command started after its
+/// main process
 fn service_cgroup_dir(membership: &str) -> Option<PathBuf> {
     membership
         .lines()
@@ -185,7 +185,7 @@ fn service_cgroup_dir(membership: &str) -> Option<PathBuf> {
         .map(|path| Path::new("/sys/fs/cgroup").join(path))
 }
 
-/// Move the profiling processes in the control group directory of a service to a sub-control-group
+/// Move the profiling processes from a service's control group directory to a sub-control-group
 fn move_profiling_processes(dir: &Path) -> anyhow::Result<()> {
     let sub_dir = dir.join("shh-profile");
     fs::create_dir(&sub_dir)
@@ -220,7 +220,7 @@ fn process_privileges() -> anyhow::Result<systemd::ProcessPrivileges> {
     })
 }
 
-/// Find the first executed file that may grant privileges which the tracer of a system instance profile voids
+/// Find the first executed file that may grant privileges, if tracing it in a system instance voids them
 fn exec_losing_privileges<'a>(
     actions: &'a [summarize::ProgramAction],
     instance_kind: &systemd::InstanceKind,
@@ -540,7 +540,7 @@ fn main() -> anyhow::Result<()> {
             // Load and merge profile data
             let mut read_paths = Vec::new();
             let mut actions: Vec<summarize::ProgramAction> = Vec::new();
-            // Actions of the commands the service manager runs with sandboxing
+            // Actions of the sandboxed commands
             let mut sandboxed_actions = Vec::new();
             for cl::ProfileDataPath {
                 path,

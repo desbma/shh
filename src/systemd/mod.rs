@@ -1,4 +1,4 @@
-//! Systemd code
+//! Systemd option generation and service management
 
 mod config;
 mod options;
