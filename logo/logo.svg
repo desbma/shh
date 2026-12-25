@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="890" height="283" viewBox="0 0 890 283">
+  <rect x="-500" y="-500" width="2000" height="1500" fill="#15191c"/>
+  <g fill="#777f89">
+    <g transform="translate(178 37)">
+      <path fill="#503831" d="M0 32L49 14V75H0ZM121 84H170V123L121 145Z"/>
+      <path d="M0 32L32 0H170L138 37H0Z M0 44L170 80 143 116 0 80Z M0 160L32 123H170L138 160Z"/>
+      <path fill="#ea5a58" d="M0 44L170 80 167.333 84 0 47.333ZM32 123H170L166.667 127H28ZM32 0H170L166.667 4H28Z"/>
+      <g id="h" transform="translate(182)">
+        <path d="M0 18L18 0H49V160H0ZM121 0H170V142L152 160H121Z"/>
+        <path fill="#ea5a58" d="M18 0H49V2.667H15.333ZM121 0H170V2.667H121Z"/>
+        <path d="M49 59H121V101H49Z"/>
+        <path fill="#503831" opacity=".6" d="M0 54H49V59H0ZM121 54H170V59H121ZM49 96H121V101H49Z"/>
+        <path fill="#ea5a58" d="M0 59H170V61.667H0Z"/>
+      </g>
+      <use href="#h" x="182"/>
+    </g>
+    <text fill="#f3f1ed" x="445" text-anchor="middle" y="243" font-size="22" letter-spacing="9.7667" font-family="URW Gothic">SYSTEMD HARDENING HELPER</text>
+  </g>
+</svg>

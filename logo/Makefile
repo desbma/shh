@@ -1,21 +1,18 @@
 .PHONY: all
-all: github_banner_dark.png github_preview_dark.png
+all: github_banner_dark.png github_banner_light.png github_preview_dark.png github_preview_light.png
 
-github_banner_dark.png.tmp: dark_left.png.tmp dark_right.png.tmp
-	gm convert -extent 1536x1000 -draw "image Over 700,-48,836,1024 dark_right.png.tmp" -shave 0x256 -resize 890x dark_left.png.tmp $@
+# Rasterization requires URW Gothic Book
+github_preview_%.png.tmp: canvas := --zoom 2 --page-width 1280 --page-height 640 --left=-250 --top 37
 
-github_preview_dark.png.tmp: dark_left.png.tmp dark_right.png.tmp
-	gm convert -extent 1536x1000 -draw "image Over 700,-48,836,1024 dark_right.png.tmp" -shave 160x196 -resize 1280x dark_left.png.tmp $@
+github_%_dark.png.tmp: logo.svg Makefile
+	rsvg-convert $(canvas) -o $@ $<
 
-dark_left.png.tmp: dark.png
-	gm convert $< -crop 700x1024+0+0 $@
-
-dark_right.png.tmp: dark.png
-	gm convert $< -crop 836x1024+700+0 $@
+github_%_light.png.tmp: logo.svg Makefile
+	echo 'rect { fill: #faf8f1; } text { fill: #242424; }' | rsvg-convert --stylesheet /dev/stdin $(canvas) -o $@ $<
 
 %.png: %.png.tmp
 	oxipng -omax -a -Z -s --out $@ $<
 
 .PHONY: clean
 clean:
-	rm -f github_banner* *.tmp
+	rm -f github_banner* github_preview* *.tmp

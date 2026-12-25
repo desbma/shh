@@ -1,4 +1,8 @@
-![SHH (Systemd Hardening Helper)](./logo/github_banner_dark.png)
+<!-- rumdl-disable MD033 MD041 -->
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="./logo/github_banner_light.png">
+  <img src="./logo/github_banner_dark.png" alt="SHH (Systemd Hardening Helper)">
+</picture>
 
 [![CI status](https://github.com/desbma/shh/actions/workflows/ci.yml/badge.svg)](https://github.com/desbma/shh/actions)
 [![crates.io version](https://img.shields.io/crates/v/systemd-hardening-helper)](https://crates.io/crates/systemd-hardening-helper)
