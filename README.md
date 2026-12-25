@@ -14,8 +14,17 @@ SHH can generate an optimal set of hardening options for each of your services, 
 
 ## Documentation
 
-- High level introduction: [Systemd hardening made easy with SHH](https://www.synacktiv.com/publications/systemd-hardening-made-easy-with-shh)
-- [FAQ](FAQ.md)
+- High-level profiling flow:
+
+  <a href="docs/profiling-flow-light.svg">
+    <picture>
+      <source media="(prefers-color-scheme: light)" srcset="docs/profiling-flow-light.svg">
+      <img src="docs/profiling-flow-dark.svg" alt="Unit profiling workflow">
+    </picture>
+  </a>
+
+- High-level introduction: [Systemd hardening made easy with SHH](https://www.synacktiv.com/publications/systemd-hardening-made-easy-with-shh)
+- [FAQ](docs/FAQ.md)
 - [Changelog](CHANGELOG.md)
 - [Currently supported systemd options](systemd_options.md)
 

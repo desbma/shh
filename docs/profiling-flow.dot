@@ -1,0 +1,60 @@
+digraph profiling {
+    graph [bgcolor="transparent", layout=neato, inputscale=72, splines=line, pad=0.2,
+           fontname="DejaVu Sans,sans-serif", fontsize=14,
+           style="rounded,filled", color="#777777", fillcolor="#f4f4f4"]
+    node [shape=box, style="rounded,filled", fontname="DejaVu Sans,sans-serif",
+          color="#454545", fillcolor="#dcecff", width=1.85, height=0.39]
+    edge [fontname="DejaVu Sans,sans-serif", color="#333333", arrowsize=0.8]
+
+    // The program stays in place while the unit configuration changes
+    {
+        node [shape=plain, style=""]
+        before [pos="110,310!", label=<<B>Before</B>>]
+        during [pos="375,310!", label=<<B>Profiling</B>>]
+        after [pos="640,310!", label=<<B>After</B>>]
+    }
+    // Invisible corners keep the three unit frames aligned
+    subgraph cluster_before {
+        label="systemd unit"
+        original [label="Program", pos="110,232!"]
+        node [shape=point, width=0, height=0, style=invis]
+        a [pos="8,291!"]
+        b [pos="212,140!"]
+    }
+    subgraph cluster_during {
+        label="systemd unit"
+        node [shape=point, width=0, height=0, style=invis]
+        c [pos="273,291!"]
+        d [pos="477,140!"]
+    }
+    subgraph cluster_wrapper {
+        label="shh wrapper"
+        fillcolor="#ece3ff" color="#7945ad" penwidth=1.8
+        traced [label="Program", pos="375,232!"]
+        strace [label="strace", pos="375,172!", width=1.2, fillcolor="#fff1cd"]
+        calls [label="Syscalls to\nthe kernel", shape=plain, style="", fontsize=12, pos="334,202!"]
+        node [shape=point, width=0, height=0, style=invis]
+        e [pos="291,268!"]
+        f [pos="459,149!"]
+    }
+    subgraph cluster_after {
+        label="systemd unit"
+        hardened [label="Program", pos="640,232!"]
+        options [label="Optimal hardening\noptions for this unit", pos="640,176!", fillcolor="#daf3de"]
+        node [shape=point, width=0, height=0, style=invis]
+        g [pos="538,291!"]
+        h [pos="742,140!"]
+    }
+    // Chevrons mark the passage of time between snapshots
+    {
+        node [shape=plain, style="", label="❯", fontsize=30, fontcolor="#888888"]
+        start [pos="242,215!"]
+        finish [pos="508,215!"]
+    }
+
+    // The profile connects tracing to option resolution
+    profile [label="Runtime profile", pos="375,84!", height=0.5, fillcolor="white"]
+    resolution [label="shh\nOption resolution", pos="640,84!",
+                width=2.8333, height=0.61, fillcolor="#ece3ff", color="#7945ad", penwidth=1.8]
+    traced -> strace -> profile -> resolution -> options
+}

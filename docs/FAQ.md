@@ -2,7 +2,18 @@
 
 ## How does `shh` work?
 
-See [here](https://www.synacktiv.com/publications/systemd-hardening-made-easy-with-shh) for a high level introduction.
+SHH profiles a running service and generates hardening options tailored to its observed behavior.
+
+<!-- rumdl-disable MD033 -->
+<a href="profiling-flow-light.svg">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="profiling-flow-light.svg">
+    <img src="profiling-flow-dark.svg" alt="Unit profiling workflow">
+  </picture>
+</a>
+<!-- rumdl-enable MD033 -->
+
+See [this article](https://www.synacktiv.com/publications/systemd-hardening-made-easy-with-shh) for a more detailed introduction.
 
 ## How secure is the hardening produced by SHH?
 
