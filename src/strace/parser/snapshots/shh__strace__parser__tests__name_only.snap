@@ -3,6 +3,6 @@ source: src/strace/parser/mod.rs
 expression: result
 ---
 Parsed(Name(
-  name: "sched_yield",
+  name: "lseek",
   ret_detail: None,
 ))

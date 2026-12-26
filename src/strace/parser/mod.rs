@@ -323,9 +323,10 @@ mod tests {
     fn newfstatat() {
         let _ = simple_logger::SimpleLogger::new().init();
 
+        // Inode number above i64::MAX, as on some overlays
         assert_snapshot!(
             parse_line(
-                "772627      0.000010 newfstatat(AT_FDCWD, \"\\x2f\\x61\\x2f\\x70\\x61\\x74\\x68\", {st_dev=makedev(0xfd, 0x1), st_ino=26427782, st_mode=S_IFDIR|0755, st_nlink=2, st_uid=1000, st_gid=1000, st_blksize=4096, st_blocks=112, st_size=53248, st_atime=1689948680 /* 2023-07-21T16:11:20.028467954+0200 */, st_atime_nsec=28467954, st_mtime=1692975712 /* 2023-08-25T17:01:52.252908565+0200 */, st_mtime_nsec=252908565, st_ctime=1692975712 /* 2023-08-25T17:01:52.252908565+0200 */, st_ctime_nsec=252908565}, 0) = 0",
+                "772627      0.000010 newfstatat(AT_FDCWD, \"\\x2f\\x61\\x2f\\x70\\x61\\x74\\x68\", {st_dev=makedev(0xfd, 0x1), st_ino=18446744073709551615, st_mode=S_IFDIR|0755, st_nlink=2, st_uid=1000, st_gid=1000, st_blksize=4096, st_blocks=112, st_size=53248, st_atime=1689948680 /* 2023-07-21T16:11:20.028467954+0200 */, st_atime_nsec=28467954, st_mtime=1692975712 /* 2023-08-25T17:01:52.252908565+0200 */, st_mtime_nsec=252908565, st_ctime=1692975712 /* 2023-08-25T17:01:52.252908565+0200 */, st_ctime_nsec=252908565}, 0) = 0",
                 &HashSet::from(["newfstatat"]),
             ).unwrap()
         );
@@ -482,9 +483,9 @@ mod tests {
     fn name_only() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        // Complete syscall with unhandled name
+        // Complete syscall with unhandled name, and a return value above i64::MAX
         let result = parse_line(
-            "382944      0.000054 sched_yield() = 0",
+            "5738       0.000035 lseek(6<\\x2f\\x61>, -10485760, SEEK_SET) = 18446744073699065856",
             &HashSet::from(["openat"]),
         )
         .unwrap();

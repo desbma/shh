@@ -980,7 +980,8 @@ fn parse_int_literal_dec(i: &str) -> IResult<&str, i64> {
     dbg_parser_entry!(i);
     map(
         (
-            complete::i64,
+            // Values above i64::MAX (eg. inode numbers of some overlays) keep their bits, as negative i64
+            alt((complete::i64, map(complete::u64, u64::cast_signed))),
             opt(delimited(
                 tag(" /* "),
                 parse_pid,

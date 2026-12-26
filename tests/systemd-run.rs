@@ -15,7 +15,7 @@ mod tests {
             fd::AsRawFd as _,
             unix::{
                 self,
-                fs::{FileTypeExt as _, PermissionsExt as _},
+                fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
                 net::{UnixDatagram, UnixListener, UnixStream},
             },
         },
@@ -3122,6 +3122,26 @@ else:
             cmd.extend(dirs);
             profile_and_run(&cmd, false);
         }
+    }
+
+    #[test]
+    fn systemd_run_stat_large_inode() {
+        // Read the metadata of a file in /home whose inode number exceeds i64::MAX
+        let target = tempfile::tempdir_in("/home").unwrap();
+        // The second lower filesystem supplies the high inode bit
+        let first = tempfile::tempdir_in("/mnt/tmp").unwrap();
+        let second = tempfile::tempdir_in("/run").unwrap();
+        fs::write(second.path().join("file"), "").unwrap();
+        let file = target.path().join("file");
+        let [target, first, second] =
+            [target.path(), first.path(), second.path()].map(|p| p.to_str().unwrap());
+        let options = format!("xino=on,lowerdir={first}:{second}");
+        Command::new("mount")
+            .args(["-t", "overlay", "-o", &options, "overlay", target])
+            .unwrap();
+        assert!(fs::metadata(&file).unwrap().ino() > i64::MAX.cast_unsigned());
+        profile_and_run_requiring(&["stat", file.to_str().unwrap()], "ProtectHome=read-only");
+        Command::new("umount").arg(target).unwrap();
     }
 
     #[test]
