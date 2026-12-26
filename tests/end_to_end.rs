@@ -1037,6 +1037,50 @@ mod tests {
     }
 
     #[test]
+    fn finish_profile_forged_options() {
+        // An option the resolver cannot generate is refused, then every kind of generated option is accepted
+        let service_name = "shh-forged-test";
+        let unit_path = install_unit(
+            service_name,
+            "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n",
+        );
+        let options_path = format!("{}/{service_name}.service", options_dir(service_name));
+        let hardening_fragment_path = format!(
+            "/etc/systemd/system/{}/zz_shh-harden.conf",
+            fragment_dir(service_name)
+        );
+        let forged = "ProtectSystem=strict\rEnvironment=SHH_FORGED=1";
+
+        start_profile(
+            service_name,
+            &["-m", "aggressive", "-w", "-f", "--no-restart"],
+        );
+        daemon_reload();
+        assert_systemctl_succeeds("start", service_name);
+        assert_systemctl_succeeds("stop", service_name);
+        let options = format!("ProtectSystem=strict\n{forged}\n[Unit]");
+        fs::write(&options_path, options).unwrap();
+        Command::new(shh_bin())
+            .args([
+                "service",
+                "finish-profile",
+                service_name,
+                "-a",
+                "--no-restart",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "Unexpected line {forged:?}"
+            )));
+        assert!(!fs::exists(&hardening_fragment_path).unwrap());
+        assert_systemctl_succeeds("start", service_name);
+        finish_profile_without_restart(service_name);
+
+        remove_unit(&unit_path);
+    }
+
+    #[test]
     fn reset_profiled_unit() {
         // Reset by the template name
         let service_name = "shh-reset-test@a";

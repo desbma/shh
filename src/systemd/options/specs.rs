@@ -4,6 +4,8 @@
 
 use std::{
     fs, iter,
+    net::IpAddr,
+    num::NonZeroU16,
     path::{Path, PathBuf},
 };
 
@@ -20,13 +22,14 @@ use crate::{
     systemd::{
         ListOptionValue, OptionDescription,
         options::{
-            DeniableAction, DenySyscalls, EmptyPathDescription, ListMode, MountedSubtree,
-            NetworkDenial, OptionContext, OptionEffect, OptionUpdater, OptionValue,
+            DeniableAction, DenySyscalls, DynamicOption, EmptyPathDescription, ListMode,
+            MountedSubtree, NetworkDenial, OptionContext, OptionEffect, OptionUpdater, OptionValue,
             OptionValueDescription, OptionValueEffect, OptionWithValue, PROTECT_HOME_PATHS,
             PROTECT_SYSTEM_FULL_PATH, PROTECT_SYSTEM_PATHS, PathDescription, PathMount,
             SYSCALL_CLASSES, SetSpecifier, action_path_exception, common_ancestor,
-            creates_entry_holding_exception, deny_actions, option_value_text,
-            path_merge::drop_descendant_paths, protect_read_only_paths,
+            creates_entry_holding_exception, deny_actions, is_optional_path_list,
+            option_value_text, parse_path_list, path_merge::drop_descendant_paths,
+            protect_read_only_paths,
         },
     },
 };
@@ -48,6 +51,9 @@ const BIND_RULE_FAMILIES: [(SocketFamily, &str); 2] =
 /// Socket types of bind rules, with the names of their transport protocols
 const BIND_RULE_PROTOCOLS: [(SocketType, &str); 2] =
     [(SocketType::Stream, "tcp"), (SocketType::Datagram, "udp")];
+
+/// Suffix of a `TemporaryFileSystem=` path mounted read-only
+const READ_ONLY_SUFFIX: &str = ":ro";
 
 //
 // Warning: options values must be ordered from less to most restrictive
@@ -738,8 +744,11 @@ impl OptionUpdater for ReadOnlyPaths {
         }
     }
 
-    fn dynamic_option_names(&self) -> &[&str] {
-        &["PrivateMounts", "ReadOnlyPaths", "ReadWritePaths"]
+    fn dynamic_options(&self) -> &'static [DynamicOption] {
+        &[
+            ("PrivateMounts", |value| value == "true"),
+            ("ReadWritePaths", is_optional_path_list),
+        ]
     }
 }
 
@@ -748,6 +757,13 @@ impl OptionUpdater for ReadOnlyPaths {
 struct InaccessiblePaths;
 
 impl InaccessiblePaths {
+    /// Check whether an empty mount can have this base path
+    fn supports_empty_mount(base: &str) -> bool {
+        // From v252 to v263 at least, systemd drops '\' from a TemporaryFileSystem path, and reads what follows ':' as
+        // mount options, even when `path_entry` escapes them
+        !base.contains([':', '\\'])
+    }
+
     /// Convert a hidden mount into a read-only empty mount, or copy an empty mount
     fn to_empty_mount(effect: &OptionValueEffect) -> Option<EmptyPathDescription> {
         match effect {
@@ -757,11 +773,8 @@ impl InaccessiblePaths {
                 // Only reached when first transforming an initial InaccessiblePaths option (HiddenMount) into a less
                 // restrictive EmptyMount + exceptions
                 assert!(exceptions.is_empty());
-                // systemd 257 and 262 fail to start a unit whose TemporaryFileSystem path holds ':' or '\'
-                if base.to_string_lossy().contains([':', '\\']) {
-                    return None;
-                }
-                Some(EmptyPathDescription::base_ro(base))
+                Self::supports_empty_mount(&base.to_string_lossy())
+                    .then(|| EmptyPathDescription::base_ro(base))
             }
             OptionValueEffect::EmptyMount(empty_paths) => Some(empty_paths.to_owned()),
             _ => None,
@@ -920,7 +933,7 @@ impl OptionUpdater for InaccessiblePaths {
                                 value_if_empty: None,
                                 option_prefix: "",
                                 elem_prefix: "",
-                                elem_suffix: if *base_ro { ":ro" } else { "" },
+                                elem_suffix: if *base_ro { READ_ONLY_SUFFIX } else { "" },
                                 repeat_option: false,
                                 mode: ListMode::BlackList,
                                 paths: Some(if *base_ro { PathMount::ReadOnly } else { PathMount::Writable }),
@@ -949,12 +962,17 @@ impl OptionUpdater for InaccessiblePaths {
         }
     }
 
-    fn dynamic_option_names(&self) -> &[&str] {
+    fn dynamic_options(&self) -> &'static [DynamicOption] {
         &[
-            "PrivateMounts",
-            "TemporaryFileSystem",
-            "BindReadOnlyPaths",
-            "BindPaths",
+            ("PrivateMounts", |value| value == "true"),
+            ("TemporaryFileSystem", |value| {
+                ["", READ_ONLY_SUFFIX].into_iter().any(|suffix| {
+                    parse_path_list(value, "", suffix)
+                        .is_some_and(|paths| paths.iter().all(|p| Self::supports_empty_mount(p)))
+                })
+            }),
+            ("BindReadOnlyPaths", is_optional_path_list),
+            ("BindPaths", is_optional_path_list),
         ]
     }
 }
@@ -1058,8 +1076,11 @@ impl OptionUpdater for NoExecPaths {
         }
     }
 
-    fn dynamic_option_names(&self) -> &[&str] {
-        &["NoExecPaths", "PrivateMounts", "ExecPaths"]
+    fn dynamic_options(&self) -> &'static [DynamicOption] {
+        &[
+            ("PrivateMounts", |value| value == "true"),
+            ("ExecPaths", is_optional_path_list),
+        ]
     }
 }
 
@@ -1262,8 +1283,18 @@ impl OptionUpdater for SocketBindDeny {
         opts
     }
 
-    fn dynamic_option_names(&self) -> &[&str] {
-        &["SocketBindDeny"]
+    fn dynamic_options(&self) -> &'static [DynamicOption] {
+        &[("SocketBindAllow", |value| {
+            value.rsplit_once(':').is_some_and(|(rule, port)| {
+                BIND_RULE_FAMILIES
+                    .into_iter()
+                    .cartesian_product(BIND_RULE_PROTOCOLS)
+                    .any(|((_, af), (_, proto))| format!("{af}:{proto}") == rule)
+                    && port
+                        .parse::<NonZeroU16>()
+                        .is_ok_and(|p| p.to_string() == port)
+            })
+        })]
     }
 }
 
@@ -1363,8 +1394,13 @@ impl OptionUpdater for IpAddressDeny {
         ]
     }
 
-    fn dynamic_option_names(&self) -> &[&str] {
-        &["IPAddressDeny", "IPAddressAllow"]
+    fn dynamic_options(&self) -> &'static [DynamicOption] {
+        &[("IPAddressAllow", |value| {
+            value.split(' ').all(|text| {
+                text.parse::<IpAddr>()
+                    .is_ok_and(|address| !address.is_unspecified() && address.to_string() == text)
+            })
+        })]
     }
 }
 

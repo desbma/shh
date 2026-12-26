@@ -352,6 +352,20 @@ fn main() -> anyhow::Result<()> {
         "Strace version >={MIN_STRACE_VERSION} is required"
     );
 
+    // Describe every option profiling can generate, whatever its arguments
+    let build_all_options = |instance_kind: &systemd::InstanceKind| {
+        systemd::build_options(&systemd::OptionContext {
+            systemd_version: &sd_version,
+            kernel_version: &kernel_version,
+            sysctl_state: &sysctl::State::all(),
+            instance_kind,
+            privileges: &systemd::ProcessPrivileges::ROOT,
+            root: Path::new("/"),
+            hardening_opts: &cl::HardeningOptions::strict(),
+            unsandboxed_commands: false,
+        })
+    };
+
     // Handle CL args
     match args.action {
         cl::Action::Run {
@@ -654,7 +668,7 @@ fn main() -> anyhow::Result<()> {
             service
                 .action("stop", true)
                 .context("Failed to stop service")?;
-            let resolved_opts = service.read_options().context(
+            let resolved_opts = service.read_options(&build_all_options(&service.instance)).context(
                 "Failed to get generated options, see the error output of the service if it was started since start-profile",
             )?;
             service
@@ -702,16 +716,7 @@ fn main() -> anyhow::Result<()> {
         }
         cl::Action::ListSystemdOptions => {
             println!("# Supported systemd options\n");
-            let mut sd_opts = systemd::build_options(&systemd::OptionContext {
-                systemd_version: &sd_version,
-                kernel_version: &kernel_version,
-                sysctl_state: &sysctl::State::all(),
-                instance_kind: &systemd::InstanceKind::System,
-                privileges: &systemd::ProcessPrivileges::ROOT,
-                root: Path::new("/"),
-                hardening_opts: &cl::HardeningOptions::strict(),
-                unsandboxed_commands: false,
-            });
+            let mut sd_opts = build_all_options(&systemd::InstanceKind::System);
             sd_opts.sort_unstable_by_key(|o| o.name);
             {
                 let mut stdout = io::stdout().lock();

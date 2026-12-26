@@ -9,6 +9,7 @@ mod version;
 pub(crate) use self::{
     options::{
         ListOptionValue, OptionContext, OptionDescription, ProcessPrivileges, build_options,
+        first_unrecognized_option_line,
     },
     resolver::resolve,
     service::Service,

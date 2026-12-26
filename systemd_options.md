@@ -109,6 +109,8 @@
 - [`SocketBindDeny`](https://www.freedesktop.org/software/systemd/man/latest/systemd.directives.html#SocketBindDeny=)
 
   - *dynamic blacklisting*
+  - to support this option, other options may be dynamically enabled:
+    - [`SocketBindAllow`](https://www.freedesktop.org/software/systemd/man/latest/systemd.directives.html#SocketBindAllow=)
 
 - [`SystemCallArchitectures`](https://www.freedesktop.org/software/systemd/man/latest/systemd.directives.html#SystemCallArchitectures=)
 

@@ -18,7 +18,11 @@ use strum::VariantArray as _;
 use super::InstanceKind;
 use crate::{
     cl::{HardeningOptions, OPTIONAL_PATH_PREFIX, TracerCapability, UNSANDBOXED_PATH_PREFIX},
-    systemd::config::{self, UnitConfig},
+    systemd::{
+        OptionDescription,
+        config::{self, UnitConfig},
+        first_unrecognized_option_line,
+    },
 };
 
 const PROFILING_FRAGMENT_NAME: &str = "profile";
@@ -433,10 +437,18 @@ impl Service {
             .any(|path| fragment_path == Path::new(path)))
     }
 
-    /// Read the generated options
-    pub(crate) fn read_options(&self) -> anyhow::Result<String> {
+    /// Read the generated options, failing on a line the option descriptions cannot generate
+    pub(crate) fn read_options(
+        &self,
+        descriptions: &[OptionDescription],
+    ) -> anyhow::Result<String> {
         let path = self.options_dir().join(self.property("Id")?);
-        fs::read_to_string(&path).with_context(|| format!("Failed to read {path:?}"))
+        let options =
+            fs::read_to_string(&path).with_context(|| format!("Failed to read {path:?}"))?;
+        if let Some(line) = first_unrecognized_option_line(&options, descriptions) {
+            anyhow::bail!("Unexpected line {line:?} in {path:?}");
+        }
+        Ok(options)
     }
 
     fn fragment_path(&self, name: &str, persistent: bool) -> PathBuf {

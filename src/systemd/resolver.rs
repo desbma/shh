@@ -225,6 +225,12 @@ pub(crate) fn resolve(
     working_dir: &Path,
     hardening_opts: &HardeningOptions,
 ) -> Vec<OptionWithValue> {
+    log::info!(
+        "Enabled support for systemd options: {}",
+        opts.iter().join(", ")
+    );
+    log::debug!("{opts:#?}");
+
     let mut resolved_opts = Vec::new();
     // Host paths the effects of the values resolved so far require
     let mut required_paths = Vec::new();
@@ -301,6 +307,8 @@ mod tests {
         slice,
     };
 
+    use itertools::iproduct;
+
     use super::*;
     use crate::{
         cl::HardeningMode,
@@ -311,6 +319,7 @@ mod tests {
         sysctl,
         systemd::{
             self, KernelVersion, OptionContext, ProcessPrivileges, SystemdVersion, build_options,
+            first_unrecognized_option_line,
         },
     };
 
@@ -420,6 +429,12 @@ mod tests {
         )
     }
 
+    /// Assert that the described options can generate each resolved one
+    fn assert_generated(resolved: &[OptionWithValue], opts: &[OptionDescription]) {
+        let text = resolved.iter().join("\n");
+        assert_eq!(first_unrecognized_option_line(&text, opts), None);
+    }
+
     /// Resolve options for the actions of sandboxed commands
     fn resolve(
         opts: &Vec<OptionDescription>,
@@ -427,7 +442,9 @@ mod tests {
         working_dir: &Path,
         hardening_opts: &HardeningOptions,
     ) -> Vec<OptionWithValue> {
-        super::resolve(opts, actions, actions, working_dir, hardening_opts)
+        let resolved = super::resolve(opts, actions, actions, working_dir, hardening_opts);
+        assert_generated(&resolved, opts);
+        resolved
     }
 
     /// Resolve options, and format them
@@ -450,16 +467,15 @@ mod tests {
         sandboxed_actions: &[ProgramAction],
         hardening_opts: &HardeningOptions,
     ) -> Vec<String> {
-        super::resolve(
+        let resolved = super::resolve(
             opts,
             actions,
             sandboxed_actions,
             Path::new("/"),
             hardening_opts,
-        )
-        .iter()
-        .map(ToString::to_string)
-        .collect()
+        );
+        assert_generated(&resolved, opts);
+        resolved.iter().map(ToString::to_string).collect()
     }
 
     /// Tell whether `CapabilityBoundingSet` drops a capability for program actions on a kernel version
@@ -4164,5 +4180,175 @@ mod tests {
         let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
         assert_eq!(candidates.len(), 1);
         assert!(!candidates[0].to_string().contains("CAP_NET_RAW"));
+    }
+
+    #[test]
+    fn generated_option_lines() {
+        let build = |instance| {
+            build_test_options(
+                262,
+                &instance,
+                &ProcessPrivileges::ROOT,
+                &HardeningOptions::strict(),
+            )
+        };
+        let system_opts = build(systemd::InstanceKind::System);
+        let user_opts = build(systemd::InstanceKind::User);
+        let outcome = |line| {
+            (
+                line,
+                first_unrecognized_option_line(line, &system_opts).is_none(),
+                first_unrecognized_option_line(line, &user_opts).is_none(),
+            )
+        };
+        for line in [
+            "ProtectSystem=strict",
+            "ProtectHome=tmpfs",
+            "PrivateTmp=disconnected",
+            "PrivateMounts=true",
+            "InaccessiblePaths=-/opt -/var",
+            "InaccessiblePaths=-/srv",
+            "ReadWritePaths=-/var/lib/a \"-/var/a b\" \"-/var/c\\:d\" -/var/g%%h",
+            "TemporaryFileSystem=/var:ro",
+            "TemporaryFileSystem=/var /opt",
+            "TemporaryFileSystem=\"/a b:ro\"",
+            "BindPaths=-/var/lib",
+            "RestrictAddressFamilies=none",
+            "RestrictAddressFamilies=AF_INET AF_UNIX",
+            "PrivateNetwork=true",
+            "ReadOnlyPaths=-/",
+            "NoExecPaths=-/",
+            "ExecPaths=-/usr/bin/true -/usr/lib64",
+            "BindReadOnlyPaths=\"-/a b/f\" -/etc/hostname",
+            "SystemCallFilter=~@mount:EPERM @swap:EPERM",
+            "SocketBindDeny=ipv4:tcp",
+            "SocketBindAllow=ipv4:tcp:8080",
+            "IPAddressDeny=any",
+            "IPAddressAllow=127.0.0.1 ::1",
+        ] {
+            assert_eq!(outcome(line), (line, true, true));
+        }
+        // Options only a system instance supports
+        for line in [
+            "CapabilityBoundingSet=~CAP_NET_RAW CAP_SYS_PTRACE",
+            "ProtectProc=ptraceable",
+        ] {
+            assert_eq!(outcome(line), (line, true, false));
+        }
+        for line in [
+            "CapabilityBoundingSet=~CAP_SYS_ADMIN CAP_NET_RAW",
+            "InaccessiblePaths=/srv",
+            "ExecPaths=-/usr/bin/true:/usr/bin/false",
+            "ProtectSystem=strict\n",
+            "ProtectSystem=strict\r\nProtectHome=tmpfs",
+            "ProtectSystem",
+            "[Unit]",
+            "# ProtectSystem=strict",
+            "Environment=SHH_FORGED=1",
+            " ProtectSystem=strict",
+            "ProtectSystem=strict ",
+            "ProtectSystem=no",
+            "ProtectSystem=",
+            "ProtectSystem=strict\rEnvironment=A=1",
+            "ProtectSystem=strict\0Environment=A=1",
+            "ProtectSystem=strict\\",
+            "PrivateMounts=false",
+            "NoNewPrivileges=false",
+            "ReadWritePaths=",
+            "ReadWritePaths=/etc",
+            "ReadWritePaths=+/etc",
+            "ReadWritePaths=-etc",
+            "ReadWritePaths=-/a\tb",
+            "ReadWritePaths=\"-/a \rX=1\"",
+            "ReadWritePaths=-/a  -/b",
+            "ReadWritePaths=-/a %h",
+            "ReadWritePaths=-/a%h",
+            "ReadWritePaths=\"-/a\"",
+            "ReadWritePaths=\"-/a b",
+            "ReadWritePaths=-/a \\",
+            "BindPaths=-/tmp/a:/etc/b",
+            "BindPaths=/tmp/a:/etc/b",
+            "BindPaths=\"-/tmp/a:/etc/b\"",
+            "BindReadOnlyPaths=-/tmp/a:/etc/b:norbind",
+            "TemporaryFileSystem=/etc:mode=777",
+            "TemporaryFileSystem=/etc:ro,mode=777",
+            "TemporaryFileSystem=\"/etc\\:mode=777\"",
+            "TemporaryFileSystem=/var:ro \"/etc\\:mode=777:ro\"",
+            "TemporaryFileSystem=-/etc",
+            "TemporaryFileSystem=",
+            "CapabilityBoundingSet=CAP_NET_RAW",
+            "CapabilityBoundingSet=",
+            "CapabilityBoundingSet=~",
+            "CapabilityBoundingSet=~CAP_SYS_ADMIN CAP_BOGUS",
+            "SystemCallFilter=@mount:EPERM",
+            "SystemCallFilter=",
+            "SystemCallFilter=~@mount",
+            "SystemCallFilter=~@mount:EPERM  @swap:EPERM",
+            "RestrictAddressFamilies=",
+            "RestrictAddressFamilies=~AF_INET",
+            "SocketBindDeny=",
+            "SocketBindDeny=any",
+            "SocketBindDeny=ipv4:tcp ipv6:tcp",
+            "SocketBindAllow=any",
+            "SocketBindAllow=tcp:8080",
+            "SocketBindAllow=ipv4:tcp:080",
+            "SocketBindAllow=ipv4:tcp:1-65535",
+            "IPAddressDeny=",
+            "IPAddressAllow=any",
+            "IPAddressAllow=",
+            "IPAddressAllow=10.0.0.0/8",
+            "IPAddressAllow=127.0.0.1 any",
+            "SocketBindAllow=ipv4:tcp:0",
+            "IPAddressAllow=0.0.0.0",
+            "IPAddressAllow=0:0:0:0:0:0:0:1",
+        ] {
+            assert_eq!(outcome(line), (line, false, false));
+        }
+    }
+
+    #[test]
+    fn generated_option_possible_values() {
+        let strict = HardeningOptions::strict();
+        for (systemd_major, instance) in iproduct!(
+            [252, 257, 262],
+            [systemd::InstanceKind::System, systemd::InstanceKind::User]
+        ) {
+            let strict_opts =
+                build_test_options(systemd_major, &instance, &ProcessPrivileges::ROOT, &strict);
+            for (mode, filesystem_whitelisting, network_firewalling, root) in iproduct!(
+                [
+                    HardeningMode::Generic,
+                    HardeningMode::Standard,
+                    HardeningMode::Aggressive,
+                ],
+                [false, true],
+                [false, true],
+                [false, true]
+            ) {
+                let hardening_opts = HardeningOptions {
+                    mode,
+                    network_firewalling,
+                    filesystem_whitelisting,
+                    ..HardeningOptions::standard()
+                };
+                let privileges = ProcessPrivileges {
+                    root,
+                    no_new_privs: false,
+                };
+                for opt in
+                    build_test_options(systemd_major, &instance, &privileges, &hardening_opts)
+                {
+                    let options: Vec<_> = opt
+                        .possible_values
+                        .into_iter()
+                        .map(|desc| OptionWithValue {
+                            name: opt.name,
+                            value: desc.value,
+                        })
+                        .collect();
+                    assert_generated(&options, &strict_opts);
+                }
+            }
+        }
     }
 }
