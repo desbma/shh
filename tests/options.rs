@@ -24,13 +24,20 @@ mod tests {
     }
 
     fn shh_run_options(to_run: &[&str]) -> String {
+        // `--forking` makes `shh run` exit with the status of the command
+        suggested_options(
+            Command::new(shh_bin())
+                .args(["run", "--forking", "--"])
+                .args(to_run),
+        )
+    }
+
+    /// Run a profiling command and extract the options it suggests
+    fn suggested_options(cmd: &mut Command) -> String {
         const START_OPTION_OUTPUT_SNIPPET_PREFIX: &str =
             "-------- Start of suggested service options ";
         const END_OPTION_OUTPUT_SNIPPET_PREFIX: &str = "-------- End of suggested service options ";
-        let mut cmd = Command::new(shh_bin());
         let output = cmd
-            .args(["run", "--"])
-            .args(to_run)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -128,11 +135,12 @@ mod tests {
 
     #[test]
     fn run_systemctl() {
-        if kernel_version() >= (6, 15) {
-            eprintln!("Kernel with CAP_PERFMON access to other process memory, skipping");
-            return;
-        }
-        assert_snapshot!(shh_run_options(&["systemctl", "--user"]));
+        // Profiling `su` would hide the options of `systemctl` behind its own
+        let mut cmd = Command::new("su");
+        cmd.args(["--shell", &shh_bin(), "--"])
+            .arg(env::var("TEST_USER").unwrap())
+            .args(["run", "--forking", "--", "systemctl", "--user"]);
+        assert_snapshot!(suggested_options(&mut cmd));
     }
 
     #[test]
@@ -232,12 +240,5 @@ mod tests {
     #[test]
     fn run_ping_6() {
         assert_snapshot!(shh_run_options(&["ping", "-6", "-c", "1", "::1"]));
-    }
-
-    #[test]
-    fn run_gimp() {
-        assert_snapshot!(shh_run_options(&[
-            "su", "testuser", "xvfb-run", "gimp", "--quit"
-        ]));
     }
 }

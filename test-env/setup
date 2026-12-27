@@ -42,17 +42,17 @@ readonly PACKAGES=(
     caddy
     curl
     dbus
+    dbus-user-session
     gcc-multilib
     iputils-ping
     iproute2
     linux-image-amd64
     kmod
+    polkitd
     python3
     strace
     systemd-resolved
     weborf-daemon
-    xauth
-    xvfb
 )
 
 # Without a terminal as standard input, wget does not write wget-log files to the current directory
@@ -64,9 +64,6 @@ sudo debootstrap \
 sudo systemd-nspawn --machine="${MACHINE_NAME}" -D "${TARGET_DIR}" --pipe useradd --create-home --shell /bin/bash testuser < /dev/null
 sudo mkdir -p "${TARGET_DIR}/var/lib/systemd/linger"
 sudo touch "${TARGET_DIR}/var/lib/systemd/linger/testuser"
-
-# has to be done after debootstrap to avoid package resolution errors
-sudo systemd-nspawn --machine="${MACHINE_NAME}" -D "${TARGET_DIR}" --bind-ro=/etc/resolv.conf --pipe apt-get install --no-install-recommends gimp polkitd -y < /dev/null
 
 # Disable journald rate limiting to avoid losing log messages during integration tests
 sudo sed -i 's/^#\?RateLimitIntervalSec=.*/RateLimitIntervalSec=0/' "${TARGET_DIR}/etc/systemd/journald.conf"
