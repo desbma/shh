@@ -8,10 +8,22 @@ use clap_complete::Shell;
 
 use crate::cl;
 
+/// Build the end-user command line without packaging or internal commands
+fn end_user_command() -> clap::Command {
+    let cli = cl::Args::command();
+    let subcommands = cli
+        .get_subcommands()
+        .filter(|s| !s.is_hide_set() && !s.get_name().starts_with("gen-"));
+    clap::Command::new(env!("CARGO_BIN_NAME"))
+        .version(env!("CARGO_PKG_VERSION"))
+        .about(env!("CARGO_PKG_DESCRIPTION"))
+        .subcommand_required(true)
+        .subcommands(subcommands.cloned())
+}
+
 /// Generate man pages to the specified directory.
 pub(crate) fn generate_man_pages(dir: &Path) -> Result<()> {
-    let cmd = cl::Args::command().name(env!("CARGO_BIN_NAME"));
-    clap_mangen::generate_to(cmd, dir)?;
+    clap_mangen::generate_to(end_user_command(), dir)?;
     Ok(())
 }
 
@@ -21,7 +33,7 @@ pub(crate) fn generate_man_pages(dir: &Path) -> Result<()> {
 /// If `dir` is specified, generates all completions into that directory.
 pub(crate) fn generate_shell_completions(shell: Option<Shell>, dir: Option<&Path>) -> Result<()> {
     let name = env!("CARGO_BIN_NAME");
-    let mut cmd = cl::Args::command().name(name);
+    let mut cmd = end_user_command();
 
     if let Some(shell) = shell {
         if let Some(dir) = dir {
@@ -69,5 +81,20 @@ mod tests {
             let content = fs::read_to_string(entry.unwrap().path()).unwrap();
             assert!(!content.is_empty());
         }
+    }
+
+    #[test]
+    fn end_user_subcommands() {
+        let cmd = end_user_command();
+        let names: Vec<_> = cmd.get_subcommands().map(clap::Command::get_name).collect();
+        assert_eq!(
+            names,
+            [
+                "run",
+                "merge-profile-data",
+                "service",
+                "list-systemd-options"
+            ]
+        );
     }
 }

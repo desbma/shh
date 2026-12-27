@@ -291,6 +291,8 @@ pub(crate) enum ServiceAction {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory as _;
+    #[cfg(feature = "generate-extras")]
+    use clap::error::ErrorKind;
 
     use super::*;
 
@@ -330,8 +332,11 @@ mod tests {
     #[cfg(feature = "generate-extras")]
     #[test]
     fn gen_shell_completions_rejects_no_args() {
-        let result = Args::try_parse_from([env!("CARGO_BIN_NAME"), "gen-shell-complete"]);
-        assert!(result.is_err());
+        let result = Args::try_parse_from([env!("CARGO_BIN_NAME"), "gen-shell-completions"]);
+        assert_eq!(
+            result.unwrap_err().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]

@@ -40,7 +40,6 @@ jobs:
       - run: |
           mkdir -p target/{man,shellcompletions}
           cargo run --features generate-extras -- gen-man-pages target/man
-          rm target/man/shh-gen-*
           cargo run --features generate-extras -- gen-shell-completions target/shellcompletions
           gzip -9 target/man/*.1
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
