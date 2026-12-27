@@ -711,9 +711,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.112"
+version = "1.0.113"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
+checksum = "00f528c9ee4b908f08eb962dc889d0131b4f10de6eecd9e83c18fbaee1bef229"
 dependencies = [
  "unicode-ident",
 ]
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "systemd-hardening-helper"
-version = "2026.3.8"
+version = "2026.12.27"
 dependencies = [
  "anyhow",
  "assert_cmd",

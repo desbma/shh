@@ -1,5 +1,214 @@
 # Changelog
 
+## v2026.12.27
+
+This release is a large one, by far the biggest yet, bringing many correctness fixes.
+
+A large part of the work went into reducing false positives: systemd hardening options that are wrongly enabled, and could break the service at runtime. This was done with the help of coding agents: identifying options that are incorrectly modeled, syscalls that are missing, or that have their arguments incorrectly handled, then reproducing the issue with a failing profile-harden-run cycle test, fixing the root cause, reviewing the code and repeating this loop for each found issue.
+
+Many service configurations that were previously unsupported or only partially supported are now fully working: forking service types, multiple `ExecStart*`/`ExecStop*`/`ExecReload` commands, mix of `+` prefixed privileged commands and sandboxed ones, setuid or setcap binaries, Podman Quadlet containers, etc.
+
+The result is that SHH is much more reliable, as generated options should be considerably less likely to break services at runtime, including in rare unusual conditions, or for very complex services. If you had previously added hardening options with SHH, it is highly recommended to regenerate option sets with the new version (passing `--refresh` to the `start-profile` invocation).
+
+Some effort also went into ensuring the syscall, option effect and program action internal code models are cleanly separated, to allow safer future evolutions, and easier code maintenance.
+
+Future releases will focus more on reducing false negatives instead, so options are enabled in more cases where it is safe to do so.
+
+### <!-- 01 -->💡 Features
+
+- Rewrite systemd unit config parser to match systemd behavior ([3e7662c](https://github.com/desbma/shh/commit/3e7662c1a932ee805f96a4c11b6568f2a71e2252) by desbma)
+- Generate address family list at build time ([cf930c5](https://github.com/desbma/shh/commit/cf930c559479a2579605a8b0d9e82c5dac283991) by desbma)
+- Handle 18 more fs syscalls and track path removals ([fa196b5](https://github.com/desbma/shh/commit/fa196b59da687bbba5cc5ba0b499e70c54ec8edc) by desbma)
+- 4 new symlinks syscalls + improve symlink following model ([3876286](https://github.com/desbma/shh/commit/38762862755c2ab2d24ce9fb4fef5c83d31f1538) by desbma)
+- Track hard link source paths ([3b2b24c](https://github.com/desbma/shh/commit/3b2b24c5f1f1429578169d28bd2762a86899f12d) by desbma)
+- Track same mount constraints for hard links and renames ([a826f7c](https://github.com/desbma/shh/commit/a826f7c789630fbcccb86250bbefbf15851ac1f5) by desbma)
+- Handle creat and openat2 syscalls ([b550c89](https://github.com/desbma/shh/commit/b550c8972bde74e7080f11d0ffe32f14056202f1) by desbma)
+- Handle O_TMPFILE ([15cb245](https://github.com/desbma/shh/commit/15cb245e5041cd4dac92c15ced25517dbdbeccc7) by desbma)
+- More "successful errno" handling ([c10d8f2](https://github.com/desbma/shh/commit/c10d8f2c74d5a264aaf41028c18b89591993cbb8) by desbma)
+- ENOENT special handling ([57f5f7d](https://github.com/desbma/shh/commit/57f5f7d2a8b78bf8d56d10f0dff234efd5f41ecd) by desbma)
+- Handle ENODATA errors ([33c85f4](https://github.com/desbma/shh/commit/33c85f47075602f860788bf491daf367af4cd5e5) by desbma)
+- Handle setxattrat and removexattrat syscalls ([ec19009](https://github.com/desbma/shh/commit/ec190091d744491491cc778aafc3774df07275d8) by desbma)
+- Handle more syscalls generating fs reads ([1e342b9](https://github.com/desbma/shh/commit/1e342b9930db75e4bf5eafa7ee953d987bfc06e5) by desbma)
+- Handle file_setattr syscall ([1bfac6a](https://github.com/desbma/shh/commit/1bfac6a7e9e71e8791dad703a0822938b2c8b702) by desbma)
+- Track more writes through fd and ioctl ([a33c4ba](https://github.com/desbma/shh/commit/a33c4ba24ac701499c09612c55c56f1e4e41113a) by desbma)
+- Handle 32-bit ABI syscalls ([1869b55](https://github.com/desbma/shh/commit/1869b55634d8da623ab983bef3693faccf1476e0) by desbma)
+- Handle openat2 resolve flags ([42418d4](https://github.com/desbma/shh/commit/42418d40e88895517d24b725c7496834711f6b54) by desbma)
+- Resolve symlinked paths mounted by systemd options ([1384541](https://github.com/desbma/shh/commit/13845414d07b595ac8f3a3300b193afb4ec479ed) by desbma)
+- Support release notes in release script ([b6c1429](https://github.com/desbma/shh/commit/b6c1429626bbb2918e4a84a4393325aecde1efb8) by desbma)
+- Better timer/alarm syscall coverage ([71f66bd](https://github.com/desbma/shh/commit/71f66bdc28f634bd7e8239fff780ccbbeb166905) by desbma)
+- Handle shmat syscall ([aaefbf3](https://github.com/desbma/shh/commit/aaefbf3d42d084fe7c162a47961ae074132a5ed7) by desbma)
+- Handle sendmsg and recvmsg syscalls ([a711446](https://github.com/desbma/shh/commit/a711446fc95230fa64343b26fd4957659ad9d546) by desbma)
+- Handle truncated mmsghdr arrays in network activity tracking ([1706979](https://github.com/desbma/shh/commit/1706979c6f9de17b6c571729d9de02cf8ff4c9b4) by desbma)
+- strace: Parse socket addresses metadata ([dd34d35](https://github.com/desbma/shh/commit/dd34d3591ce85148601232b7700b8c88b49dcf8f) by desbma)
+- Track receives from unnamed socket peers ([653bd48](https://github.com/desbma/shh/commit/653bd4831b0e296dc305473d10c928ce9d7aa5b5) by desbma)
+- Track accepted socket peers from strace metadata ([d5f6369](https://github.com/desbma/shh/commit/d5f63695f6049f54584836877dc8f2efb5c877c1) by desbma)
+- Track socket fd duplication via dup/fcntl/fork ([8895cb6](https://github.com/desbma/shh/commit/8895cb61907a3147871cd2492a3a511ea1bbc8ba) by desbma)
+- Track sockets passed via SCM_RIGHTS and pidfd_getfd ([8a08c9f](https://github.com/desbma/shh/commit/8a08c9fe441f9b91c021795979de9c3ace455a2b) by desbma)
+- More kill/signals syscalls handling ([ac59df1](https://github.com/desbma/shh/commit/ac59df168b1ad4f64d99b1b37a7855a0fa1e1800) by desbma)
+- Track clock changes via ioctl ([5adbe37](https://github.com/desbma/shh/commit/5adbe373b701d67fa575314f108894799748c64f) by desbma)
+- Handle KDSIGACCEPT ioctl ([8ea83cb](https://github.com/desbma/shh/commit/8ea83cb4aed45580b23a8b85bbc61810044825db) by desbma)
+- Track virtual console control ioctls ([6c45331](https://github.com/desbma/shh/commit/6c45331d439e0f3ad68ce25e1c708e8ff022d588) by desbma)
+- Track clock control file writes and ioctl requests ([377526f](https://github.com/desbma/shh/commit/377526f73f2f551128ad0228cfb109b816f7d182) by desbma)
+- Track actions across service commands ([4e6f440](https://github.com/desbma/shh/commit/4e6f4403722975ef6879163080ab7033c3430688) by desbma)
+- Remove unneeded path env var probe ([1b3a917](https://github.com/desbma/shh/commit/1b3a9170e059cbf0df4d689f52171d0b066dab40) by desbma)
+- Distinguish special file writes and attribute changes in path actions ([f6a0658](https://github.com/desbma/shh/commit/f6a06585fe03b14641dffbbd20b55c96ac257c0f) by desbma)
+- Track executable memory permission changes separately ([c1ce9aa](https://github.com/desbma/shh/commit/c1ce9aafc10631372a0bae0592f0cf194ced6deb) by desbma)
+- Properly handle binding to port 0 ([41cbb59](https://github.com/desbma/shh/commit/41cbb5988770cd3ade8cc8d0242d8829808436ec) by desbma)
+- Properly handle path exceptions on entries missing at service start ([008d7c0](https://github.com/desbma/shh/commit/008d7c04faa0edc77fc32d2cc1c94aade7065807) by desbma)
+- Track uds binds separately from file creation ([4fd7234](https://github.com/desbma/shh/commit/4fd72340a5c65fe27fd2cdcf921d0b989d6c02b7) by desbma)
+- Require systemd version 252 or newer ([b52f5cd](https://github.com/desbma/shh/commit/b52f5cdaa9152eea366ccf4f6f8c92ec75c9bc31) by desbma)
+- Track path accesses for mount and related syscalls ([437263f](https://github.com/desbma/shh/commit/437263f6aeb6fff9e938f5c62abcac233a9961fd) by desbma)
+- Track process root and working directories separately ([84ae771](https://github.com/desbma/shh/commit/84ae771ddf20d75e99af82d3edd38458b351455b) by desbma)
+- Track process exit/exec for shared process state ([f57b165](https://github.com/desbma/shh/commit/f57b16569271e992bd18ef0e69f2c74c83e2e0b9) by desbma)
+- Track execve calls from process threads ([99ca284](https://github.com/desbma/shh/commit/99ca2840df845c9bbbe2381ae46efeb259780e72) by desbma)
+- Strace PID namespace translations ([b95dfd1](https://github.com/desbma/shh/commit/b95dfd1de10a7278a512be27fa95879bb39cca5e) by desbma)
+- Fully handle pivot_root ([e25f61e](https://github.com/desbma/shh/commit/e25f61eb5a430a70bb848f33c27746ad2baabed2) by desbma)
+- Track device paths in mount syscalls ([c4623bc](https://github.com/desbma/shh/commit/c4623bce580cd4b6589bf6b2fa74ee9198ff8ff8) by desbma)
+- Track paths in mount options ([f6f8475](https://github.com/desbma/shh/commit/f6f8475fec7ffecbb968543fe3d7eb68cefdb062) by desbma)
+- Leaf link stat handling ([8856ed1](https://github.com/desbma/shh/commit/8856ed11e804683503b3cb1a813e6437e249ba52) by desbma)
+- Handle NoExecPaths exceptions for created executables ([42ddbe5](https://github.com/desbma/shh/commit/42ddbe5621857c651216d51b3f05fbda83883831) by desbma)
+- Track initial working directory ([312073a](https://github.com/desbma/shh/commit/312073a02fc447a705db37396c8396f933f5f5e2) by desbma)
+- Handle new mount syscalls ([b73de01](https://github.com/desbma/shh/commit/b73de01de582c0525812816bc0a9eea7073371aa) by desbma)
+- Fully track scheduler policies for RestrictRealtime ([c82784a](https://github.com/desbma/shh/commit/c82784a29bcea9ad540525dbdb5dfb5ea95f262a) by desbma)
+- Track shared memory huge page allocations ([d82b5d6](https://github.com/desbma/shh/commit/d82b5d6912a179246a3ac3f2275f9da22a05f440) by desbma)
+- Handle compat ABI syscalls for SystemCallArchitectures ([1f4dcc2](https://github.com/desbma/shh/commit/1f4dcc24e7fc3578d838e308d1966bea8f89e16e) by desbma)
+- Handle execs granting privileges ([af9dcc9](https://github.com/desbma/shh/commit/af9dcc9c21c38f1a4061a7f7e5ad32b94e7ae8cb) by desbma)
+- Handle execs granting privileges in user instances ([386d555](https://github.com/desbma/shh/commit/386d555c0c31345cbaba4af8a362b04b2188224d) by desbma)
+- Keep syscall names if they fail with errno!=EPERM ([c64a935](https://github.com/desbma/shh/commit/c64a9356484e174a6a18c380f752425b15469504) by desbma)
+- Track user namespace joins for user instances ([e9a7a67](https://github.com/desbma/shh/commit/e9a7a676be21a566dc7e3054878cc8c679c6e47c) by desbma)
+- Track root and working directory changes when joining mount namespaces ([e3d0979](https://github.com/desbma/shh/commit/e3d0979ff45d00521da4b8b3fcc2730c2a567182) by desbma)
+- Track access to procfs entries of processes outside the namespace ([b214c2b](https://github.com/desbma/shh/commit/b214c2b64a7f0908fc97569907be73107c950efa) by desbma)
+- Track access to traced processes through procfs and pidfds ([88d909c](https://github.com/desbma/shh/commit/88d909c2ad7fdbd7c5b436ef3f9026024cd6e8da) by desbma)
+- Track process_madvise access to other processes’ memory ([c7c3c1c](https://github.com/desbma/shh/commit/c7c3c1c8381c0855c050c174d3e9b8894c42b66e) by desbma)
+- Track access to other processes through perf_event_open ([d6d6d17](https://github.com/desbma/shh/commit/d6d6d17dd215f87b541d226b67a8091258829cc0) by desbma)
+- Track capability requests to restrict CapabilityBoundingSet ([0d8dbb5](https://github.com/desbma/shh/commit/0d8dbb59dc83e5fd9691a8611281edd1ecdb17d2) by desbma)
+- Handle /dev/ptmx pseudo-terminal allocation ([2e5f9c0](https://github.com/desbma/shh/commit/2e5f9c0df0b1e7cdc49e64ff47520e6d57798ebb) by desbma)
+- Track pseudo-terminal slave paths in ioctl ([43007f9](https://github.com/desbma/shh/commit/43007f9eeafec967bb22a087d5f9414690679fb5) by desbma)
+- Constrain process directory access to its procfs mount ([3f8f8ce](https://github.com/desbma/shh/commit/3f8f8ce6b9431d6f4144c7f45f7cf6d8f565838a) by desbma)
+- Preserve required target paths through option resolution ([f6e0900](https://github.com/desbma/shh/commit/f6e0900d664efd182a47ce5623f220761be2392c) by desbma)
+- Escape paths if needed ([87790f1](https://github.com/desbma/shh/commit/87790f1592e4a8ded148ec24454f4306ff0b8c16) by desbma)
+- Track access to network namespace entries for PrivateNetwork ([04c9458](https://github.com/desbma/shh/commit/04c945857bab5282e7feb23aabc5e8f5e914c90b) by desbma)
+- Handle systemd command prefixes and argv[0] when profiling services ([e47f9ad](https://github.com/desbma/shh/commit/e47f9ade4b7ec695a66fe601ae2d7ac9089664ea) by desbma)
+- Handle unsandboxed systemd commands when resolving options ([4c8b3cd](https://github.com/desbma/shh/commit/4c8b3cdcdef6acaa09277576373e747cb9ad8422) by desbma)
+- Parse structured strace descriptor and return metadata ([71bd332](https://github.com/desbma/shh/commit/71bd332f3a322807dbd2506e791efea5f6c9ddf6) by desbma)
+- Preserve mount exceptions across unsandboxed commands ([a98944d](https://github.com/desbma/shh/commit/a98944dba9102f5308328d5559d5acb748ebb7a2) by desbma)
+- Profile service reload and stop commands ([d35a848](https://github.com/desbma/shh/commit/d35a848d2bbb203eaf303f611ce36488fea0a9aa) by desbma)
+- Relay signals to profiled commands and handle service stop signals ([d728e51](https://github.com/desbma/shh/commit/d728e51edba0303baf4259a660119d756481ead6) by desbma)
+- Preserve forking service semantics while profiling commands ([be53ab5](https://github.com/desbma/shh/commit/be53ab55b6d55cee9ba1d44aaea16353389db4f4) by desbma)
+- Deny io_uring during profiling and in generated options ([d145001](https://github.com/desbma/shh/commit/d145001eeaa35d0924d445c9c0a990ee0e2d0f88) by desbma)
+- Profile forking services without PID files in a sub-control-group ([c1e4faf](https://github.com/desbma/shh/commit/c1e4faf71811edf17265b5afd2b14d975b7da6f9) by desbma)
+- Pass generated options via files instead of systemd journal ([c14caa8](https://github.com/desbma/shh/commit/c14caa88af7203ffc972b5d4ef08f0120cf8c59f) by desbma)
+- Validate generated options before finishing service profiles ([4e85dcb](https://github.com/desbma/shh/commit/4e85dcb0a410354712056d41b4f2e4ea8d5dd2ed) by desbma)
+- Parse decimal integers above i64::MAX ([c6f6eee](https://github.com/desbma/shh/commit/c6f6eee6667b4bf81f6d9f2daf01ca66dede6bf0) by desbma)
+- Prevent hangs when strace exits before opening its output pipe ([591f236](https://github.com/desbma/shh/commit/591f2369d3c98f9fdda18fdfc7a58e0e2d32a1e8) by desbma)
+- Require private user namespaces in older user managers ([135414d](https://github.com/desbma/shh/commit/135414d8df85dbf12d05de555346a05ba8ea7d01) by desbma)
+- Omit packaging and internal commands from generated docs and completions ([1c51246](https://github.com/desbma/shh/commit/1c5124679317b1e1d75bfd0c5933a13c4ac4e153) by desbma)
+
+### <!-- 02 -->🐛 Bug fixes
+
+- Ignore not-loaded errors when resetting failed units ([2a150a3](https://github.com/desbma/shh/commit/2a150a372aa3b7a406f81d77b80a9e59a3649308) by desbma)
+- Ptrace syscall typo in CAP_SYS_PTRACE handler ([9f236d9](https://github.com/desbma/shh/commit/9f236d919d927b6da2ff3f2e0584cb8c83df0410) by desbma)
+- Path typo in ProtectKernelTunables option ([9e54c54](https://github.com/desbma/shh/commit/9e54c54daab3cf3ec7afed7e0cbdfc3d64f63408) by desbma)
+- Path of wake_lock file incorrectly documented in man 7 capabilities ([c101356](https://github.com/desbma/shh/commit/c1013566df25a334e2f47a7e0f54245b233afbe9) by desbma)
+- Preserve ro/rw when merging conflicting mounts ([ec56bd6](https://github.com/desbma/shh/commit/ec56bd62c7dc1932a5a7f74766986bb10476dbe5) by desbma)
+- Uds bind path creation ([c183b36](https://github.com/desbma/shh/commit/c183b36182b2dde28d6bd01ff26d7f7c1d323c2e) by desbma)
+- Missing read dependencies when creation fails ([0854ef3](https://github.com/desbma/shh/commit/0854ef376cd1edd38ac5c693e08aa74a6d8b5db9) by desbma)
+- Account for host mount namespace access via fanotify and PrivateNetwork ([ae2ee86](https://github.com/desbma/shh/commit/ae2ee860b7e594bdce5f1c496e70952af59c2e77) by desbma)
+- strace: Parser failures ([3d69219](https://github.com/desbma/shh/commit/3d69219d118f2d2ddb11c2eee1f33ebaacd8d7cf) by desbma)
+- Writes to char devices and PrivateDevices model ([c2c5f09](https://github.com/desbma/shh/commit/c2c5f09e53c6fb817730a1cd655947abae0b6e14) by desbma)
+- Rename model ([46233e1](https://github.com/desbma/shh/commit/46233e18007d1c82a761b0e7084a40331c40cc82) by desbma)
+- Add same-mount constraint for more cases ([6754c5f](https://github.com/desbma/shh/commit/6754c5f064f94aa28d9c81da9381baa87e29049b) by desbma)
+- Mknodat relative path handling ([4e7260a](https://github.com/desbma/shh/commit/4e7260a117c93338ab3c30944e9d7d24052f8bdd) by desbma)
+- Resolve nested symlinks and .. during path walks ([031e0f2](https://github.com/desbma/shh/commit/031e0f221bac675e4beb77867c1d69c20dba7d6e) by desbma)
+- Follow symlinks in uds paths ([c6bfd61](https://github.com/desbma/shh/commit/c6bfd61ac79a12364e5efc8940101ed2875110e1) by desbma)
+- ProtectHome=read-only option model ([b28c76f](https://github.com/desbma/shh/commit/b28c76f329f2ddafaf3a5c34777367169384cc70) by desbma)
+- Workaround systemd dropping ExecPaths (systemd/systemd#45134) ([7c014f8](https://github.com/desbma/shh/commit/7c014f8d55504cd3ff3638e82aed804d137af76a) by desbma)
+- CapabilityBoundingSet for user instances ([080edb8](https://github.com/desbma/shh/commit/080edb8d2afab42cb8ac5f9eaa2013fe96b7d416) by desbma)
+- Handle kernel version differences for CAP_PERFMON ([99e4a3d](https://github.com/desbma/shh/commit/99e4a3d5ff58c52e91f80333d1fe2c2851d06591) by desbma)
+- User namespace joins with no_new_privs ([2bf9422](https://github.com/desbma/shh/commit/2bf94226637d2f0048b5be00002a46afd7f01859) by desbma)
+- Lock profile files to avoid writer/reader race ([0c69b9f](https://github.com/desbma/shh/commit/0c69b9f212703741325790d5e8011bbc6aea59c3) by desbma)
+- Fail system instance profiling when strace voids exec privileges ([5a0b2b3](https://github.com/desbma/shh/commit/5a0b2b311be023dcb7201411daee9260c9977e21) by desbma)
+- Isolate profiling output by journal stream ID ([320cfb3](https://github.com/desbma/shh/commit/320cfb3f51624f249fae85496dbf5c96ce28537b) by desbma)
+- Skip profile merge for service instances started before profiling ([a55a33d](https://github.com/desbma/shh/commit/a55a33df5842983f10b4d05d0031da0a9ef05366) by desbma)
+- InaccessiblePaths on / ([1c834e8](https://github.com/desbma/shh/commit/1c834e832d3501cb61c5caa753011734e78ca0e7) by desbma)
+- Sysfs network interface handling ([b60afcd](https://github.com/desbma/shh/commit/b60afcdf13b59e10ba8b3abccc5b999c41cb0900) by desbma)
+- Flaky test under extreme load ([2285012](https://github.com/desbma/shh/commit/2285012138c7bc09f5a1e69e7ce4a742dc7a566a) by desbma)
+
+### <!-- 04 -->📗 Documentation
+
+- Fix nixpkgs links ([dba1e48](https://github.com/desbma/shh/commit/dba1e489ee11d3ffc7c65c731ca6e537d975dc79) by desbma)
+- agents: Add architectural layer boundaries ([1100e33](https://github.com/desbma/shh/commit/1100e33c3384f16d02ae3a6ccf29c5ada059a577) by desbma)
+- Add high level profiling flow diagram ([7f546d1](https://github.com/desbma/shh/commit/7f546d17626326e7ebf8763f4f68b68c4a2f68f6) by desbma)
+- New logo ([3a21275](https://github.com/desbma/shh/commit/3a212757c23ae12ff7721e12c84df02b53f9924e) by desbma)
+- Fix verbose comments or typos ([b57c646](https://github.com/desbma/shh/commit/b57c6461c14db25c91fc40ef7ac259169c192f14) by desbma)
+
+### <!-- 05 -->🧪 Testing
+
+- Fix EACCES error on systemd v260 hosts ([39cee23](https://github.com/desbma/shh/commit/39cee23a9413c0e5a5a4e51b113a452753066f7a) by desbma)
+- Disable python bytecode generation ([8e75762](https://github.com/desbma/shh/commit/8e75762f7aa0de8864e30961ff6f110ce728d211) by desbma)
+- Reuse profiles across systemd option combinations ([4759200](https://github.com/desbma/shh/commit/47592001288677579fefc65dd5d9fc2fcbcb2e91) by desbma)
+- Set max vm cpu core count, defaulting to 16 ([69286b4](https://github.com/desbma/shh/commit/69286b4d06cb080f087d706251bfb3cafd1ae798) by desbma)
+- Split large systemd-run tests for faster parallel runs ([a5db555](https://github.com/desbma/shh/commit/a5db55579ba35fed2b108b6241b787d8f78dfd82) by desbma)
+- Trim sleep delay ([9b83a62](https://github.com/desbma/shh/commit/9b83a627e857867142a7784f20d9754fa5d4ddde) by desbma)
+- Skip environment-dependent assertions on unsupported systems ([da22900](https://github.com/desbma/shh/commit/da22900c66b4efe9e61a3056cd8a39d19bda2f9a) by desbma)
+- Make missing test env errors explicit ([229b333](https://github.com/desbma/shh/commit/229b333381db1233c257ae055d149a8c184d5c56) by desbma)
+- Support testing with Debian sid and document support systemd up to 263 ([48b5534](https://github.com/desbma/shh/commit/48b5534277a9a6317c60543f7a046cdc61dd59a6) by desbma)
+- Remove gimp test and fix systemctl one ([3f481bb](https://github.com/desbma/shh/commit/3f481bbd6ec9ba41fd1e1a2f9ff50a7f28d929d9) by desbma)
+
+### <!-- 06 -->🚜 Refactor
+
+- Use phf hashmap for main syscall table ([f7e9e5f](https://github.com/desbma/shh/commit/f7e9e5f85d9987744e3d37cc455df49a0f147e13) by desbma)
+- test: Remove magic numbers + share python code ([9e5e4c4](https://github.com/desbma/shh/commit/9e5e4c4f283c69849be3a0da93f409f3ee07d918) by desbma)
+- Split big summarize files ([216ef0b](https://github.com/desbma/shh/commit/216ef0b8373f99a87949d85e64af922560050443) by desbma)
+- Move socket family and protocol types into summarize ([5c0a665](https://github.com/desbma/shh/commit/5c0a665046bbf457146841005b2002597fb698f0) by desbma)
+- Unreachable unwrap cleanups ([5290e68](https://github.com/desbma/shh/commit/5290e68049b8544efbe7ba6ddac450ca8aa360e1) by desbma)
+- Move option path merging and compatibility checks into options module ([4f1797a](https://github.com/desbma/shh/commit/4f1797a6aace5e9af9494bb9798522c12e1ccf51) by desbma)
+- Separate mount effects from path descriptions ([577bf93](https://github.com/desbma/shh/commit/577bf93c3f37209cb3e17cf3f1d1eb22c23ebc76) by desbma)
+- Move syscall retention from parser to summarize pipeline ([a4254ac](https://github.com/desbma/shh/commit/a4254ac8075c73002392e29c9c452704afbfc0e7) by desbma)
+- Separate network activity details from denial set specifiers ([e57037f](https://github.com/desbma/shh/commit/e57037f637cd1b08709cffafefbbb2b3aa2c89e2) by desbma)
+- Simplify handler tests ([4f8f5d4](https://github.com/desbma/shh/commit/4f8f5d415f2ad04a374976c94ab3963efb016bce) by desbma)
+- Remove obsolete container workaround ([e913b37](https://github.com/desbma/shh/commit/e913b372891d72e7489c01dc65a8081dce801136) by desbma)
+
+### <!-- 08 -->🏗  Build <!-- rumdl-disable-line MD064 -->
+
+- Optimize test profile ([640435d](https://github.com/desbma/shh/commit/640435d763dfa44b0741e2a543f02760e2d29c6a) by desbma)
+
+### <!-- 09 -->🤖 Continuous integration
+
+- Update audit action ([6913250](https://github.com/desbma/shh/commit/691325060e21d10c6a468ba98c2ece4959babf17) by desbma)
+- Pin gh actions versions with hash ([d94ef66](https://github.com/desbma/shh/commit/d94ef66da99cba998999b4613ae1a3203533fb42) by desbma)
+- Update actions ([b71e179](https://github.com/desbma/shh/commit/b71e179bd9713a269e4550109bab48f3861afc96) by desbma)
+- Update actions versions ([a5c735a](https://github.com/desbma/shh/commit/a5c735a9c208071e46d06066c03685a74c1d4b0f) by desbma)
+- Apt-update ([a461683](https://github.com/desbma/shh/commit/a461683de989f779308966e015a84ea6dfdc4b6d) by desbma)
+- Remove now obsolete systemd version check ([8adfc13](https://github.com/desbma/shh/commit/8adfc133b6b39334aa74ce6bbe60d8e8731dcbea) by desbma)
+- Cache trixie vm env ([7b26b6d](https://github.com/desbma/shh/commit/7b26b6da49b3709ddd49843029e90d9443f04ae4) by desbma)
+- Update actions ([f5772d6](https://github.com/desbma/shh/commit/f5772d698c8c53887ac0610620b0b5089fd59410) by desbma)
+
+### <!-- 10 -->🧰 Miscellaneous tasks
+
+- Update dependencies ([610116f](https://github.com/desbma/shh/commit/610116f49607413206ee8f23f9b414c46d628594) by desbma)
+- Remove pre-commit hooks ([ac94cb3](https://github.com/desbma/shh/commit/ac94cb386f1e8fa96c42251fb0982a3e7a5574b7) by desbma)
+- Update AGENTS.md ([ba459a2](https://github.com/desbma/shh/commit/ba459a27bc44c2bff0c5f126b14f8957823c274e) by desbma)
+- Update dependencies ([b008d6e](https://github.com/desbma/shh/commit/b008d6e230c6ae3f66bc4a258647a31d4e32a824) by desbma)
+- Update lints ([97856fb](https://github.com/desbma/shh/commit/97856fbbf80bd4f87ba64f2e8f6be3bfea02e86b) by desbma)
+- Update dependencies ([0e88b27](https://github.com/desbma/shh/commit/0e88b2746d2fe68ba57beea83a073a8fd60cc210) by desbma)
+- Update AGENTS.md ([346688c](https://github.com/desbma/shh/commit/346688c719112341f615cd95b286db8068cd7f42) by desbma)
+- Update dependencies ([30e9f38](https://github.com/desbma/shh/commit/30e9f3884aa9e8076eb4f681d44be7649c7c1f1d) by desbma)
+- Update lints ([d1af364](https://github.com/desbma/shh/commit/d1af364127231983c546a4f301436bfb4d77d934) by desbma)
+- Update release script ([5fa7089](https://github.com/desbma/shh/commit/5fa7089808d23d08a1bb9b11ac52975bfa0422f1) by desbma)
+- Update msrv ([a08811c](https://github.com/desbma/shh/commit/a08811c22de470a2e544cd2d817867e259fa2331) by desbma)
+- Noun docstring ([cd64027](https://github.com/desbma/shh/commit/cd6402779d71651136d82fc07690256cbe3398dc) by desbma)
+- Replace chrono with jiff ([c905c65](https://github.com/desbma/shh/commit/c905c651d69b14c92a33048f1cc1147742f6059c) by desbma)
+- Sort symbols ([f6e1cb9](https://github.com/desbma/shh/commit/f6e1cb92853f4616868a30ba4d87a0eaef707e56) by desbma)
+- Update dependencies ([876f94d](https://github.com/desbma/shh/commit/876f94dfceb7d0db21e2c8158367236619e3cc7b) by desbma)
+- Update AGENTS.md ([a76271c](https://github.com/desbma/shh/commit/a76271c9cf67956d7f5326b733acee4da8d3ec76) by desbma)
+- Update lints ([635543b](https://github.com/desbma/shh/commit/635543b712475b1913f17fbcb1ec905a201960da) by desbma)
+- Update dependencies ([09eef11](https://github.com/desbma/shh/commit/09eef11e95a1ab99410e4efa69fb293261857216) by desbma)
+- Update lints ([a635e26](https://github.com/desbma/shh/commit/a635e26f7d5fc8446f592f8894352dfb913110fb) by desbma)
+- Update changelog template ([edbca6c](https://github.com/desbma/shh/commit/edbca6c897bf40f0e0979db41db6d057a7100a73) by desbma)
+
+---
+
 ## v2026.3.8
 
 ### <!-- 01 -->💡 Features
@@ -231,7 +440,7 @@
 
 - Support kernels without /proc/sys/kernel/unprivileged_userns_clone ([f103b06](https://github.com/desbma/shh/commit/f103b06c756dbb43aec615b590680cc99cbb0f00) by desbma)
 
-### <!-- 08 -->🏗  Build
+### <!-- 08 -->🏗  Build <!-- rumdl-disable-line MD064 -->
 
 - Fix empty commit created by release script when using jujutsu ([4c3e73e](https://github.com/desbma/shh/commit/4c3e73e0d1230ef417f6790a65a78c69d1552678) by desbma)
 
@@ -296,7 +505,7 @@
 - Add netns systemd-run test ([7162280](https://github.com/desbma/shh/commit/7162280cf0a0d53cd3f4da6e6e863cb0a3212c1f) by desbma)
 - options: Remove checks of options that vary too much between environments ([1f18b17](https://github.com/desbma/shh/commit/1f18b171cf45043fae01ff24aa4b6fb79dc577c9) by desbma)
 
-### <!-- 08 -->🏗  Build
+### <!-- 08 -->🏗  Build <!-- rumdl-disable-line MD064 -->
 
 - Generate systemd syscall classes at build time from systemd-analyze output ([c52a860](https://github.com/desbma/shh/commit/c52a860e31bf476c845d1994f65431f3078bc344) by desbma)
 
@@ -502,7 +711,7 @@
 - summary: Split summary into per syscall group functions ([83fc818](https://github.com/desbma/shh/commit/83fc81824ee9565b9f222e3701e3769dc12ce28c) by desbma)
 - Factorize unit fragment header creation ([0687e63](https://github.com/desbma/shh/commit/0687e6313ce98bc865b8624e42fa11b99243bb34) by desbma)
 
-### <!-- 08 -->🏗  Build
+### <!-- 08 -->🏗  Build <!-- rumdl-disable-line MD064 -->
 
 - Release script auto version ([6fbca7e](https://github.com/desbma/shh/commit/6fbca7e9e590064235218b9b97a47c9d43b59a78) by desbma)
 - Remove unmaintained prettier pre-commit hook ([9c8a960](https://github.com/desbma/shh/commit/9c8a96027392115a53b0afa45e15403d3acab196) by desbma)
