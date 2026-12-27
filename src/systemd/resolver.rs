@@ -281,6 +281,7 @@ pub(crate) fn resolve(
                     resolved_opts.extend(options);
                 }
             }
+            resolved_opts.extend(opt.required_option.clone());
             break;
         }
     }
@@ -322,6 +323,23 @@ mod tests {
             first_unrecognized_option_line,
         },
     };
+
+    /// Options a user manager applies in a user namespace
+    const USER_NAMESPACE_OPTIONS: [&str; 13] = [
+        "ProtectSystem",
+        "ProtectHome",
+        "PrivateTmp",
+        "PrivateDevices",
+        "PrivateMounts",
+        "ProtectKernelTunables",
+        "ProtectKernelModules",
+        "ProtectKernelLogs",
+        "ProtectClock",
+        "ReadOnlyPaths",
+        "InaccessiblePaths",
+        "NoExecPaths",
+        "PrivateNetwork",
+    ];
 
     fn test_options_standard(names: &[&str]) -> (Vec<OptionDescription>, HardeningOptions) {
         test_options_within(
@@ -2325,13 +2343,25 @@ mod tests {
             .iter()
             .map(|d| ProgramAction::Read(Path::new("/").join(d).join("f")))
             .collect();
+        let mut expected = vec![
+            "TemporaryFileSystem=/dev:ro /etc:ro /opt:ro /tmp:ro /usr:ro /var:ro",
+            "BindReadOnlyPaths=-/dev/f -/etc/f -/opt/f -/tmp/f -/usr/f -/var/f",
+            "PrivateMounts=true",
+        ];
         assert_eq!(
             resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
-            [
-                "TemporaryFileSystem=/dev:ro /etc:ro /opt:ro /tmp:ro /usr:ro /var:ro",
-                "BindReadOnlyPaths=-/dev/f -/etc/f -/opt/f -/tmp/f -/usr/f -/var/f",
-                "PrivateMounts=true",
-            ]
+            expected
+        );
+        let user_opts = build_test_options(
+            252,
+            &systemd::InstanceKind::User,
+            &ProcessPrivileges::ROOT,
+            &hardening_opts,
+        );
+        expected.push("PrivateUsers=true");
+        assert_eq!(
+            resolve_strings(&user_opts, &actions, Path::new("/"), &hardening_opts),
+            expected
         );
     }
 
@@ -4087,6 +4117,61 @@ mod tests {
     }
 
     #[test]
+    fn resolve_private_users_user_instance_before_254() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let private_users_lines =
+            |major, instance, hardening_opts: &HardeningOptions, actions: &[ProgramAction]| {
+                let opts =
+                    build_test_options(major, &instance, &ProcessPrivileges::ROOT, hardening_opts);
+                resolve_strings(&opts, actions, Path::new("/"), hardening_opts)
+                    .iter()
+                    .filter(|opt| *opt == "PrivateUsers=true")
+                    .count()
+            };
+        let user = || systemd::InstanceKind::User;
+        let only = |name: &str| HardeningOptions {
+            systemd_options: Some(vec![name.to_owned()]),
+            ..HardeningOptions::strict()
+        };
+        let strict = HardeningOptions::strict();
+
+        // Once for all the options a user manager enforces in a user namespace
+        for major in [252, 253] {
+            assert_eq!(private_users_lines(major, user(), &strict, &[]), 1);
+        }
+        // With each of them, as generated or once updated for an action
+        let actions = [
+            ProgramAction::Write("/var/lib/data".into()),
+            ProgramAction::Exec("/usr/bin/true".into()),
+        ];
+        for (name, actions) in iproduct!(USER_NAMESPACE_OPTIONS, [&[][..], &actions]) {
+            assert_eq!(
+                (name, private_users_lines(252, user(), &only(name), actions)),
+                (name, 1)
+            );
+        }
+
+        // A user manager sets up the user namespace by itself from v254, and the system manager needs none
+        assert_eq!(private_users_lines(254, user(), &strict, &[]), 0);
+        assert_eq!(
+            private_users_lines(252, systemd::InstanceKind::System, &strict, &[]),
+            0
+        );
+        // No option enforced in a user namespace is left
+        assert_eq!(
+            private_users_lines(252, user(), &strict, &[ProgramAction::JoinUserNamespace]),
+            0
+        );
+        for name in ["LockPersonality", "SystemCallFilter", "SocketBindDeny"] {
+            assert_eq!(
+                (name, private_users_lines(252, user(), &only(name), &[])),
+                (name, 0)
+            );
+        }
+    }
+
+    #[test]
     fn build_options_capability_bounding_set_system_instance_only() {
         let _ = simple_logger::SimpleLogger::new().init();
 
@@ -4111,22 +4196,13 @@ mod tests {
     fn build_options_unprivileged_user_namespaces() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        let names = [
-            "ProtectHome",
-            "PrivateTmp",
-            "PrivateDevices",
-            "PrivateMounts",
-            "ProtectKernelTunables",
-            "ProtectKernelModules",
-            "ProtectKernelLogs",
-            "ProtectClock",
-            "ReadOnlyPaths",
-            "InaccessiblePaths",
-            "NoExecPaths",
-            "PrivateNetwork",
-        ];
         let hardening_opts = HardeningOptions {
-            systemd_options: Some(names.iter().map(|n| (*n).to_owned()).collect()),
+            systemd_options: Some(
+                USER_NAMESPACE_OPTIONS
+                    .iter()
+                    .map(|n| (*n).to_owned())
+                    .collect(),
+            ),
             ..HardeningOptions::strict()
         };
         let names_in = |instance_kind, sysctl_state| {
@@ -4148,12 +4224,12 @@ mod tests {
             (
                 systemd::InstanceKind::System,
                 sysctl::State::none(),
-                names.as_slice(),
+                USER_NAMESPACE_OPTIONS.as_slice(),
             ),
             (
                 systemd::InstanceKind::User,
                 sysctl::State::all(),
-                names.as_slice(),
+                USER_NAMESPACE_OPTIONS.as_slice(),
             ),
             (systemd::InstanceKind::User, sysctl::State::none(), &[]),
         ] {
@@ -4184,16 +4260,16 @@ mod tests {
 
     #[test]
     fn generated_option_lines() {
-        let build = |instance| {
+        let build = |major, instance| {
             build_test_options(
-                262,
+                major,
                 &instance,
                 &ProcessPrivileges::ROOT,
                 &HardeningOptions::strict(),
             )
         };
-        let system_opts = build(systemd::InstanceKind::System);
-        let user_opts = build(systemd::InstanceKind::User);
+        let system_opts = build(262, systemd::InstanceKind::System);
+        let user_opts = build(262, systemd::InstanceKind::User);
         let outcome = |line| {
             (
                 line,
@@ -4253,6 +4329,7 @@ mod tests {
             "ProtectSystem=strict\0Environment=A=1",
             "ProtectSystem=strict\\",
             "PrivateMounts=false",
+            "PrivateUsers=true",
             "NoNewPrivileges=false",
             "ReadWritePaths=",
             "ReadWritePaths=/etc",
@@ -4303,6 +4380,10 @@ mod tests {
             "IPAddressAllow=0:0:0:0:0:0:0:1",
         ] {
             assert_eq!(outcome(line), (line, false, false));
+        }
+        let old_user = build(252, systemd::InstanceKind::User);
+        for line in ["PrivateUsers=false", "PrivateUsers=yes", "Environment=true"] {
+            assert_eq!(first_unrecognized_option_line(line, &old_user), Some(line));
         }
     }
 

@@ -81,6 +81,8 @@ pub(crate) struct OptionDescription {
     pub updater: Option<&'static dyn OptionUpdater>,
     /// Whether the option reaches the commands run without sandboxing, beyond the effects reaching every command
     pub reaches_unsandboxed_commands: bool,
+    /// Option the service manager needs to enforce this one
+    pub required_option: Option<OptionWithValue>,
 }
 
 impl OptionDescription {
@@ -98,6 +100,7 @@ impl OptionDescription {
             }],
             updater: None,
             reaches_unsandboxed_commands: true,
+            required_option: None,
         }
     }
 
@@ -1162,6 +1165,14 @@ pub(crate) fn build_options(ctx: &OptionContext<'_>) -> Vec<OptionDescription> {
                         DeniableAction::JoinUserNamespace,
                         DeniableAction::InspectUntracedProcess,
                     ]);
+                    // Before v254, a user manager sets up this user namespace only on request:
+                    // https://github.com/systemd/systemd/blob/v254/NEWS#L37
+                    if !ctx.systemd_min_version(254, 0) {
+                        desc.required_option = Some(OptionWithValue {
+                            name: "PrivateUsers",
+                            value: OptionValue::Boolean(true),
+                        });
+                    }
                 }
             }
             if !denied.is_empty() {
@@ -1227,6 +1238,10 @@ fn is_generated_option(line: &str, options: &[OptionDescription]) -> bool {
                             *dynamic_name == name && can_generate(value)
                         })
                 })
+                || option
+                    .required_option
+                    .as_ref()
+                    .is_some_and(|required| required.to_string() == line)
         })
     })
 }

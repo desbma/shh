@@ -128,6 +128,10 @@ impl OptionSpec for ProtectSystem {
         true
     }
 
+    fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
+        ctx.can_use_namespaces()
+    }
+
     fn build(&self, ctx: &OptionContext<'_>) -> OptionDescription {
         let yes_paths = PROTECT_SYSTEM_PATHS.map(|p| ctx.mount_path(p));
         // A path below another one gets no separate mount
@@ -182,6 +186,7 @@ impl OptionSpec for ProtectSystem {
             ],
             updater: None,
             reaches_unsandboxed_commands: false,
+            required_option: None,
         }
     }
 }
@@ -244,6 +249,7 @@ impl OptionSpec for ProtectHome {
             ],
             updater: None,
             reaches_unsandboxed_commands: false,
+            required_option: None,
         }
     }
 }
@@ -295,6 +301,7 @@ impl OptionSpec for PrivateTmp {
             possible_values,
             updater: None,
             reaches_unsandboxed_commands: true,
+            required_option: None,
         }
     }
 }
@@ -676,6 +683,7 @@ impl OptionSpec for ReadOnlyPaths {
             }],
             updater: Some(self),
             reaches_unsandboxed_commands: true,
+            required_option: None,
         }
     }
 }
@@ -828,6 +836,7 @@ impl OptionSpec for InaccessiblePaths {
             // `TemporaryFileSystem=`
             updater: (ctx.is_system_instance() || !ctx.unsandboxed_commands).then_some(self),
             reaches_unsandboxed_commands: true,
+            required_option: None,
         }
     }
 }
@@ -1006,6 +1015,7 @@ impl OptionSpec for NoExecPaths {
             }],
             updater: Some(self),
             reaches_unsandboxed_commands: false,
+            required_option: None,
         }
     }
 }
@@ -1125,6 +1135,7 @@ impl OptionSpec for RestrictAddressFamilies {
             }],
             updater: None,
             reaches_unsandboxed_commands: false,
+            required_option: None,
         }
     }
 }
@@ -1218,6 +1229,7 @@ impl OptionSpec for SocketBindDeny {
             }],
             updater: ctx.hardening_opts.network_firewalling.then_some(self),
             reaches_unsandboxed_commands: true,
+            required_option: None,
         }
     }
 }
@@ -1333,6 +1345,7 @@ impl OptionSpec for IpAddressDeny {
             }],
             updater: Some(self),
             reaches_unsandboxed_commands: true,
+            required_option: None,
         }
     }
 }
@@ -1633,6 +1646,7 @@ impl OptionSpec for CapabilityBoundingSet {
             }],
             updater: None,
             reaches_unsandboxed_commands: false,
+            required_option: None,
         }
     }
 }
@@ -1694,6 +1708,7 @@ impl OptionSpec for SystemCallFilter {
             }],
             updater: None,
             reaches_unsandboxed_commands: false,
+            required_option: None,
         }
     }
 }

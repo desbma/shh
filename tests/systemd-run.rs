@@ -1471,6 +1471,27 @@ with open(sys.argv[1], 'w', buffering=1) as log:
     }
 
     #[test]
+    fn systemd_run_private_users_user_instance_before_254() {
+        // Generate options for a systemd version whose user manager sets up a user namespace only on request, then run
+        // them with the installed one
+        let bin_dir = tempfile::tempdir().unwrap();
+        let path = write_command_stub(
+            bin_dir.path(),
+            "systemctl",
+            "#!/bin/sh\necho 'systemd 252 (252)'\n",
+        );
+        let cmd = ["true"];
+        let output = Command::new(shh_bin())
+            .env("PATH", &path)
+            .args(["run", "-i", "user", "--"])
+            .args(cmd)
+            .unwrap();
+        let sd_opts = suggested_options(&output.stdout);
+        assert!(sd_opts.contains(&"PrivateUsers=true".to_owned()));
+        systemd_run(&cmd, &sd_opts, true);
+    }
+
+    #[test]
     fn systemd_run_write_dev_null() {
         let cmd = ["sh", "-c", ": > /dev/null"];
         for user in [false, true] {

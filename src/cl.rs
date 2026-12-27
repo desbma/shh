@@ -94,7 +94,7 @@ pub(crate) struct HardeningOptions {
     #[arg(long, default_value = "5")]
     pub merge_paths_threshold: NonZeroUsize,
     /// Disable all systemd options except these (case sensitive).
-    /// Other options may be generated when mutating these options to make them compatible with profiling data.
+    /// Other options may be generated as prerequisites or to make these options compatible with profiling data.
     /// For testing only
     #[arg(long, num_args=1..)]
     pub systemd_options: Option<Vec<String>>,
