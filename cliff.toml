@@ -46,7 +46,7 @@ commit_parsers = [
     { message = "^test", group = "<!-- 05 -->🧪 Testing" },
     { message = "^refactor", group = "<!-- 06 -->🚜 Refactor" },
     { message = "^style", group = "<!-- 07 -->🎨 Styling" },
-    { message = "^build", group = "<!-- 08 -->🏗  Build" },
+    { message = "^build", group = "<!-- 08 -->🏗  Build <!-- rumdl-disable-line MD064 -->" },
     { message = "^ci", group = "<!-- 09 -->🤖 Continuous integration" },
     { message = "^chore: version ", skip = true },
     { message = "^chore", group = "<!-- 10 -->🧰 Miscellaneous tasks" },
