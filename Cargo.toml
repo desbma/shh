@@ -2,13 +2,12 @@
 name = "systemd-hardening-helper"
 authors = ["Maxime Desbrus <maxime.desbrus@synacktiv.com>"]
 description = "Automatic systemd service hardening guided by strace profiling"
-readme = "README.md"
 repository = "https://github.com/desbma/shh"
 keywords = ["systemd", "hardening", "strace", "system", "security"]
 categories = ["command-line-utilities"]
 license = "GPL-3.0-only"
 version = "2026.3.8"
-rust-version = "1.91"
+rust-version = "1.100"
 edition = "2024"
 exclude = ["test-env/target"]
 
@@ -74,14 +73,20 @@ generate-extras = ["dep:clap_complete", "dep:clap_mangen"]
 test-env-vm = [] # for integration tests only
 nightly = [] # for benchmarks only
 
+[lints.cargo]
+# https://doc.rust-lang.org/cargo/reference/lints.html
+pedantic = { level = "warn", priority = -1 }
+
 [lints.rust]
 # https://doc.rust-lang.org/rustc/lints/listing/allowed-by-default.html
 ambiguous_negative_literals = "warn"
 closure_returning_async_block = "warn"
+dead_code_pub_in_binary = "warn"
 explicit_outlives_requirements = "warn"
 impl_trait_redundant_captures = "warn"
 missing_docs = "warn"
 non_ascii_idents = "deny"
+raw_borrows_via_references = "warn"
 redundant_imports = "warn"
 redundant_lifetimes = "warn"
 single_use_lifetimes = "warn"
@@ -106,6 +111,7 @@ cfg_not_test = "warn"
 clone_on_ref_ptr = "warn"
 cognitive_complexity = "warn"
 dbg_macro = "warn"
+deprecated_attributes_without_note = "warn"
 empty_enum_variants_with_brackets = "warn"
 expect_used = "warn"
 field_scoped_visibility_modifiers = "warn"
