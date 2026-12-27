@@ -637,7 +637,8 @@ mod tests {
         let unit_path = install_unit(
             service_name,
             &format!(
-                "[Service]\nType=notify\nNotifyAccess=all\nSystemCallFilter=~signalfd4 unlink unlinkat waitid\n\
+                "[Service]\nType=notify\nNotifyAccess=all\n\
+                 SystemCallFilter=~readlink readlinkat signalfd4 unlink unlinkat waitid\n\
                  ExecStart=/bin/sh -c 'trap \"echo x > {dir}/signal/state\" HUP; systemd-notify --ready; \
                  while true; do sleep 0.1; done'\n\
                  ExecReload=/bin/sh -c 'echo x > {dir}/reload/state'\n\

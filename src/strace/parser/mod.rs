@@ -6,7 +6,6 @@ use std::{
     collections::HashSet,
     fs::File,
     io::{BufRead, Write as _},
-    path::Path,
 };
 
 use nix::libc::pid_t;
@@ -43,30 +42,27 @@ pub(crate) enum ProcessEvent {
     Superseded { leader_pid: pid_t, exec_tid: pid_t },
 }
 
-pub(crate) struct LogParser {
-    reader: Box<dyn BufRead>,
+pub(crate) struct LogParser<R> {
+    reader: R,
     log: Option<File>,
     buf: String,
     unfinished_syscalls: Vec<SyscallStart>,
     handled_syscalls: HashSet<&'static str>,
 }
 
-impl LogParser {
+impl<R: BufRead> LogParser<R> {
     pub(crate) fn new(
-        reader: Box<dyn BufRead>,
-        log_path: Option<&Path>,
+        reader: R,
+        log: Option<File>,
         handled_syscalls: HashSet<&'static str>,
-    ) -> anyhow::Result<Self> {
-        let log = log_path
-            .map(|p| File::options().create(true).append(true).open(p))
-            .transpose()?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             reader,
             log,
             buf: String::new(),
             unfinished_syscalls: Vec::new(),
             handled_syscalls,
-        })
+        }
     }
 }
 
@@ -137,7 +133,7 @@ pub(crate) struct SyscallEnd {
     pub ret_detail: Option<ReturnDetail>,
 }
 
-impl Iterator for LogParser {
+impl<R: BufRead> Iterator for LogParser<R> {
     type Item = anyhow::Result<TraceItem>;
 
     /// Yield the next trace item, skipping unparsable lines
@@ -467,7 +463,7 @@ mod tests {
 1       0.000003 <... select resumed>)      = 1 (in [3])",
         );
         let handled = HashSet::from(["select", "clock_gettime"]);
-        let parser = LogParser::new(Box::new(lines), None, handled).unwrap();
+        let parser = LogParser::new(lines, None, handled);
         let syscalls: Vec<Syscall> = parser
             .into_iter()
             .map(|r| match r.unwrap() {
@@ -521,7 +517,7 @@ mod tests {
              1       0.000005 sched_yield() = 0\n",
         );
         let handled = HashSet::from(["rmdir", "unlink"]);
-        let parser = LogParser::new(Box::new(lines), None, handled).unwrap();
+        let parser = LogParser::new(lines, None, handled);
         let items: Vec<TraceItem> = parser.into_iter().collect::<Result<_, _>>().unwrap();
 
         let errno = |name: &str| Some(ReturnDetail::Errno(name.to_owned()));
@@ -571,7 +567,7 @@ mod tests {
              1540       0.000004 +++ killed by SIGABRT (core dumped) +++\n\
              1532       0.000005 +++ superseded by execve in pid 1533 +++\n",
         );
-        let parser = LogParser::new(Box::new(lines), None, HashSet::new()).unwrap();
+        let parser = LogParser::new(lines, None, HashSet::new());
         let items: Vec<TraceItem> = parser.into_iter().collect::<Result<_, _>>().unwrap();
         assert_eq!(
             items,
@@ -597,7 +593,7 @@ mod tests {
              1884       0.000006 [ Process PID=1884 runs in 64 bit mode. ]\n\
              1889       0.000028 [ Process PID=1889 runs in x32 mode. ]\n",
         );
-        let parser = LogParser::new(Box::new(lines), None, HashSet::new()).unwrap();
+        let parser = LogParser::new(lines, None, HashSet::new());
         let items: Vec<TraceItem> = parser.into_iter().collect::<Result<_, _>>().unwrap();
         assert_eq!(
             items,
@@ -623,7 +619,7 @@ mod tests {
         .unwrap() else {
             panic!("Expected a complete execve");
         };
-        let parser = LogParser::new(Box::new(lines), None, handled).unwrap();
+        let parser = LogParser::new(lines, None, handled);
         let items: Vec<TraceItem> = parser.into_iter().collect::<Result<_, _>>().unwrap();
         assert_eq!(
             items,
@@ -1091,7 +1087,7 @@ mod tests {
 mod benchs {
     extern crate test;
 
-    use std::io::BufReader;
+    use std::{io::BufReader, path::Path};
 
     use test::Bencher;
 

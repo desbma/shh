@@ -31,7 +31,7 @@ const HARDENING_FRAGMENT_NAME: &str = "harden";
 const PROFILE_DATA_DIR_PREFIX: &str = concat!(env!("CARGO_BIN_NAME"), "-profile-data_");
 /// Syscall category and syscalls profiling adds to those of a service
 const PROFILING_SYSCALLS: &str =
-    "@debug capget capset flock pipe2 prctl signalfd4 unlink unlinkat waitid";
+    "@debug capget capset flock pipe2 prctl readlink readlinkat signalfd4 unlink unlinkat waitid";
 /// Command line prefix running the command without sandboxing
 /// See <https://www.freedesktop.org/software/systemd/man/255/systemd.service.html#Command%20lines>
 const UNSANDBOXED_PREFIX: char = '+';

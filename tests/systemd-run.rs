@@ -17,6 +17,7 @@ mod tests {
                 self,
                 fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
                 net::{UnixDatagram, UnixListener, UnixStream},
+                process::ExitStatusExt as _,
             },
         },
         path::{Path, PathBuf},
@@ -31,6 +32,7 @@ mod tests {
         assert::{Assert, OutputAssertExt as _},
     };
     use nix::{
+        libc,
         sys::{socket, stat},
         unistd,
     };
@@ -235,6 +237,31 @@ shmid = check(libc.shmget(IPC_PRIVATE, 2 << 20, IPC_CREAT | SHM_HUGETLB | SHM_NO
 check(libc.shmctl(shmid, IPC_RMID, None))
 ";
 
+    /// Strace shell stub that creates the file `$STARTED` then fails before opening its output
+    const FAILING_STRACE_SCRIPT: &str = "#!/bin/sh
+if [ \"$1\" = --version ]
+then
+    echo 'strace -- version 6.6'
+else
+    : > \"$STARTED\"
+    exit 1
+fi
+";
+
+    /// Shell wrapper around the next strace in `PATH` that, when tracing a command, first writes its PID to the file
+    /// `$STRACE_PID` and kills its parent
+    const PARENT_KILLING_STRACE_SCRIPT: &str = "#!/bin/sh
+if [ \"$1\" != --version ]
+then
+    echo $$ > \"$STRACE_PID\"
+    while kill -KILL $PPID 2> /dev/null
+    do
+        sleep 0.01
+    done
+fi
+PATH=${PATH#*:} exec strace \"$@\"
+";
+
     /// Python script writing the name of each signal it receives to a log file, until a stop signal and the signal
     /// following it within 1 s, if any
     const LOG_SIGNALS_SCRIPT: &str = "
@@ -259,8 +286,7 @@ with open(sys.argv[1], 'w', buffering=1) as log:
     const TRACER_CAPS_PROPERTY: &str = "AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH";
 
     /// Unit property relaxing a syscall filter as `shh service start-profile` does
-    const PROFILING_SYSCALL_FILTER_PROPERTY: &str =
-        "SystemCallFilter=@debug capget capset flock pipe2 prctl signalfd4 waitid";
+    const PROFILING_SYSCALL_FILTER_PROPERTY: &str = "SystemCallFilter=@debug capget capset flock pipe2 prctl readlink readlinkat signalfd4 waitid";
 
     /// `shh run` arguments starting the command without the capabilities of `TRACER_CAPS_PROPERTY`
     const DROP_TRACER_CAPS_ARGS: [&str; 2] = ["--drop-caps", "sys_ptrace,dac_read_search"];
@@ -279,6 +305,17 @@ with open(sys.argv[1], 'w', buffering=1) as log:
     /// Path of the tested `shh` binary
     fn shh_bin() -> String {
         env::var("CARGO_BIN_EXE_shh").unwrap_or_else(|_| env!("CARGO_BIN_EXE_shh").to_owned())
+    }
+
+    /// Write a command stub script and return a `PATH` that searches its directory first
+    fn write_command_stub(dir: &Path, name: &str, script: &str) -> OsString {
+        let path = dir.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+        env::join_paths(
+            iter::once(dir.to_owned()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
+        )
+        .unwrap()
     }
 
     /// Parse the systemd options suggested by `shh`, from an output holding nothing else
@@ -1059,6 +1096,115 @@ with open(sys.argv[1], 'w', buffering=1) as log:
     }
 
     #[test]
+    fn run_strace_exit_before_output() {
+        let dir = tempfile::tempdir().unwrap();
+        Command::new(shh_bin())
+            .env(
+                "PATH",
+                write_command_stub(dir.path(), "strace", FAILING_STRACE_SCRIPT),
+            )
+            .env("STARTED", dir.path().join("started"))
+            .args(["run", "--", "true"])
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "The profiled command never started",
+            ));
+    }
+
+    #[test]
+    fn systemd_run_waitid_denied() {
+        // `shh run` cannot wait for the profiled command
+        Command::new("systemd-run")
+            .args(["-P", "-G", "--wait"])
+            .args(["-p", "SystemCallFilter=~waitid:EPERM", "--"])
+            .args([&shh_bin(), "run", "--", "true"])
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("Trace possibly cut short"));
+    }
+
+    #[test]
+    fn run_pid_namespace() {
+        // `/proc` shows the PIDs of the parent namespace
+        Command::new("unshare")
+            .args(["--map-root-user", "--pid", "--fork", "--kill-child"])
+            .args([&shh_bin(), "run", "--", "true"])
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .success();
+    }
+
+    #[test]
+    fn run_error_before_strace() {
+        // strace does not start when the working directory was removed, or when its log cannot be opened
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_command_stub(dir.path(), "strace", FAILING_STRACE_SCRIPT);
+        let started = dir.path().join("started");
+        let working_dir = dir.path().join("cwd");
+        fs::create_dir(&working_dir).unwrap();
+        let mut no_working_dir = Command::new("sh");
+        no_working_dir
+            .args(["-c", r#"cd "$0" && rmdir "$0" && exec "$@""#])
+            .arg(&working_dir)
+            .arg(shh_bin())
+            .args(["run", "--", "true"]);
+        let mut no_log_dir = Command::new(shh_bin());
+        no_log_dir
+            .args(["run", "-l"])
+            .arg(dir.path().join("missing/strace.log"))
+            .args(["--", "true"]);
+        for (mut cmd, error) in [
+            (no_working_dir, "Failed to read current directory"),
+            (no_log_dir, "Failed to open strace log"),
+        ] {
+            cmd.env("PATH", &path)
+                .env("STARTED", &started)
+                .timeout(Duration::from_secs(60))
+                .assert()
+                .code(1)
+                .stderr(predicate::str::contains(error));
+            assert!(!started.exists());
+        }
+    }
+
+    #[test]
+    fn run_killed_before_strace_output() {
+        // strace exits without starting the command when `shh run` is killed before strace opens its output
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("pid");
+        let touched = dir.path().join("touched");
+        let status = process::Command::new(shh_bin())
+            .env(
+                "PATH",
+                write_command_stub(dir.path(), "strace", PARENT_KILLING_STRACE_SCRIPT),
+            )
+            .env("STRACE_PID", &pid_path)
+            .args(["run", "--", "touch"])
+            .arg(&touched)
+            // A strace left behind would keep a captured output open
+            .stdout(process::Stdio::null())
+            .stderr(process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        let pid = fs::read_to_string(&pid_path).unwrap();
+        let strace_proc = Path::new("/proc").join(pid.trim());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while strace_proc.exists() && Instant::now() < deadline {
+            thread::sleep(WRITE_INTERVAL);
+        }
+        let left = strace_proc.exists();
+        if left {
+            Command::new("kill").args(["-KILL", pid.trim()]).unwrap();
+        }
+        assert!(!left);
+        assert!(!touched.exists());
+    }
+
+    #[test]
     fn run_terminal_interrupt() {
         // Ctrl+C in a terminal, reaching a process the profiled command has started
         let dir = tempfile::tempdir().unwrap();
@@ -1268,14 +1414,11 @@ with open(sys.argv[1], 'w', buffering=1) as log:
     fn shh_systemd_min_version() {
         // Exercise the version check independently of the host's systemd version
         let bin_dir = tempfile::tempdir().unwrap();
-        let systemctl = bin_dir.path().join("systemctl");
-        fs::write(&systemctl, "#!/bin/sh\necho 'systemd 251 (251.4-1)'\n").unwrap();
-        fs::set_permissions(&systemctl, Permissions::from_mode(0o755)).unwrap();
-        let path = env::join_paths(
-            iter::once(bin_dir.path().to_owned())
-                .chain(env::split_paths(&env::var_os("PATH").unwrap())),
-        )
-        .unwrap();
+        let path = write_command_stub(
+            bin_dir.path(),
+            "systemctl",
+            "#!/bin/sh\necho 'systemd 251 (251.4-1)'\n",
+        );
         Command::new(shh_bin())
             .env("PATH", &path)
             .args(["run", "--", "true"])
@@ -1290,7 +1433,11 @@ with open(sys.argv[1], 'w', buffering=1) as log:
             .arg("--help")
             .assert()
             .success();
-        fs::write(&systemctl, "#!/bin/sh\necho 'systemd 252 (252)'\n").unwrap();
+        write_command_stub(
+            bin_dir.path(),
+            "systemctl",
+            "#!/bin/sh\necho 'systemd 252 (252)'\n",
+        );
         Command::new(shh_bin())
             .env("PATH", &path)
             .args(["run", "--", "true"])

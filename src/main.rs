@@ -403,18 +403,20 @@ fn main() -> anyhow::Result<()> {
                 .map(|path| profile::ProfileWriter::create(&path).map(|writer| (path, writer)))
                 .transpose()?;
 
+            // Initialize state
+            let working_dir = env::current_dir().context("Failed to read current directory")?;
+            let state = summarize::ProgramState::new(&working_dir, sysctl_state.ipv6_bindv6only);
+
             // Run strace
             let launcher = launcher_args(&drop_caps, argv0.as_deref())?;
             let wrapped = !launcher.is_empty();
             command.splice(..0, launcher);
-            let st = Arc::new(
-                strace::Strace::run(
-                    &command,
-                    strace_log_path,
-                    hardening_opts.network_firewalling,
-                )
-                .context("Failed to setup strace profiling")?,
-            );
+            let (st, strace_output) = strace::Strace::run(
+                &command,
+                strace_log_path,
+                hardening_opts.network_firewalling,
+            )
+            .context("Failed to setup strace profiling")?;
 
             // Start signal handling thread
             // A process spawned past this point would inherit the blocked signals
@@ -440,15 +442,9 @@ fn main() -> anyhow::Result<()> {
                 })
             });
 
-            // Initialize state
-            let working_dir = env::current_dir().context("Failed to read current directory")?;
-            let state = summarize::ProgramState::new(&working_dir, sysctl_state.ipv6_bindv6only);
-
             // Summarize actions
             let handled = summarize::handled_syscall_names();
-            let logs = st
-                .log_lines(handled)
-                .context("Failed to setup strace output reader")?;
+            let logs = strace_output.log_lines(handled);
             let actions = if wrapped {
                 summarize::summarize(summarize::skip_launcher(logs), state)
             } else {

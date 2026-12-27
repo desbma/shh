@@ -2,18 +2,19 @@
 
 use std::{
     collections::HashSet,
-    env,
     ffi::OsString,
-    fs::File,
+    fs::{self, File},
     io::{self, BufReader, IsTerminal as _},
-    os::unix::process::CommandExt as _,
-    path::{Path, PathBuf},
+    os::{fd::AsRawFd as _, unix::process::CommandExt as _},
+    path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::Arc,
+    thread,
 };
 
 use anyhow::Context as _;
 use nix::{
-    sys::{signal, stat::Mode, wait},
+    sys::{signal, wait},
     unistd,
 };
 
@@ -25,10 +26,6 @@ pub(crate) const INJECTED_FAILURES: &[(&str, &str)] = &[("io_uring_setup", "EPER
 pub(crate) struct Strace {
     /// Profiled command, strace being its grandchild
     command: Child,
-    /// Pipe path
-    pipe_path: tempfile::NamedTempFile<()>,
-    /// Strace log mirror path
-    log_path: Option<PathBuf>,
 }
 
 impl Strace {
@@ -37,18 +34,22 @@ impl Strace {
         command: &[OsString],
         log_path: Option<PathBuf>,
         decode_sockets: bool,
-    ) -> anyhow::Result<Self> {
-        // Create named pipe in runtime directory or a temp dir
-        let mut pipe_path_builder = tempfile::Builder::new();
-        pipe_path_builder.prefix("strace_").suffix(".pipe");
-        let pipe_path = if let Some(runtime_dir) =
-            env::var_os("RUNTIME_DIRECTORY").and_then(|rd| env::split_paths(&rd).last())
-        {
-            pipe_path_builder.make_in(runtime_dir, Self::make_pipe)
-        } else {
-            pipe_path_builder.make(Self::make_pipe)
-        }
-        .context("Failed to create strace named pipe")?;
+    ) -> anyhow::Result<(Arc<Self>, StraceOutput)> {
+        let log = log_path
+            .map(|path| {
+                File::options()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .with_context(|| format!("Failed to open strace log {path:?}"))
+            })
+            .transpose()?;
+
+        let (reader, writer) = io::pipe().context("Failed to create strace pipe")?;
+        // `/proc` may show the PIDs of a parent PID namespace
+        let output_path = fs::canonicalize("/proc/self/fd")
+            .context("Failed to resolve file descriptor directory")?
+            .join(writer.as_raw_fd().to_string());
 
         // By default an injection replaces the call with an invalid syscall number, for which a seccomp filter may kill
         // the process
@@ -88,11 +89,10 @@ impl Strace {
                 } else {
                     "decode-fds=path,pidfd"
                 },
-                "--output-append-mode",
                 "-o",
-                #[expect(clippy::unwrap_used)]
-                pipe_path.path().to_str().unwrap(),
             ])
+            // strace closes its output in the traced command only if it opened that output by path
+            .arg(output_path)
             .args(injections)
             .arg("--")
             .args(command)
@@ -106,15 +106,14 @@ impl Strace {
             .spawn()
             .context("Failed to start strace")?;
 
-        Ok(Self {
-            command: child,
-            pipe_path,
-            log_path,
-        })
-    }
-
-    fn make_pipe(path: &Path) -> io::Result<()> {
-        unistd::mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR).map_err(Into::into)
+        let st = Arc::new(Self { command: child });
+        let output = StraceOutput {
+            st: Arc::clone(&st),
+            reader,
+            writer,
+            log,
+        };
+        Ok((st, output))
     }
 
     pub(crate) fn stop(&self) {
@@ -169,19 +168,64 @@ impl Strace {
         }
         Ok(())
     }
-
-    pub(crate) fn log_lines(
-        &self,
-        handled_syscalls: HashSet<&'static str>,
-    ) -> anyhow::Result<LogParser> {
-        let reader = BufReader::new(File::open(self.pipe_path.path())?);
-        LogParser::new(Box::new(reader), self.log_path.as_deref(), handled_syscalls)
-    }
 }
 
 impl Drop for Strace {
     fn drop(&mut self) {
         let _ = self.command.kill();
         let _ = self.command.wait();
+    }
+}
+
+/// Output pipe and log of a running strace
+pub(crate) struct StraceOutput {
+    /// Strace writing the output
+    st: Arc<Strace>,
+    /// Read end of the output pipe
+    reader: io::PipeReader,
+    /// Write end of the output pipe, to hold until strace has opened its path in `/proc`
+    writer: io::PipeWriter,
+    /// Strace log mirror
+    log: Option<File>,
+}
+
+impl StraceOutput {
+    /// Parse the output, up to the exit of strace
+    pub(crate) fn log_lines(
+        self,
+        handled_syscalls: HashSet<&'static str>,
+    ) -> LogParser<BufReader<io::PipeReader>> {
+        // Once the command has exited, strace has opened the pipe or never will
+        thread::spawn(move || {
+            if let Err(err) = self.st.wait_command() {
+                log::error!("Trace possibly cut short: {err:#}");
+                self.st.stop();
+            }
+            drop(self.writer);
+        });
+        LogParser::new(BufReader::new(self.reader), self.log, handled_syscalls)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, time::Duration};
+
+    use super::*;
+
+    #[test]
+    fn log_lines_command_exit_before_pipe_open() {
+        let (reader, writer) = io::pipe().unwrap();
+        let output = StraceOutput {
+            st: Arc::new(Strace {
+                command: Command::new("true").spawn().unwrap(),
+            }),
+            reader,
+            writer,
+            log: None,
+        };
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(output.log_lines(HashSet::new()).count()));
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(10)), Ok(0));
     }
 }
