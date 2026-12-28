@@ -2,8 +2,11 @@
 
 #
 # Host requirements:
-#   Debian/Ubuntu: apt install debootstrap systemd-container qemu-system-x86 virtiofsd
-#   Arch Linux:    pacman -S debootstrap systemd qemu-system-x86 virtiofsd
+#   Debian/Ubuntu: apt install debootstrap openssh-client systemd-container qemu-system-x86 virtiofsd
+#   Arch Linux:    pacman -S debootstrap openssh systemd qemu-system-x86 virtiofsd
+# Additional host requirements for the arch target:
+#   Debian/Ubuntu: apt install arch-install-scripts archlinux-keyring makepkg pacman-package-manager
+#   Arch Linux:    pacman -S arch-install-scripts
 #
 
 set -o pipefail
@@ -22,44 +25,89 @@ readonly TARGET_DIR="${TARGET_DIR:-${PROJECT_DIR}/test-env/target/${TARGET_DISTR
 MACHINE_NAME="ssh-test-env-setup-$(echo "${TARGET_DIR}" | md5sum | head -c 12)"
 readonly MACHINE_NAME
 
-if [ "${TARGET_DISTRIBUTION}" != "debian-trixie" ] && [ "${TARGET_DISTRIBUTION}" != "debian-sid" ]
-then
-    echo "Unsupported target distribution: ${TARGET_DISTRIBUTION} (only debian-trixie and debian-sid are supported)" >&2
-    exit 1
-fi
+case "${TARGET_DISTRIBUTION}" in
+    arch) readonly UPDATE_COMMAND='pacman -Syu --noconfirm' ;;
+    debian-trixie|debian-sid) readonly UPDATE_COMMAND='apt-get update -qq && apt-get upgrade -qq -y' ;;
+    *)
+        echo "Unsupported target distribution: ${TARGET_DISTRIBUTION} (only debian-trixie, debian-sid and arch are supported)" >&2
+        exit 1
+        ;;
+esac
 
 if [ -f "${TARGET_DIR}/etc/os-release" ]
 then
     echo "Target already exists at ${TARGET_DIR}, updating packages" >&2
-    sudo systemd-nspawn --machine="${MACHINE_NAME}" -D "${TARGET_DIR}" --bind-ro=/etc/resolv.conf --pipe apt-get update -qq < /dev/null
-    sudo systemd-nspawn --machine="${MACHINE_NAME}" -D "${TARGET_DIR}" --bind-ro=/etc/resolv.conf --pipe apt-get upgrade -qq -y < /dev/null
+    sudo systemd-nspawn --machine="${MACHINE_NAME}" -D "${TARGET_DIR}" --bind-ro=/etc/resolv.conf --pipe sh -c "${UPDATE_COMMAND}" < /dev/null
     exit 0
 fi
 
-readonly PACKAGES=(
-    busybox
-    ca-certificates
-    caddy
-    curl
-    dbus
-    dbus-user-session
-    gcc-multilib
-    iputils-ping
-    iproute2
-    linux-image-amd64
-    kmod
-    polkitd
-    python3
-    strace
-    systemd-resolved
-    weborf-daemon
-)
+if [ "${TARGET_DISTRIBUTION}" = "arch" ]
+then
+    readonly PACKAGES=(
+        base
+        busybox
+        caddy
+        curl
+        gcc
+        lib32-gcc-libs
+        linux
+        mkinitcpio
+        polkit
+        python
+        strace
+    )
+    # shellcheck disable=SC2016  # Expanded by pacman
+    readonly MIRROR='Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch'
+    readonly KEYRING_DIR="${TARGET_DIR}/etc/pacman.d/gnupg"
 
-# Without a terminal as standard input, wget does not write wget-log files to the current directory
-sudo debootstrap \
-    --include="$(IFS=,; echo "${PACKAGES[*]}")" \
-    "${TARGET_DISTRIBUTION#debian-}" \
-    "${TARGET_DIR}" < /dev/null
+    # Configure target repositories without using the host's configuration
+    PACMAN_CONF="$(mktemp)"
+    readonly PACMAN_CONF
+    trap 'rm -f "${PACMAN_CONF}"' EXIT
+    cat > "${PACMAN_CONF}" << EOF
+[options]
+Architecture = x86_64
+GPGDir = ${KEYRING_DIR}
+ParallelDownloads = 5
+SigLevel = Required DatabaseOptional
+[core]
+${MIRROR}
+[extra]
+${MIRROR}
+EOF
+
+    sudo pacman-key --gpgdir "${KEYRING_DIR}" --init
+    sudo pacman-key --gpgdir "${KEYRING_DIR}" --populate archlinux
+    # Stop the agent pacman-key leaves running
+    sudo gpgconf --homedir "${KEYRING_DIR}" --kill all
+    sudo pacstrap -C "${PACMAN_CONF}" -M "${TARGET_DIR}" --needed "${PACKAGES[@]}" < /dev/null
+    echo "${MIRROR}" | sudo tee "${TARGET_DIR}/etc/pacman.d/mirrorlist" > /dev/null
+else
+    readonly PACKAGES=(
+        busybox
+        ca-certificates
+        caddy
+        curl
+        dbus
+        dbus-user-session
+        gcc-multilib
+        iputils-ping
+        iproute2
+        linux-image-amd64
+        kmod
+        polkitd
+        python3
+        strace
+        systemd-resolved
+        weborf-daemon
+    )
+
+    # Without a terminal as standard input, wget does not write wget-log files to the current directory
+    sudo debootstrap \
+        --include="$(IFS=,; echo "${PACKAGES[*]}")" \
+        "${TARGET_DISTRIBUTION#debian-}" \
+        "${TARGET_DIR}" < /dev/null
+fi
 
 sudo systemd-nspawn --machine="${MACHINE_NAME}" -D "${TARGET_DIR}" --pipe useradd --create-home --shell /bin/bash testuser < /dev/null
 sudo mkdir -p "${TARGET_DIR}/var/lib/systemd/linger"

@@ -4506,6 +4506,8 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
         let bin = dir.path().join("shh");
         fs::copy(shh_bin(), &bin).unwrap();
         let profile = dir.path().join("profile");
+        // The message names the resolved path, and /usr/sbin is a symlink on some distributions
+        let helper = fs::canonicalize("/usr/sbin/unix_chkpwd").unwrap();
         for run_args in [&[][..], &["-p", profile.to_str().unwrap()]] {
             Command::new("systemd-run")
                 .args(["-P", "--wait", "-G", "-q", "-p", &format!("User={user}"), "--"])
@@ -4515,9 +4517,9 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
                 .args(["--", "/usr/sbin/unix_chkpwd", &user, "chkexpiry"])
                 .assert()
                 .failure()
-                .stderr(predicate::str::contains(
-                    r#"Executing "/usr/sbin/unix_chkpwd" may grant privileges, which a tracer lacking CAP_SYS_PTRACE voids"#,
-                ));
+                .stderr(predicate::str::contains(format!(
+                    "Executing {helper:?} may grant privileges, which a tracer lacking CAP_SYS_PTRACE voids"
+                )));
         }
         assert!(fs::read(&profile).unwrap().is_empty());
     }

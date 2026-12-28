@@ -1,7 +1,7 @@
 #!/bin/bash -eu
 
 #
-# Host requirements: qemu-system-x86, virtiofsd, systemd (>= 256)
+# Host requirements: openssh, qemu-system-x86, virtiofsd, systemd (>= 256)
 #
 
 set -o pipefail
@@ -32,6 +32,7 @@ require_binary() {
 
 # Names and paths systemd-vmspawn and the binaries it runs are looked up by
 require_binary systemd-vmspawn
+require_binary ssh-keygen
 require_binary qemu qemu-kvm /usr/libexec/qemu-kvm qemu-system-x86_64
 require_binary virtiofsd /usr/libexec/virtiofsd /usr/lib/virtiofsd
 
@@ -51,8 +52,11 @@ sudo mount -t overlay overlay \
     "${EPHEMERAL}/merged"
 
 KERNELS=("${TARGET_DIR}"/boot/vmlinuz-*)
-INITRDS=("${TARGET_DIR}"/boot/initrd.img-*)
-readonly KERNEL="${KERNELS[0]}" INITRD="${INITRDS[0]}"
+readonly KERNEL="${KERNELS[0]}"
+case "${DISTRIBUTION}" in
+    arch) readonly INITRD="${TARGET_DIR}/boot/initramfs-${KERNEL##*/vmlinuz-}.img" ;;
+    *) readonly INITRD="${TARGET_DIR}/boot/initrd.img-${KERNEL##*/vmlinuz-}" ;;
+esac
 
 # Build wrapper script in /root/ (not /tmp/ which systemd
 # mounts as tmpfs, hiding anything written there)
@@ -65,7 +69,9 @@ readonly VMRESULT="/src/test-env/.vmtest-$$"
             *)        break ;;
         esac
     done
-    echo 'systemctl start systemd-networkd.service systemd-resolved.service systemd-logind.service'
+    # Wait for testuser's user manager, which logind only queues and Arch refuses until systemd-user-sessions has run
+    # shellcheck disable=SC2016  # Expanded inside the VM
+    echo 'systemctl start systemd-user-sessions.service systemd-networkd.service systemd-resolved.service systemd-logind.service "user@$(id -u testuser).service"'
     # For tests needing filesystem features the virtiofs root lacks, like O_TMPFILE
     echo 'mkdir -p /mnt/tmp && mount -t tmpfs tmpfs /mnt/tmp'
     printf 'mkdir -p %q\nexec %s >%q/stdout 2>%q/stderr\n' \
