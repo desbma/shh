@@ -4499,6 +4499,12 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
     }
 
     #[test]
+    fn systemd_run_proc_subset() {
+        // A service of the test user whose `/proc` lacks `/proc/sys`
+        profile_and_run_as_test_user(&["test", "!", "-e", "/proc/sys"], &["ProcSubset=pid"]);
+    }
+
+    #[test]
     fn systemd_run_set_id_helper_without_tracer_capability() {
         // A set-group-ID program in a service of the test user, profiled while strace lacks CAP_SYS_PTRACE
         let user = env::var("TEST_USER").unwrap();
