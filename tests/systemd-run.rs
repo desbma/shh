@@ -958,6 +958,22 @@ with open(sys.argv[1], 'w', buffering=1) as log:
     }
 
     #[test]
+    fn list_systemd_options_matches_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_command_stub(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\necho 'systemd 263 (263)'\n",
+        );
+        Command::new(shh_bin())
+            .env("PATH", path)
+            .arg("list-systemd-options")
+            .assert()
+            .success()
+            .stdout(concat!(include_str!("../systemd_options.md"), "\n"));
+    }
+
+    #[test]
     #[serial(root_listing)]
     fn run_matches_merge_profile_data() {
         // Generate options with `shh run` directly, as when merging profile data, for option sets covering every
@@ -1375,24 +1391,44 @@ with open(sys.argv[1], 'w', buffering=1) as log:
         shh(&["run", "-p", "profile", "--", "true"])
             .assert()
             .success();
-        fs::copy(dir.path().join("profile"), dir.path().join("profile_copy")).unwrap();
-        let output = shh(&["merge-profile-data", "--", "profile_copy"]).unwrap();
         // A failed write keeps the profile
         shh(&["merge-profile-data", "-o", ".", "--", "profile"])
             .assert()
             .failure()
             .stderr(predicate::str::contains("Failed to write"));
-        shh(&["merge-profile-data", "-o", "options", "--", "profile"])
+        shh(&["merge-profile-data", "-o", "merged", "--", "profile"])
             .assert()
             .success()
             .stdout("");
-        assert_eq!(
-            fs::read_to_string(dir.path().join("options"))
-                .unwrap()
-                .lines()
-                .collect::<Vec<_>>(),
-            suggested_options(&output.stdout)
-        );
+        assert!(fs::exists(dir.path().join("merged")).unwrap());
+        assert!(!fs::exists(dir.path().join("profile")).unwrap());
+    }
+
+    #[test]
+    fn merge_profile_data_unsandboxed_command_not_run() {
+        // The user manager fails to start an unsandboxed command of a unit with a `TemporaryFileSystem=`, even one that
+        // has not run while profiled
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        for (args, empty_mounts) in [(&[][..], true), (&["+?/nonexistent"], false)] {
+            Command::new(shh_bin())
+                .args(["run", "-p"])
+                .arg(&profile)
+                .args(["--", "cat", "/etc/hostname"])
+                .assert()
+                .success();
+            let output = Command::new(shh_bin())
+                .args(["merge-profile-data", "-i", "user", "-w", "--"])
+                .arg(&profile)
+                .args(args)
+                .unwrap();
+            assert_eq!(
+                suggested_options(&output.stdout)
+                    .iter()
+                    .any(|o| o.starts_with("TemporaryFileSystem=")),
+                empty_mounts && !apparmor_restricts_user_namespaces()
+            );
+        }
     }
 
     #[test]

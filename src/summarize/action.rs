@@ -47,6 +47,8 @@ pub(crate) enum ProgramAction {
     InspectTracedProcess,
     /// Access resources of a process outside the trace
     InspectUntracedProcess,
+    /// Start of a service instance, before its commands
+    InstanceStart,
     /// Join a user namespace, or a namespace of unknown type
     JoinUserNamespace,
     /// Send a signal requiring `CAP_KILL` to another process
@@ -226,14 +228,10 @@ impl FromStr for SocketType {
     }
 }
 
-/// Split actions at the start of the last command, a slice without `CommandStart` being a single command
-pub(crate) fn split_last_command(
-    actions: &[ProgramAction],
-) -> (&[ProgramAction], &[ProgramAction]) {
-    actions.split_at(
-        actions
-            .iter()
-            .rposition(|a| matches!(a, ProgramAction::CommandStart))
-            .unwrap_or(0),
-    )
+/// Split actions before the last marker, or at the start if absent
+pub(crate) fn split_at_last<'a>(
+    actions: &'a [ProgramAction],
+    marker: &ProgramAction,
+) -> (&'a [ProgramAction], &'a [ProgramAction]) {
+    actions.split_at(actions.iter().rposition(|a| a == marker).unwrap_or(0))
 }

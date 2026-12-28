@@ -25,7 +25,17 @@ pub(crate) struct Args {
 }
 
 /// How hard we should harden
-#[derive(Debug, Clone, Default, clap::ValueEnum, strum::Display)]
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    Eq,
+    PartialEq,
+    clap::ValueEnum,
+    strum::Display,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 #[strum(serialize_all = "snake_case")]
 #[expect(clippy::arbitrary_source_item_ordering)]
 pub(crate) enum HardeningMode {
@@ -74,7 +84,7 @@ pub(crate) enum TracerCapability {
     SysPtrace,
 }
 
-#[derive(Debug, clap::Parser)]
+#[derive(Debug, Eq, PartialEq, clap::Parser, serde::Serialize, serde::Deserialize)]
 pub(crate) struct HardeningOptions {
     /// How hard we should harden
     #[arg(short, long, default_value_t, value_enum)]
@@ -205,7 +215,7 @@ pub(crate) enum Action {
         instance: ServiceInstance,
         #[command(flatten)]
         hardening_opts: HardeningOptions,
-        /// Write the generated options to this file instead of the standard output
+        /// Write the merged profile data to this file instead of generating systemd options
         #[arg(short, long)]
         output_path: Option<PathBuf>,
         /// Profile data paths, in service command execution order, each prefixed with '+' if the service manager
@@ -238,7 +248,8 @@ pub(crate) enum Action {
 
 #[derive(Debug, clap::Parser)]
 pub(crate) struct Service {
-    /// Service unit name
+    /// Service unit name.
+    /// For template instances, commands also affect the template and its other running instances.
     pub name: String,
     #[command(flatten)]
     pub instance: ServiceInstance,

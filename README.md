@@ -83,6 +83,8 @@ To harden a system unit named `SERVICE.service`:
 2. Use the service normally for a while, trying to cover as much features and use cases as possible.
 3. Run `shh service finish-profile SERVICE -a`. The service will be restarted with a hardened configuration built from previous runtime profiling, to allow it to run safely as was observed during the profiling period, and to deny other dangerous system actions.
 
+If `SERVICE` is an instance of a template, like `foo@bar`, all the running instances of the template are profiled and restarted with it, and the hardened configuration applies to the whole template.
+
 Run `shh -h` for full command line reference, or append `-h` to a subcommand to get help.
 
 > [!WARNING]

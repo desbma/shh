@@ -21,12 +21,10 @@ use crate::{
     cl::HardeningOptions,
     summarize::{
         ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, PathWalk, ProgramAction,
-        SchedulingPolicy, SocketFamily, SocketType, split_last_command, traverse_path_within,
+        SchedulingPolicy, SocketFamily, SocketType, split_at_last, traverse_path_within,
     },
     sysctl,
-    systemd::{
-        self, KernelVersion, SystemdVersion, config::raw_words, options::specs::OPTION_SPECS,
-    },
+    systemd::{self, KernelVersion, SystemdVersion, options::specs::OPTION_SPECS},
 };
 
 /// Paths `ProtectSystem=yes` puts a read-only entry on
@@ -43,9 +41,6 @@ const IGNORE_MISSING_PREFIX: &str = "-";
 
 // Syscall groups generated at build time
 include!(concat!(env!("OUT_DIR"), "/systemd_syscall_groups.rs"));
-
-/// Name of an option an updater can generate, and check of its value
-pub(crate) type DynamicOption = (&'static str, fn(&str) -> bool);
 
 /// Callbacks making an option compatible with the profiled commands
 pub(crate) trait OptionUpdater: fmt::Debug {
@@ -70,7 +65,7 @@ pub(crate) trait OptionUpdater: fmt::Debug {
     fn options(&self, effect: &OptionValueEffect) -> Vec<OptionWithValue>;
 
     /// List the options the updater can generate besides the described one
-    fn dynamic_options(&self) -> &'static [DynamicOption];
+    fn dynamic_options(&self) -> &'static [&'static str];
 }
 
 /// Systemd option with its possible values, and their effect
@@ -153,16 +148,14 @@ impl OptionDescription {
                 }
             }
         }
-        if let Some(updater) = &self.updater {
-            let mut first = true;
-            for (new_opt_name, _) in updater.dynamic_options() {
-                if first {
-                    writeln!(
-                        w,
-                        "{MARKDOWN_IDENT}- to support this option, other options may be dynamically enabled:",
-                    )?;
-                    first = false;
-                }
+        if let Some(updater) = &self.updater
+            && let names @ [_, ..] = updater.dynamic_options()
+        {
+            writeln!(
+                w,
+                "{MARKDOWN_IDENT}- to support this option, other options may be dynamically enabled:",
+            )?;
+            for new_opt_name in names {
                 writeln!(
                     w,
                     "{MARKDOWN_IDENT}{MARKDOWN_IDENT}- [`{new_opt_name}`](https://www.freedesktop.org/software/systemd/man/latest/systemd.directives.html#{new_opt_name}=)"
@@ -229,27 +222,6 @@ impl OptionValue {
             mode,
             paths: Some(mount),
         }))
-    }
-}
-
-impl ListOptionValue {
-    /// Check whether an option value holds only elements of this list, or only paths if it is a path list
-    fn can_generate(&self, value: &str) -> bool {
-        if self.value_if_empty == Some(value) {
-            return true;
-        }
-        let Some(elems) = value.strip_prefix(self.option_prefix) else {
-            return false;
-        };
-        if self.paths.is_some() {
-            return parse_path_list(elems, self.elem_prefix, self.elem_suffix).is_some();
-        }
-        !(self.repeat_option && elems.contains(' '))
-            && elems.split(' ').all(|elem| {
-                elem.strip_prefix(self.elem_prefix)
-                    .and_then(|elem| elem.strip_suffix(self.elem_suffix))
-                    .is_some_and(|elem| self.values.iter().any(|v| v == elem))
-            })
     }
 }
 
@@ -366,7 +338,7 @@ pub(crate) struct EmptyPathDescription {
     pub exceptions_ro: Vec<PathBuf>,
     /// Read/write paths below base
     pub exceptions_rw: Vec<PathBuf>,
-    /// Whether the commands of a service share the content of the base
+    /// Whether the commands of a service instance share the content of the base
     pub shared: bool,
 }
 
@@ -701,14 +673,16 @@ impl OptionValueEffect {
                 let was_created = |path: &Path| {
                     let creates =
                         |a: &ProgramAction| matches!(a, ProgramAction::Create(p) if p == path);
-                    if empty_paths.shared {
-                        prev_actions.iter().any(creates)
+                    let sharing_start = if empty_paths.shared {
+                        ProgramAction::InstanceStart
                     } else {
-                        let (earlier_commands, last_command) = split_last_command(prev_actions);
-                        // A creation of an entry an earlier command created may be an open expecting its content,
-                        // which this mount lacks
-                        last_command.iter().any(creates) && !earlier_commands.iter().any(creates)
-                    }
+                        ProgramAction::CommandStart
+                    };
+                    let (earlier_actions, sharing_actions) =
+                        split_at_last(prev_actions, &sharing_start);
+                    // A creation of an entry already created on another mount may be an open expecting its content,
+                    // which this mount lacks
+                    sharing_actions.iter().any(creates) && !earlier_actions.iter().any(creates)
                 };
                 // A path created on the empty base, outside the exceptions mounting existing host entries
                 let created = |path: &Path| empty_paths.covers_for_read(path) && was_created(path);
@@ -952,7 +926,9 @@ impl fmt::Display for OptionWithValue {
     }
 }
 
-/// Privileges of the process generating options
+/// Privileges the profiled commands start with
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ProcessPrivileges {
     /// Effective user ID is 0
     pub root: bool,
@@ -1085,37 +1061,6 @@ fn path_entry(prefix: &str, path: &str, suffix: &str) -> String {
     }
 }
 
-/// Check whether an option value holds only paths ignored if missing
-fn is_optional_path_list(value: &str) -> bool {
-    parse_path_list(value, IGNORE_MISSING_PREFIX, "").is_some()
-}
-
-/// Parse absolute paths formatted by `path_entry`, or return `None` if formatting them gives another text
-fn parse_path_list(value: &str, prefix: &str, suffix: &str) -> Option<Vec<String>> {
-    let paths: Vec<_> = raw_words(value)
-        .ok()?
-        .iter()
-        .map(|word| {
-            let entry = word
-                .strip_prefix('"')
-                .and_then(|word| word.strip_suffix('"'))
-                .unwrap_or(word)
-                .replace(r"\:", ":")
-                .replace(r"\\", r"\")
-                .replace("%%", "%");
-            let path = Path::new(entry.strip_prefix(prefix)?.strip_suffix(suffix)?);
-            option_value_text(path)
-                .filter(|_| path.is_absolute())
-                .map(ToOwned::to_owned)
-        })
-        .collect::<Option<_>>()?;
-    let formatted = paths
-        .iter()
-        .map(|path| path_entry(prefix, path, suffix))
-        .join(" ");
-    (!paths.is_empty() && formatted == value).then_some(paths)
-}
-
 fn action_path_exception(action_path: PathBuf) -> PathBuf {
     if action_path
         .symlink_metadata()
@@ -1213,40 +1158,4 @@ pub(crate) fn build_options(ctx: &OptionContext<'_>) -> Vec<OptionDescription> {
                 .is_none_or(|whitelist| whitelist.iter().any(|wo| desc.name == wo))
         })
         .collect()
-}
-
-/// Find the first line that no described option can generate
-pub(crate) fn first_unrecognized_option_line<'a>(
-    text: &'a str,
-    options: &[OptionDescription],
-) -> Option<&'a str> {
-    // Unlike `lines`, this keeps a carriage return, which ends a line for systemd
-    text.split('\n')
-        .find(|line| !text.is_empty() && !is_generated_option(line, options))
-}
-
-/// Check whether a described option can generate a line
-fn is_generated_option(line: &str, options: &[OptionDescription]) -> bool {
-    line.split_once('=').is_some_and(|(name, value)| {
-        options.iter().any(|option| {
-            (option.name == name
-                && option.possible_values.iter().any(|desc| match &desc.value {
-                    OptionValue::List(list) => list.can_generate(value),
-                    OptionValue::Boolean(expected) => value.parse() == Ok(*expected),
-                    OptionValue::String(expected) => value == expected,
-                }))
-                || option.updater.is_some_and(|updater| {
-                    updater
-                        .dynamic_options()
-                        .iter()
-                        .any(|(dynamic_name, can_generate)| {
-                            *dynamic_name == name && can_generate(value)
-                        })
-                })
-                || option
-                    .required_option
-                    .as_ref()
-                    .is_some_and(|required| required.to_string() == line)
-        })
-    })
 }

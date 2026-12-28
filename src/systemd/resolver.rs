@@ -65,14 +65,14 @@ fn update_for_actions(
     Some(changed)
 }
 
-/// Check how compatible an effect of an option is with program actions, a working directory, and the host paths the
+/// Check how compatible an effect of an option is with program actions, working directories, and the host paths the
 /// options resolved before it require
 fn actions_compatible(
     eff: &OptionValueEffect,
     opt: &OptionDescription,
     all_actions: &[ProgramAction],
     sandboxed_actions: &[ProgramAction],
-    working_dir: &Path,
+    working_dirs: &[&Path],
     required_paths: &[&Path],
 ) -> ActionOptionEffectCompatibility {
     let updater = opt.updater;
@@ -106,35 +106,27 @@ fn actions_compatible(
                 changed |= exceptions_changed;
             }
             // Checked after the actions, which can add the exceptions keeping the working directory
-            if !subeff.allows_working_dir(working_dir, actions) {
-                let Some(new_subeff) =
-                    updater.and_then(|updater| updater.kept_path_effect(subeff, working_dir))
-                else {
-                    log::debug!(
-                        "Option effect {subeff:?} is incompatible with working directory {working_dir:?}"
-                    );
-                    return ActionOptionEffectCompatibility::Incompatible;
+            for (path, is_working_dir) in working_dirs
+                .iter()
+                .map(|p| (p, true))
+                .chain(required_paths.iter().map(|p| (p, false)))
+            {
+                let kept = if is_working_dir {
+                    subeff.allows_working_dir(path, actions)
+                } else {
+                    subeff.keeps_required_path(path)
                 };
-                log::debug!(
-                    "Option effect {subeff:?} is incompatible with working directory {working_dir:?}, changing effect to {new_subeff:?}"
-                );
-                *subeff = Cow::Owned(new_subeff);
-                changed = true;
-            }
-            for path in required_paths {
-                if subeff.keeps_required_path(path) {
+                if kept {
                     continue;
                 }
                 let Some(new_subeff) =
                     updater.and_then(|updater| updater.kept_path_effect(subeff, path))
                 else {
-                    log::debug!(
-                        "Option effect {subeff:?} is incompatible with required path {path:?}"
-                    );
+                    log::debug!("Option effect {subeff:?} is incompatible with path {path:?}");
                     return ActionOptionEffectCompatibility::Incompatible;
                 };
                 log::debug!(
-                    "Option effect {subeff:?} is incompatible with required path {path:?}, changing effect to {new_subeff:?}"
+                    "Option effect {subeff:?} is incompatible with path {path:?}, changing effect to {new_subeff:?}"
                 );
                 *subeff = Cow::Owned(new_subeff);
                 changed = true;
@@ -166,7 +158,7 @@ fn resolve_list(
     effects: &[OptionValueEffect],
     actions: &[ProgramAction],
     sandboxed_actions: &[ProgramAction],
-    working_dir: &Path,
+    working_dirs: &[&Path],
     required_paths: &[&Path],
 ) -> Option<Vec<OptionWithValue>> {
     debug_assert_eq!(list.values.len(), effects.len());
@@ -178,7 +170,7 @@ fn resolve_list(
             opt,
             actions,
             sandboxed_actions,
-            working_dir,
+            working_dirs,
             required_paths,
         );
         let enable_opt_val = match list.mode {
@@ -222,7 +214,7 @@ pub(crate) fn resolve(
     opts: &Vec<OptionDescription>,
     actions: &[ProgramAction],
     sandboxed_actions: &[ProgramAction],
-    working_dir: &Path,
+    working_dirs: &[&Path],
     hardening_opts: &HardeningOptions,
 ) -> Vec<OptionWithValue> {
     log::info!(
@@ -247,7 +239,7 @@ pub(crate) fn resolve(
                         opt,
                         actions,
                         sandboxed_actions,
-                        working_dir,
+                        working_dirs,
                         &required_paths,
                     ) {
                         ActionOptionEffectCompatibility::Compatible => {
@@ -273,7 +265,7 @@ pub(crate) fn resolve(
                         effects,
                         actions,
                         sandboxed_actions,
-                        working_dir,
+                        working_dirs,
                         &required_paths,
                     ) else {
                         continue;
@@ -320,7 +312,6 @@ mod tests {
         sysctl,
         systemd::{
             self, KernelVersion, OptionContext, ProcessPrivileges, SystemdVersion, build_options,
-            first_unrecognized_option_line,
         },
     };
 
@@ -447,12 +438,6 @@ mod tests {
         )
     }
 
-    /// Assert that the described options can generate each resolved one
-    fn assert_generated(resolved: &[OptionWithValue], opts: &[OptionDescription]) {
-        let text = resolved.iter().join("\n");
-        assert_eq!(first_unrecognized_option_line(&text, opts), None);
-    }
-
     /// Resolve options for the actions of sandboxed commands
     fn resolve(
         opts: &Vec<OptionDescription>,
@@ -460,9 +445,7 @@ mod tests {
         working_dir: &Path,
         hardening_opts: &HardeningOptions,
     ) -> Vec<OptionWithValue> {
-        let resolved = super::resolve(opts, actions, actions, working_dir, hardening_opts);
-        assert_generated(&resolved, opts);
-        resolved
+        super::resolve(opts, actions, actions, &[working_dir], hardening_opts)
     }
 
     /// Resolve options, and format them
@@ -485,15 +468,16 @@ mod tests {
         sandboxed_actions: &[ProgramAction],
         hardening_opts: &HardeningOptions,
     ) -> Vec<String> {
-        let resolved = super::resolve(
+        super::resolve(
             opts,
             actions,
             sandboxed_actions,
-            Path::new("/"),
+            &[Path::new("/")],
             hardening_opts,
-        );
-        assert_generated(&resolved, opts);
-        resolved.iter().map(ToString::to_string).collect()
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect()
     }
 
     /// Tell whether `CapabilityBoundingSet` drops a capability for program actions on a kernel version
@@ -801,6 +785,43 @@ mod tests {
                     expected_across
                 );
             }
+        }
+    }
+
+    #[test]
+    fn resolve_private_tmp_across_instances() {
+        let _ = simple_logger::SimpleLogger::new().init();
+
+        let (opts, hardening_opts) = test_options_within(
+            tempfile::tempdir().unwrap().path(),
+            &SystemdVersion::new(257, 0),
+            &["PrivateTmp"],
+            HardeningOptions::standard(),
+        );
+        // The commands of an instance share the entries they create, which another instance lacks, and a creation
+        // may open the entry of an earlier instance
+        for (other_instance, creates, expected) in [
+            (false, false, ["PrivateTmp=true"].as_slice()),
+            (true, false, &[]),
+            (true, true, &[]),
+        ] {
+            let mut actions = vec![
+                ProgramAction::InstanceStart,
+                ProgramAction::CommandStart,
+                ProgramAction::Create("/tmp/data".into()),
+            ];
+            if other_instance {
+                actions.push(ProgramAction::InstanceStart);
+            }
+            actions.push(ProgramAction::CommandStart);
+            if creates {
+                actions.push(ProgramAction::Create("/tmp/data".into()));
+            }
+            actions.push(ProgramAction::Read("/tmp/data".into()));
+            assert_eq!(
+                resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
+                expected
+            );
         }
     }
 
@@ -2535,19 +2556,28 @@ mod tests {
 
         // The base of an empty mount exists, unlike the paths below it, and kernel API file systems are refused
         let (opts, hardening_opts) = test_options_standard(&["ProtectHome", "PrivateTmp"]);
-        for (dir, expected) in [
-            ("/", ["ProtectHome=true", "PrivateTmp=true"].as_slice()),
-            ("/var/lib/app", &["ProtectHome=true", "PrivateTmp=true"]),
-            ("/tmp", &["ProtectHome=true", "PrivateTmp=true"]),
-            ("/home", &["ProtectHome=tmpfs", "PrivateTmp=true"]),
-            ("/home/user", &["ProtectHome=read-only", "PrivateTmp=true"]),
-            ("/tmp/app", &["ProtectHome=true"]),
-            ("/dev/shm", &[]),
-            ("/proc", &[]),
-            ("/sys", &[]),
-            ("/device", &["ProtectHome=true", "PrivateTmp=true"]),
+        for (working_dirs, expected) in [
+            (
+                ["/"].as_slice(),
+                ["ProtectHome=true", "PrivateTmp=true"].as_slice(),
+            ),
+            (&["/var/lib/app"], &["ProtectHome=true", "PrivateTmp=true"]),
+            (&["/tmp"], &["ProtectHome=true", "PrivateTmp=true"]),
+            (&["/home"], &["ProtectHome=tmpfs", "PrivateTmp=true"]),
+            (
+                &["/home/user"],
+                &["ProtectHome=read-only", "PrivateTmp=true"],
+            ),
+            (&["/tmp/app"], &["ProtectHome=true"]),
+            (&["/dev/shm"], &[]),
+            (&["/proc"], &[]),
+            (&["/sys"], &[]),
+            (&["/device"], &["ProtectHome=true", "PrivateTmp=true"]),
+            // Each instance starts in its own directory
+            (&["/home/user", "/tmp/app"], &["ProtectHome=read-only"]),
         ] {
-            let candidates: Vec<_> = resolve(&opts, &[], Path::new(dir), &hardening_opts)
+            let dirs: Vec<_> = working_dirs.iter().map(Path::new).collect();
+            let candidates: Vec<_> = super::resolve(&opts, &[], &[], &dirs, &hardening_opts)
                 .iter()
                 .map(ToString::to_string)
                 .collect();
@@ -4258,180 +4288,5 @@ mod tests {
         let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
         assert_eq!(candidates.len(), 1);
         assert!(!candidates[0].to_string().contains("CAP_NET_RAW"));
-    }
-
-    #[test]
-    fn generated_option_lines() {
-        let build = |major, instance| {
-            build_test_options(
-                major,
-                &instance,
-                &ProcessPrivileges::ROOT,
-                &HardeningOptions::strict(),
-            )
-        };
-        let system_opts = build(262, systemd::InstanceKind::System);
-        let user_opts = build(262, systemd::InstanceKind::User);
-        let outcome = |line| {
-            (
-                line,
-                first_unrecognized_option_line(line, &system_opts).is_none(),
-                first_unrecognized_option_line(line, &user_opts).is_none(),
-            )
-        };
-        for line in [
-            "ProtectSystem=strict",
-            "ProtectHome=tmpfs",
-            "PrivateTmp=disconnected",
-            "PrivateMounts=true",
-            "InaccessiblePaths=-/opt -/var",
-            "InaccessiblePaths=-/srv",
-            "ReadWritePaths=-/var/lib/a \"-/var/a b\" \"-/var/c\\:d\" -/var/g%%h",
-            "TemporaryFileSystem=/var:ro",
-            "TemporaryFileSystem=/var /opt",
-            "TemporaryFileSystem=\"/a b:ro\"",
-            "BindPaths=-/var/lib",
-            "RestrictAddressFamilies=none",
-            "RestrictAddressFamilies=AF_INET AF_UNIX",
-            "PrivateNetwork=true",
-            "ReadOnlyPaths=-/",
-            "NoExecPaths=-/",
-            "ExecPaths=-/usr/bin/true -/usr/lib64",
-            "BindReadOnlyPaths=\"-/a b/f\" -/etc/hostname",
-            "SystemCallFilter=~@mount:EPERM @swap:EPERM",
-        ] {
-            assert_eq!(outcome(line), (line, true, true));
-        }
-        // Options only a system instance supports
-        for line in [
-            "CapabilityBoundingSet=~CAP_NET_RAW CAP_SYS_PTRACE",
-            "ProtectProc=ptraceable",
-            "SocketBindDeny=ipv4:tcp",
-            "SocketBindAllow=ipv4:tcp:8080",
-            "IPAddressDeny=any",
-            "IPAddressAllow=127.0.0.1 ::1",
-        ] {
-            assert_eq!(outcome(line), (line, true, false));
-        }
-        for line in [
-            "CapabilityBoundingSet=~CAP_SYS_ADMIN CAP_NET_RAW",
-            "InaccessiblePaths=/srv",
-            "ExecPaths=-/usr/bin/true:/usr/bin/false",
-            "ProtectSystem=strict\n",
-            "ProtectSystem=strict\r\nProtectHome=tmpfs",
-            "ProtectSystem",
-            "[Unit]",
-            "# ProtectSystem=strict",
-            "Environment=SHH_FORGED=1",
-            " ProtectSystem=strict",
-            "ProtectSystem=strict ",
-            "ProtectSystem=no",
-            "ProtectSystem=",
-            "ProtectSystem=strict\rEnvironment=A=1",
-            "ProtectSystem=strict\0Environment=A=1",
-            "ProtectSystem=strict\\",
-            "PrivateMounts=false",
-            "PrivateUsers=true",
-            "NoNewPrivileges=false",
-            "ReadWritePaths=",
-            "ReadWritePaths=/etc",
-            "ReadWritePaths=+/etc",
-            "ReadWritePaths=-etc",
-            "ReadWritePaths=-/a\tb",
-            "ReadWritePaths=\"-/a \rX=1\"",
-            "ReadWritePaths=-/a  -/b",
-            "ReadWritePaths=-/a %h",
-            "ReadWritePaths=-/a%h",
-            "ReadWritePaths=\"-/a\"",
-            "ReadWritePaths=\"-/a b",
-            "ReadWritePaths=-/a \\",
-            "BindPaths=-/tmp/a:/etc/b",
-            "BindPaths=/tmp/a:/etc/b",
-            "BindPaths=\"-/tmp/a:/etc/b\"",
-            "BindReadOnlyPaths=-/tmp/a:/etc/b:norbind",
-            "TemporaryFileSystem=/etc:mode=777",
-            "TemporaryFileSystem=/etc:ro,mode=777",
-            "TemporaryFileSystem=\"/etc\\:mode=777\"",
-            "TemporaryFileSystem=/var:ro \"/etc\\:mode=777:ro\"",
-            "TemporaryFileSystem=-/etc",
-            "TemporaryFileSystem=",
-            "CapabilityBoundingSet=CAP_NET_RAW",
-            "CapabilityBoundingSet=",
-            "CapabilityBoundingSet=~",
-            "CapabilityBoundingSet=~CAP_SYS_ADMIN CAP_BOGUS",
-            "SystemCallFilter=@mount:EPERM",
-            "SystemCallFilter=",
-            "SystemCallFilter=~@mount",
-            "SystemCallFilter=~@mount:EPERM  @swap:EPERM",
-            "RestrictAddressFamilies=",
-            "RestrictAddressFamilies=~AF_INET",
-            "SocketBindDeny=",
-            "SocketBindDeny=any",
-            "SocketBindDeny=ipv4:tcp ipv6:tcp",
-            "SocketBindAllow=any",
-            "SocketBindAllow=tcp:8080",
-            "SocketBindAllow=ipv4:tcp:080",
-            "SocketBindAllow=ipv4:tcp:1-65535",
-            "IPAddressDeny=",
-            "IPAddressAllow=any",
-            "IPAddressAllow=",
-            "IPAddressAllow=10.0.0.0/8",
-            "IPAddressAllow=127.0.0.1 any",
-            "SocketBindAllow=ipv4:tcp:0",
-            "IPAddressAllow=0.0.0.0",
-            "IPAddressAllow=0:0:0:0:0:0:0:1",
-        ] {
-            assert_eq!(outcome(line), (line, false, false));
-        }
-        let old_user = build(252, systemd::InstanceKind::User);
-        for line in ["PrivateUsers=false", "PrivateUsers=yes", "Environment=true"] {
-            assert_eq!(first_unrecognized_option_line(line, &old_user), Some(line));
-        }
-    }
-
-    #[test]
-    fn generated_option_possible_values() {
-        let strict = HardeningOptions::strict();
-        for (systemd_major, instance) in iproduct!(
-            [252, 257, 262],
-            [systemd::InstanceKind::System, systemd::InstanceKind::User]
-        ) {
-            let strict_opts =
-                build_test_options(systemd_major, &instance, &ProcessPrivileges::ROOT, &strict);
-            for (mode, filesystem_whitelisting, network_firewalling, root) in iproduct!(
-                [
-                    HardeningMode::Generic,
-                    HardeningMode::Standard,
-                    HardeningMode::Aggressive,
-                ],
-                [false, true],
-                [false, true],
-                [false, true]
-            ) {
-                let hardening_opts = HardeningOptions {
-                    mode,
-                    network_firewalling,
-                    filesystem_whitelisting,
-                    ..HardeningOptions::standard()
-                };
-                let privileges = ProcessPrivileges {
-                    root,
-                    no_new_privs: false,
-                };
-                for opt in
-                    build_test_options(systemd_major, &instance, &privileges, &hardening_opts)
-                {
-                    let options: Vec<_> = opt
-                        .possible_values
-                        .into_iter()
-                        .map(|desc| OptionWithValue {
-                            name: opt.name,
-                            value: desc.value,
-                        })
-                        .collect();
-                    assert_generated(&options, &strict_opts);
-                }
-            }
-        }
     }
 }

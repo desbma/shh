@@ -8,8 +8,8 @@ mod version;
 
 pub(crate) use self::{
     options::{
-        ListOptionValue, OptionContext, OptionDescription, ProcessPrivileges, build_options,
-        first_unrecognized_option_line,
+        ListOptionValue, OptionContext, OptionDescription, OptionWithValue, ProcessPrivileges,
+        build_options,
     },
     resolver::resolve,
     service::Service,
@@ -31,7 +31,7 @@ impl InstanceKind {
 }
 
 /// Print generated options between marker lines
-pub(crate) fn report_options(opts: Vec<options::OptionWithValue>) {
+pub(crate) fn report_options(opts: Vec<OptionWithValue>) {
     println!("-------- Start of suggested service options --------");
     for opt in opts {
         println!("{opt}");

@@ -22,7 +22,7 @@ use nix::libc::pid_t;
 pub(crate) use self::{
     action::{
         ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramAction,
-        REFUSED_SYSCALL_ERRNO, SchedulingPolicy, SocketFamily, SocketType, split_last_command,
+        REFUSED_SYSCALL_ERRNO, SchedulingPolicy, SocketFamily, SocketType, split_at_last,
     },
     handlers::{PathWalk, traverse_path_within},
 };

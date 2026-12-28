@@ -18,11 +18,8 @@ use strum::VariantArray as _;
 use super::InstanceKind;
 use crate::{
     cl::{HardeningOptions, OPTIONAL_PATH_PREFIX, TracerCapability, UNSANDBOXED_PATH_PREFIX},
-    systemd::{
-        OptionDescription,
-        config::{self, UnitConfig},
-        first_unrecognized_option_line,
-    },
+    profile::InstanceProfile,
+    systemd::config::{self, UnitConfig},
 };
 
 const PROFILING_FRAGMENT_NAME: &str = "profile";
@@ -149,9 +146,11 @@ impl Service {
         val_f.try_into()
     }
 
+    /// Write the profiling fragment, failing if it does not suit one of `instances`
     pub(crate) fn add_profile_fragment(
         &self,
         hardening_opts: &HardeningOptions,
+        instances: &[Self],
     ) -> anyhow::Result<()> {
         // Check first if our fragment does not yet exist
         let fragment_path = self.fragment_path(PROFILING_FRAGMENT_NAME, false);
@@ -165,6 +164,42 @@ impl Service {
             "Hardening config already exists at {harden_fragment_path:?} and may conflict with profiling"
         );
 
+        let id = rand::rng().random();
+        let profiles_dir = self.profiles_dir();
+        let fragment = self.profile_fragment(hardening_opts, id, &profiles_dir)?;
+        for instance in instances {
+            anyhow::ensure!(
+                instance.profile_fragment(hardening_opts, id, &profiles_dir)? == fragment,
+                "{other} is running with other commands or settings than {named}, and cannot be profiled with it",
+                other = instance.unit_name(),
+                named = self.unit_name()
+            );
+        }
+
+        if !self
+            .read_config()?
+            .values("Service", "ExecReload")
+            .is_empty()
+        {
+            log::warn!(
+                "The service has ExecReload= commands: reload it while it is profiled, otherwise the generated options may break them"
+            );
+        }
+
+        // Write it last, as a fragment left by a failure blocks the next profiling
+        fs::create_dir_all(profiles_dir)?;
+        fs::write(&fragment_path, fragment)?;
+        log::info!("Config fragment written in {fragment_path:?}");
+        Ok(())
+    }
+
+    /// Build the profiling fragment, `id` naming its profile data directory
+    fn profile_fragment(
+        &self,
+        hardening_opts: &HardeningOptions,
+        id: u32,
+        profiles_dir: &Path,
+    ) -> anyhow::Result<Vec<u8>> {
         // Read current config
         let current_config = self
             .read_config()
@@ -194,13 +229,11 @@ impl Service {
         // Profile data dir
         // %t maps to /run for system instances or $XDG_RUNTIME_DIR (usually /run/user/[UID]) for user instances
         // %I separates profile data by the unescaped template instance name
-        let id = rand::rng().random::<u32>();
         let profile_data_dir = format!("{PROFILE_DATA_DIR_PREFIX}{id:08x}_%I");
-        let options_dir = self.options_dir();
-        let mut options_path = options_dir.join("%n");
+        let mut profile_path = profiles_dir.join("%n");
         if matches!(self.instance, InstanceKind::System) {
             // The service may mount over /run
-            options_path = Path::new("/proc/1/root").join(options_path.strip_prefix("/")?);
+            profile_path = Path::new("/proc/1/root").join(profile_path.strip_prefix("/")?);
         }
 
         let shh_bin = env::current_exe()?
@@ -223,7 +256,7 @@ impl Service {
             &format!("{shh_bin} run {shh_common_args}{launcher_arg}"),
             &format!("{shh_bin} merge-profile-data {shh_common_args}"),
             &profile_data_dir,
-            &options_path,
+            &profile_path,
             forking,
             move_cmd.as_deref(),
         )?;
@@ -298,25 +331,14 @@ impl Service {
         for line in exec_lines {
             writeln!(fragment, "{line}")?;
         }
-
-        if !current_config.values("Service", "ExecReload").is_empty() {
-            log::warn!(
-                "The service has ExecReload= commands: reload it while it is profiled, otherwise the generated options may break them"
-            );
-        }
-
-        // Write it last, as a fragment left by a failure blocks the next profiling
-        fs::create_dir_all(options_dir)?;
-        fs::write(&fragment_path, fragment)?;
-        log::info!("Config fragment written in {fragment_path:?}");
-        Ok(())
+        Ok(fragment)
     }
 
     pub(crate) fn remove_profile_fragment(&self) -> anyhow::Result<()> {
         let fragment_path = self.fragment_path(PROFILING_FRAGMENT_NAME, false);
         fs::remove_file(&fragment_path)?;
         log::info!("{fragment_path:?} removed");
-        fs::remove_dir_all(self.options_dir())?;
+        fs::remove_dir_all(self.profiles_dir())?;
         // let mut parent_dir = fragment_path;
         // while let Some(parent_dir) = parent_dir.parent() {
         //     if fs::remove_dir(parent_dir).is_err() {
@@ -380,6 +402,17 @@ impl Service {
         cmd
     }
 
+    /// Get the standard output of a `systemctl` command
+    fn systemctl_stdout(&self, args: &[&str]) -> anyhow::Result<String> {
+        let output = self.systemctl().args(args).output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "systemctl failed: {}",
+            output.status
+        );
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
     pub(crate) fn reload_unit_config(&self) -> anyhow::Result<()> {
         let status = self.systemctl().arg("daemon-reload").status()?;
         anyhow::ensure!(status.success(), "systemctl failed: {status}");
@@ -411,22 +444,57 @@ impl Service {
         })
     }
 
-    pub(crate) fn action(&self, verb: &str, block: bool) -> anyhow::Result<()> {
-        let unit_name = self.unit_name();
-        log::info!("{verb} {unit_name}");
+    /// Run a `systemctl` verb on instances, all at once
+    pub(crate) fn action(&self, verb: &str, instances: &[Self], block: bool) -> anyhow::Result<()> {
+        let unit_names: Vec<_> = instances.iter().map(Self::unit_name).collect();
+        let action = format!("{verb} {}", unit_names.join(" "));
+        log::info!("{action}");
         let mut cmd = self.systemctl();
         if !block {
             cmd.arg("--no-block");
         }
-        let status = cmd.args([verb, &unit_name]).status()?;
-        anyhow::ensure!(status.success(), "systemctl failed: {status}");
+        let status = cmd.arg(verb).args(&unit_names).status()?;
+        anyhow::ensure!(status.success(), "Failed to {action}: {status}");
         Ok(())
     }
 
-    /// Get the generated options directory
-    fn options_dir(&self) -> PathBuf {
+    /// Get the directory of the instance profiles
+    fn profiles_dir(&self) -> PathBuf {
         self.fragment_path(PROFILING_FRAGMENT_NAME, false)
-            .with_extension("options")
+            .with_extension("profiles")
+    }
+
+    /// List the service, then the other running instances of its template
+    pub(crate) fn instances(&self) -> anyhow::Result<Vec<Self>> {
+        let id = match self.arg.as_deref() {
+            None | Some("") => self.unit_name(),
+            // Units are listed under their canonical name, which a template alone lacks
+            Some(_) => self.property("Id")?,
+        };
+        let template = Self::new(&id, self.instance.clone())?.name;
+        let mut unit_names = vec![id];
+        if self.arg.is_some() {
+            let units = self.systemctl_stdout(&[
+                "list-units",
+                "--plain",
+                "--no-legend",
+                "--full",
+                "--state=active,activating,reloading,deactivating",
+                &format!("{template}@*.service"),
+            ])?;
+            for line in units.lines() {
+                let unit_name = line
+                    .split_ascii_whitespace()
+                    .next()
+                    .with_context(|| format!("Unexpected systemctl list-units line {line:?}"))?;
+                unit_names.push(unit_name.to_owned());
+            }
+        }
+        unit_names
+            .iter()
+            .unique()
+            .map(|unit_name| Self::new(unit_name, self.instance.clone()))
+            .collect()
     }
 
     pub(crate) fn is_profiled(&self) -> anyhow::Result<bool> {
@@ -437,18 +505,23 @@ impl Service {
             .any(|path| fragment_path == Path::new(path)))
     }
 
-    /// Read the generated options, failing on a line the option descriptions cannot generate
-    pub(crate) fn read_options(
-        &self,
-        descriptions: &[OptionDescription],
-    ) -> anyhow::Result<String> {
-        let path = self.options_dir().join(self.property("Id")?);
-        let options =
-            fs::read_to_string(&path).with_context(|| format!("Failed to read {path:?}"))?;
-        if let Some(line) = first_unrecognized_option_line(&options, descriptions) {
-            anyhow::bail!("Unexpected line {line:?} in {path:?}");
+    /// Read the profiles of the instances profiled since the profiling fragment was written, failing if one of
+    /// `instances` has none
+    pub(crate) fn read_profiles(&self, instances: &[Self]) -> anyhow::Result<Vec<InstanceProfile>> {
+        let dir = self.profiles_dir();
+        for instance in instances {
+            let path = dir.join(instance.property("Id")?);
+            anyhow::ensure!(path.try_exists()?, "Missing profile {path:?}");
         }
-        Ok(options)
+        let mut paths = fs::read_dir(&dir)
+            .with_context(|| format!("Failed to read {dir:?}"))?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        paths.sort_unstable();
+        paths
+            .iter()
+            .map(|path| InstanceProfile::read(path))
+            .collect()
     }
 
     fn fragment_path(&self, name: &str, persistent: bool) -> PathBuf {
@@ -527,16 +600,7 @@ impl Service {
     }
 
     pub(crate) fn property(&self, prop: &str) -> anyhow::Result<String> {
-        let output = self
-            .systemctl()
-            .args(["show", "-P", prop, &self.unit_name()])
-            .output()?;
-        anyhow::ensure!(
-            output.status.success(),
-            "systemctl failed: {}",
-            output.status
-        );
-        let value = String::from_utf8_lossy(&output.stdout);
+        let value = self.systemctl_stdout(&["show", "-P", prop, &self.unit_name()])?;
         anyhow::ensure!(value.ends_with('\n'), "Unexpected systemctl show output");
         Ok(value.trim_ascii_end().to_owned())
     }
@@ -550,7 +614,7 @@ fn profiling_exec_lines(
     run_cmd: &str,
     merge_cmd: &str,
     profile_data_dir: &str,
-    options_path: &Path,
+    profile_path: &Path,
     forking: bool,
     move_cmd: Option<&str>,
 ) -> anyhow::Result<Vec<String>> {
@@ -581,9 +645,9 @@ fn profiling_exec_lines(
             lines.push(format!("{directive}="));
         }
         if directive == "ExecStartPre" {
-            // Remove the previous run's generated options
+            // Remove the previous run's profile
             lines.push(format!(
-                "{directive}={UNSANDBOXED_PREFIX}/usr/bin/env rm -f {options_path:?}"
+                "{directive}={UNSANDBOXED_PREFIX}/usr/bin/env rm -f {profile_path:?}"
             ));
         }
         if let Some(move_cmd) = move_cmd
@@ -623,14 +687,14 @@ fn profiling_exec_lines(
     }
 
     // Add invocation that merges previous profiles
-    let merged_path = format!("%t/{profile_data_dir}/options");
+    let merged_path = format!("%t/{profile_data_dir}/profile");
     lines.push(format!(
         "ExecStopPost={merge_cmd} -o {merged_path} {paths}",
         paths = profile_data_paths.join(" ")
     ));
     // Nothing to move for an instance started before its unit was profiled
     lines.push(format!(
-        "ExecStopPost=-{UNSANDBOXED_PREFIX}/usr/bin/env mv {merged_path} {options_path:?}"
+        "ExecStopPost=-{UNSANDBOXED_PREFIX}/usr/bin/env mv {merged_path} {profile_path:?}"
     ));
     Ok(lines)
 }
@@ -711,9 +775,9 @@ mod tests {
                      ExecStop=+RUN -p %t/DIR/007 -- /bin/h\n\
                      ExecStopPost=\n\
                      ExecStopPost=-RUN -p %t/DIR/008 -- /bin/i\n\
-                     ExecStopPost=MERGE -o %t/DIR/options {marker}%t/DIR/001 %t/DIR/002 +%t/DIR/003 {marker}%t/DIR/004 \
+                     ExecStopPost=MERGE -o %t/DIR/profile {marker}%t/DIR/001 %t/DIR/002 +%t/DIR/003 {marker}%t/DIR/004 \
                      {marker}?%t/DIR/005 {marker}?%t/DIR/006 +?%t/DIR/007 {marker}?%t/DIR/008\n\
-                     ExecStopPost=-+/usr/bin/env mv %t/DIR/options \"/OUT/%n\""
+                     ExecStopPost=-+/usr/bin/env mv %t/DIR/profile \"/OUT/%n\""
                 )
             );
         }

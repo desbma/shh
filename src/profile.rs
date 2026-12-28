@@ -1,14 +1,52 @@
-//! Profile data files, written by a profiled command and read to merge them
+//! Reading and writing of profile data files
 
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, Read as _},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::Context as _;
 
-use crate::summarize::ProgramAction;
+use crate::{cl::HardeningOptions, summarize::ProgramAction, systemd::ProcessPrivileges};
+
+/// Run of a service command
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ServiceCommandRun {
+    /// Whether the command runs without sandboxing
+    pub unsandboxed: bool,
+    /// Actions of the command, none if it was not run
+    pub profile: Vec<ProgramAction>,
+}
+
+/// Profile of a service instance
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct InstanceProfile {
+    pub hardening_opts: HardeningOptions,
+    /// Working directory of the commands
+    pub working_dir: PathBuf,
+    /// Privileges of the sandboxed commands
+    pub privileges: ProcessPrivileges,
+    /// Runs of the commands, in execution order
+    pub command_runs: Vec<ServiceCommandRun>,
+}
+
+impl InstanceProfile {
+    /// Write the profile to a file
+    pub(crate) fn write(&self, path: &Path) -> anyhow::Result<()> {
+        let profile_data = postcard::to_stdvec(self).context("Failed to serialize profile")?;
+        fs::write(path, profile_data).with_context(|| format!("Failed to write {path:?}"))
+    }
+
+    /// Read the profile from a file
+    pub(crate) fn read(path: &Path) -> anyhow::Result<Self> {
+        let profile_data = fs::read(path).with_context(|| format!("Failed to read {path:?}"))?;
+        postcard::from_bytes(&profile_data)
+            .with_context(|| format!("Failed to deserialize profile from {path:?}"))
+    }
+}
 
 /// Profile data file a profiled command writes, locked until written
 pub(crate) struct ProfileWriter(File);
@@ -67,6 +105,23 @@ mod tests {
         sleep(Duration::from_millis(100));
         writer.write(&actions).unwrap();
         assert_eq!(reader.join().unwrap(), Some(actions));
+    }
+
+    #[test]
+    fn instance_profile_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.service");
+        let profile = InstanceProfile {
+            hardening_opts: HardeningOptions::strict(),
+            working_dir: "/srv".into(),
+            privileges: ProcessPrivileges::ROOT,
+            command_runs: vec![ServiceCommandRun {
+                unsandboxed: true,
+                profile: vec![ProgramAction::Read("/etc".into())],
+            }],
+        };
+        profile.write(&path).unwrap();
+        assert_eq!(InstanceProfile::read(&path).unwrap(), profile);
     }
 
     #[test]

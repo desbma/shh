@@ -286,6 +286,68 @@ fn exec_without_caps(
     Err(command.args(args).exec()).with_context(|| format!("Failed to execute {program:?}"))
 }
 
+/// Find the options compatible with all the instance profiles of a service
+fn resolve_profiles(
+    profiles: &[profile::InstanceProfile],
+    instance_kind: &systemd::InstanceKind,
+    sd_version: &systemd::SystemdVersion,
+    kernel_version: &systemd::KernelVersion,
+) -> anyhow::Result<Vec<systemd::OptionWithValue>> {
+    let hardening_opts = profiles
+        .iter()
+        .map(|p| &p.hardening_opts)
+        .all_equal_value()
+        .map_err(|_| {
+            anyhow::anyhow!("The instances were profiled with different hardening options")
+        })?;
+
+    // Build supported systemd options
+    let sd_opts = systemd::build_options(&systemd::OptionContext {
+        systemd_version: sd_version,
+        kernel_version,
+        sysctl_state: &sysctl::State::fetch()?,
+        instance_kind,
+        privileges: &systemd::ProcessPrivileges {
+            root: profiles.iter().all(|p| p.privileges.root),
+            no_new_privs: profiles.iter().all(|p| p.privileges.no_new_privs),
+        },
+        root: Path::new("/"),
+        hardening_opts,
+        unsandboxed_commands: profiles
+            .iter()
+            .flat_map(|p| &p.command_runs)
+            .any(|r| r.unsandboxed),
+    });
+
+    // Merge actions
+    let mut actions = Vec::new();
+    // Actions of the sandboxed commands
+    let mut sandboxed_actions = Vec::new();
+    for profile in profiles {
+        actions.push(summarize::ProgramAction::InstanceStart);
+        sandboxed_actions.push(summarize::ProgramAction::InstanceStart);
+        for run in &profile.command_runs {
+            let mut command_actions = vec![summarize::ProgramAction::CommandStart];
+            command_actions.extend_from_slice(&run.profile);
+            if !run.unsandboxed {
+                sandboxed_actions.extend_from_slice(&command_actions);
+            }
+            actions.append(&mut command_actions);
+        }
+    }
+    log::debug!("{actions:?}");
+
+    // Resolve
+    let working_dirs: Vec<_> = profiles.iter().map(|p| p.working_dir.as_path()).collect();
+    Ok(systemd::resolve(
+        &sd_opts,
+        &actions,
+        &sandboxed_actions,
+        &working_dirs,
+        hardening_opts,
+    ))
+}
+
 fn edit_file(path: &Path) -> anyhow::Result<()> {
     let editor = env::var("VISUAL")
         .or_else(|_| env::var("EDITOR"))
@@ -351,20 +413,6 @@ fn main() -> anyhow::Result<()> {
         strace_version >= MIN_STRACE_VERSION,
         "Strace version >={MIN_STRACE_VERSION} is required"
     );
-
-    // Describe every option profiling can generate, whatever its arguments
-    let build_all_options = |instance_kind: &systemd::InstanceKind| {
-        systemd::build_options(&systemd::OptionContext {
-            systemd_version: &sd_version,
-            kernel_version: &kernel_version,
-            sysctl_state: &sysctl::State::all(),
-            instance_kind,
-            privileges: &systemd::ProcessPrivileges::ROOT,
-            root: Path::new("/"),
-            hardening_opts: &cl::HardeningOptions::strict(),
-            unsandboxed_commands: false,
-        })
-    };
 
     // Handle CL args
     match args.action {
@@ -494,8 +542,13 @@ fn main() -> anyhow::Result<()> {
                     hardening_opts: &hardening_opts,
                     unsandboxed_commands: false,
                 });
-                let resolved_opts =
-                    systemd::resolve(&sd_opts, &actions, &actions, &working_dir, &hardening_opts);
+                let resolved_opts = systemd::resolve(
+                    &sd_opts,
+                    &actions,
+                    &actions,
+                    &[&working_dir],
+                    &hardening_opts,
+                );
 
                 // Report
                 systemd::report_options(resolved_opts);
@@ -520,18 +573,6 @@ fn main() -> anyhow::Result<()> {
                 .validate()
                 .context("Invalid command line options")?;
 
-            // Build supported systemd options
-            let sd_opts = systemd::build_options(&systemd::OptionContext {
-                systemd_version: &sd_version,
-                kernel_version: &kernel_version,
-                sysctl_state: &sysctl::State::fetch()?,
-                instance_kind: &instance.instance,
-                privileges: &process_privileges()?,
-                root: Path::new("/"),
-                hardening_opts: &hardening_opts,
-                unsandboxed_commands: paths.iter().any(|p| p.unsandboxed),
-            });
-
             // An instance started before its unit was profiled has no profile but those of optional commands
             let required_exist = paths
                 .iter()
@@ -549,46 +590,43 @@ fn main() -> anyhow::Result<()> {
 
             // Load and merge profile data
             let mut read_paths = Vec::new();
-            let mut actions: Vec<summarize::ProgramAction> = Vec::new();
-            // Actions of the sandboxed commands
-            let mut sandboxed_actions = Vec::new();
+            let mut command_runs = Vec::new();
             for cl::ProfileDataPath {
                 path,
                 unsandboxed,
                 optional,
             } in paths
             {
-                let Some(profile) = profile::read(&path)? else {
+                let profile = if let Some(profile) = profile::read(&path)? {
+                    log::debug!("Read profile data file {path:?}");
+                    read_paths.push(path);
+                    profile
+                } else {
                     anyhow::ensure!(optional, "Missing profile data file {path:?}");
-                    continue;
+                    Vec::new()
                 };
-                log::debug!("Read profile data file {path:?}");
-                let mut command_actions = vec![summarize::ProgramAction::CommandStart];
-                command_actions.extend(profile);
-                if !unsandboxed {
-                    sandboxed_actions.extend_from_slice(&command_actions);
-                }
-                actions.append(&mut command_actions);
-                read_paths.push(path);
+                command_runs.push(profile::ServiceCommandRun {
+                    unsandboxed,
+                    profile,
+                });
             }
-            log::debug!("{actions:?}");
+            let instance_profile = profile::InstanceProfile {
+                hardening_opts,
+                working_dir: env::current_dir().context("Failed to read current directory")?,
+                privileges: process_privileges()?,
+                command_runs,
+            };
 
-            // Resolve
-            let working_dir = env::current_dir().context("Failed to read current directory")?;
-            let resolved_opts = systemd::resolve(
-                &sd_opts,
-                &actions,
-                &sandboxed_actions,
-                &working_dir,
-                &hardening_opts,
-            );
-
-            // Report
             if let Some(path) = output_path {
-                fs::write(&path, resolved_opts.iter().join("\n"))
-                    .with_context(|| format!("Failed to write {path:?}"))?;
+                instance_profile.write(&path)?;
             } else {
-                systemd::report_options(resolved_opts);
+                // Resolve and report
+                systemd::report_options(resolve_profiles(
+                    &[instance_profile],
+                    &instance.instance,
+                    &sd_version,
+                    &kernel_version,
+                )?);
             }
 
             // Remove profile data files
@@ -625,8 +663,9 @@ fn main() -> anyhow::Result<()> {
                         .context("Failed to reload systemd config")?;
                 }
             }
+            let instances = service.instances()?;
             service
-                .add_profile_fragment(&hardening_opts)
+                .add_profile_fragment(&hardening_opts, &instances)
                 .context("Failed to write systemd unit profiling fragment")?;
             if no_restart {
                 log::warn!(
@@ -636,9 +675,7 @@ fn main() -> anyhow::Result<()> {
                 service
                     .reload_unit_config()
                     .context("Failed to reload systemd config")?;
-                service
-                    .action("restart", false)
-                    .context("Failed to restart service")?;
+                service.action("restart", &instances, false)?;
             }
         }
         cl::Action::Service(cl::ServiceAction::FinishProfile {
@@ -653,20 +690,27 @@ fn main() -> anyhow::Result<()> {
                 service.is_profiled()?,
                 "The service has no profiling config, or systemd has not loaded it"
             );
+            let instances = service.instances()?;
             // Check for failures before stopping the service
-            let exit_result = service
-                .property("Result")
-                .context("Failed to get service result")?;
-            anyhow::ensure!(
-                exit_result == "success",
-                "The service failed while profiled with result {exit_result:?}, see its error output"
-            );
-            service
-                .action("stop", true)
-                .context("Failed to stop service")?;
-            let resolved_opts = service.read_options(&build_all_options(&service.instance)).context(
-                "Failed to get generated options, see the error output of the service if it was started since start-profile",
+            for instance in &instances {
+                let exit_result = instance
+                    .property("Result")
+                    .context("Failed to get service result")?;
+                anyhow::ensure!(
+                    exit_result == "success",
+                    "{unit_name} failed while profiled with result {exit_result:?}, see its error output",
+                    unit_name = instance.unit_name()
+                );
+            }
+            service.action("stop", &instances, true)?;
+            let profiles = service.read_profiles(&instances).context(
+                "Failed to read profiles, see the error output of the service if it was started since start-profile",
             )?;
+            let resolved_opts =
+                resolve_profiles(&profiles, &service.instance, &sd_version, &kernel_version)
+                    .context("Failed to resolve options")?
+                    .iter()
+                    .join("\n");
             service
                 .remove_profile_fragment()
                 .context("Failed to remove systemd unit profiling fragment")?;
@@ -692,13 +736,13 @@ fn main() -> anyhow::Result<()> {
                         .context("Failed to get exposure level")?
                 );
             }
-            service
-                .reset_failed()
-                .context("Failed to reset restart count")?;
+            for instance in &instances {
+                instance
+                    .reset_failed()
+                    .context("Failed to reset restart count")?;
+            }
             if !no_restart {
-                service
-                    .action("start", false)
-                    .context("Failed to start service")?;
+                service.action("start", &instances, false)?;
             }
         }
         cl::Action::Service(cl::ServiceAction::Reset { service }) => {
@@ -708,11 +752,21 @@ fn main() -> anyhow::Result<()> {
             service
                 .reload_unit_config()
                 .context("Failed to reload systemd config")?;
-            let _ = service.action("try-restart", true);
+            let _ = service.action("try-restart", &service.instances()?, true);
         }
         cl::Action::ListSystemdOptions => {
             println!("# Supported systemd options\n");
-            let mut sd_opts = build_all_options(&systemd::InstanceKind::System);
+            // Describe every option profiling can generate, whatever its arguments
+            let mut sd_opts = systemd::build_options(&systemd::OptionContext {
+                systemd_version: &sd_version,
+                kernel_version: &kernel_version,
+                sysctl_state: &sysctl::State::all(),
+                instance_kind: &systemd::InstanceKind::System,
+                privileges: &systemd::ProcessPrivileges::ROOT,
+                root: Path::new("/"),
+                hardening_opts: &cl::HardeningOptions::strict(),
+                unsandboxed_commands: false,
+            });
             sd_opts.sort_unstable_by_key(|o| o.name);
             {
                 let mut stdout = io::stdout().lock();
@@ -784,6 +838,48 @@ mod tests {
             exec_losing_privileges(&actions[..1], &system, &non_root, false),
             None
         );
+    }
+
+    #[test]
+    fn resolve_profiles_mixed_privileges() {
+        // The option voids the privileges an exec grants, which a single instance may need
+        let root = (true, false);
+        let no_new_privs = (false, true);
+        let unprivileged = (false, false);
+        for (instances, expected) in [
+            ([root, root], ["LockPersonality=true"].as_slice()),
+            ([root, unprivileged], &[]),
+            ([unprivileged, no_new_privs], &[]),
+        ] {
+            let profiles = instances.map(|privileges| profile::InstanceProfile {
+                hardening_opts: cl::HardeningOptions {
+                    systemd_options: Some(vec!["LockPersonality".to_owned()]),
+                    ..cl::HardeningOptions::standard()
+                },
+                working_dir: "/".into(),
+                privileges: systemd::ProcessPrivileges {
+                    root: privileges.0,
+                    no_new_privs: privileges.1,
+                },
+                command_runs: vec![profile::ServiceCommandRun {
+                    unsandboxed: false,
+                    profile: vec![summarize::ProgramAction::ExecGrantingPrivileges(
+                        "/usr/bin/su".into(),
+                    )],
+                }],
+            });
+            let options = resolve_profiles(
+                &profiles,
+                &systemd::InstanceKind::System,
+                &systemd::SystemdVersion::new(254, 0),
+                &systemd::KernelVersion::new(6, 4, 0),
+            )
+            .unwrap();
+            assert_eq!(
+                options.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]

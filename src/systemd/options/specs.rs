@@ -4,8 +4,6 @@
 
 use std::{
     fs, iter,
-    net::IpAddr,
-    num::NonZeroU16,
     path::{Path, PathBuf},
 };
 
@@ -17,19 +15,18 @@ use crate::{
     strace::INJECTED_FAILURES,
     summarize::{
         ActivityAddress, LocalPort, NetworkActivityKind, ProgramAction, REFUSED_SYSCALL_ERRNO,
-        SchedulingPolicy, SocketFamily, SocketType, split_last_command,
+        SchedulingPolicy, SocketFamily, SocketType, split_at_last,
     },
     systemd::{
         ListOptionValue, OptionDescription,
         options::{
-            DeniableAction, DenySyscalls, DynamicOption, EmptyPathDescription, ListMode,
-            MountedSubtree, NetworkDenial, OptionContext, OptionEffect, OptionUpdater, OptionValue,
+            DeniableAction, DenySyscalls, EmptyPathDescription, ListMode, MountedSubtree,
+            NetworkDenial, OptionContext, OptionEffect, OptionUpdater, OptionValue,
             OptionValueDescription, OptionValueEffect, OptionWithValue, PROTECT_HOME_PATHS,
             PROTECT_SYSTEM_FULL_PATH, PROTECT_SYSTEM_PATHS, PathDescription, PathMount,
             SYSCALL_CLASSES, SetSpecifier, action_path_exception, common_ancestor,
-            creates_entry_holding_exception, deny_actions, is_optional_path_list,
-            option_value_text, parse_path_list, path_merge::drop_descendant_paths,
-            protect_read_only_paths,
+            creates_entry_holding_exception, deny_actions, option_value_text,
+            path_merge::drop_descendant_paths, protect_read_only_paths,
         },
     },
 };
@@ -747,11 +744,8 @@ impl OptionUpdater for ReadOnlyPaths {
         }
     }
 
-    fn dynamic_options(&self) -> &'static [DynamicOption] {
-        &[
-            ("PrivateMounts", |value| value == "true"),
-            ("ReadWritePaths", is_optional_path_list),
-        ]
+    fn dynamic_options(&self) -> &'static [&'static str] {
+        &["PrivateMounts", "ReadWritePaths"]
     }
 }
 
@@ -869,10 +863,13 @@ impl OptionUpdater for InaccessiblePaths {
         // An entry an earlier command created on its own empty base has no host entry to mount; only a writable
         // base holds such entries
         if !empty_paths.base_ro
-            && split_last_command(prev_actions).0.iter().any(|a| {
-                matches!(a, ProgramAction::Create(p)
+            && split_at_last(prev_actions, &ProgramAction::CommandStart)
+                .0
+                .iter()
+                .any(|a| {
+                    matches!(a, ProgramAction::Create(p)
                     if new_exception_path.starts_with(p) && empty_paths.covers_for_read(p))
-            })
+                })
         {
             return None;
         }
@@ -966,17 +963,12 @@ impl OptionUpdater for InaccessiblePaths {
         }
     }
 
-    fn dynamic_options(&self) -> &'static [DynamicOption] {
+    fn dynamic_options(&self) -> &'static [&'static str] {
         &[
-            ("PrivateMounts", |value| value == "true"),
-            ("TemporaryFileSystem", |value| {
-                ["", READ_ONLY_SUFFIX].into_iter().any(|suffix| {
-                    parse_path_list(value, "", suffix)
-                        .is_some_and(|paths| paths.iter().all(|p| Self::supports_empty_mount(p)))
-                })
-            }),
-            ("BindReadOnlyPaths", is_optional_path_list),
-            ("BindPaths", is_optional_path_list),
+            "PrivateMounts",
+            "TemporaryFileSystem",
+            "BindReadOnlyPaths",
+            "BindPaths",
         ]
     }
 }
@@ -1081,11 +1073,8 @@ impl OptionUpdater for NoExecPaths {
         }
     }
 
-    fn dynamic_options(&self) -> &'static [DynamicOption] {
-        &[
-            ("PrivateMounts", |value| value == "true"),
-            ("ExecPaths", is_optional_path_list),
-        ]
+    fn dynamic_options(&self) -> &'static [&'static str] {
+        &["PrivateMounts", "ExecPaths"]
     }
 }
 
@@ -1291,18 +1280,8 @@ impl OptionUpdater for SocketBindDeny {
         opts
     }
 
-    fn dynamic_options(&self) -> &'static [DynamicOption] {
-        &[("SocketBindAllow", |value| {
-            value.rsplit_once(':').is_some_and(|(rule, port)| {
-                BIND_RULE_FAMILIES
-                    .into_iter()
-                    .cartesian_product(BIND_RULE_PROTOCOLS)
-                    .any(|((_, af), (_, proto))| format!("{af}:{proto}") == rule)
-                    && port
-                        .parse::<NonZeroU16>()
-                        .is_ok_and(|p| p.to_string() == port)
-            })
-        })]
+    fn dynamic_options(&self) -> &'static [&'static str] {
+        &["SocketBindAllow"]
     }
 }
 
@@ -1400,13 +1379,8 @@ impl OptionUpdater for IpAddressDeny {
         ]
     }
 
-    fn dynamic_options(&self) -> &'static [DynamicOption] {
-        &[("IPAddressAllow", |value| {
-            value.split(' ').all(|text| {
-                text.parse::<IpAddr>()
-                    .is_ok_and(|address| !address.is_unspecified() && address.to_string() == text)
-            })
-        })]
+    fn dynamic_options(&self) -> &'static [&'static str] {
+        &["IPAddressAllow"]
     }
 }
 
