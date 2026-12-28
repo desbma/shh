@@ -30,13 +30,18 @@ jobs:
       - run: cargo test --bins --features generate-extras --verbose
 
   test-integration:
+    name: test-integration (${{ matrix.distribution }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        distribution: [debian-trixie, debian-sid]
+        distribution: [debian-trixie, debian-sid, arch]
+        include:
+          - packages: debootstrap
+          - distribution: arch
+            packages: arch-install-scripts archlinux-keyring makepkg pacman-package-manager
     env:
-      TAR_OPTIONS: --numeric-owner --exclude=*.deb
+      TAR_OPTIONS: --numeric-owner --exclude=*.deb --exclude=*.pkg.tar.zst*
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The cache action needs root to archive and restore the test environment
@@ -48,7 +53,7 @@ jobs:
           key: ${{ matrix.distribution }}-${{ env.WEEK }}-${{ hashFiles('test-env/setup') }}
       - run: |
           sudo apt update
-          sudo apt install debootstrap systemd-container qemu-system-x86 virtiofsd
+          sudo apt install systemd-container qemu-system-x86 virtiofsd ${{ matrix.packages }}
           ./test-env/setup ${{ matrix.distribution }}
           ./test-all ${{ matrix.distribution }} --skip ping
 
