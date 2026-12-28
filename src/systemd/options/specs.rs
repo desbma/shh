@@ -109,11 +109,6 @@ pub(crate) trait OptionSpec: Sync {
         true
     }
 
-    /// Returns true if systemd enforces this option on the service's control group
-    fn enforced_on_cgroup(&self) -> bool {
-        false
-    }
-
     /// Returns true if a user manager applies this option in a user namespace mapping only the user's UID
     fn implies_user_namespace(&self) -> bool {
         false
@@ -1184,8 +1179,9 @@ impl OptionSpec for PrivateNetwork {
 struct SocketBindDeny;
 
 impl OptionSpec for SocketBindDeny {
-    fn enforced_on_cgroup(&self) -> bool {
-        true
+    fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
+        // Ignored by an unprivileged user manager
+        ctx.is_system_instance()
     }
 
     fn build(&'static self, ctx: &OptionContext<'_>) -> OptionDescription {
@@ -1316,11 +1312,8 @@ struct IpAddressDeny;
 
 impl OptionSpec for IpAddressDeny {
     fn enabled_if(&self, ctx: &OptionContext<'_>) -> bool {
-        ctx.hardening_opts.network_firewalling
-    }
-
-    fn enforced_on_cgroup(&self) -> bool {
-        true
+        // Ignored by an unprivileged user manager
+        ctx.is_system_instance() && ctx.hardening_opts.network_firewalling
     }
 
     fn build(&'static self, _ctx: &OptionContext<'_>) -> OptionDescription {

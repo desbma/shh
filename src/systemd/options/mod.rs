@@ -987,7 +987,12 @@ impl OptionContext<'_> {
     }
 
     fn can_use_namespaces(&self) -> bool {
-        self.is_system_instance() || self.sysctl_state.kernel_unprivileged_userns_clone
+        self.is_system_instance()
+            || (self.sysctl_state.kernel_unprivileged_userns_clone
+                && self.sysctl_state.user_max_user_namespaces > 0
+                && !self
+                    .sysctl_state
+                    .kernel_apparmor_restrict_unprivileged_userns)
     }
 
     fn systemd_min_version(&self, major: u16, minor: u16) -> bool {
@@ -1146,9 +1151,9 @@ pub(crate) fn build_options(ctx: &OptionContext<'_>) -> Vec<OptionDescription> {
             let mut desc = spec.build(ctx);
             let mut denied = Vec::new();
             if !ctx.is_system_instance() {
-                // A user manager applies options not enforced on the control group under `no_new_privs` or in a user
-                // namespace, both voiding the privileges an exec grants
-                if !ctx.privileges.no_new_privs && !spec.enforced_on_cgroup() {
+                // A user manager applies options under `no_new_privs` or in a user namespace, both voiding the
+                // privileges an exec grants
+                if !ctx.privileges.no_new_privs {
                     denied.push(DeniableAction::ExecGrantingPrivileges);
                     // Under `no_new_privs`, no exec grants a helper the privileges to map IDs other than the caller's
                     // into a new user namespace; as an approximation, a program joining a user namespace is assumed

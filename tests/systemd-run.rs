@@ -1454,20 +1454,66 @@ with open(sys.argv[1], 'w', buffering=1) as log:
     }
 
     #[test]
-    fn systemd_run_capability_bounding_set_user_instance() {
-        // CapabilityBoundingSet requested alone for a unit of the test user's manager, which sets up no user namespace
-        // for it
+    fn systemd_run_system_instance_options_user_instance() {
+        // Options only the system manager supports, requested alone for a unit of the test user's manager
+        let shh_opts = vec![
+            "-f",
+            "-i",
+            "user",
+            "--systemd-options",
+            "CapabilityBoundingSet",
+            "SocketBindDeny",
+            "IPAddressDeny",
+        ];
+        for sd_opts in generate_options(&["true"], &[shh_opts]) {
+            assert_eq!(sd_opts, [""; 0]);
+        }
+    }
+
+    #[test]
+    fn systemd_run_user_instance_user_namespace_knobs() {
+        // The knobs are changed in child namespaces, as units of other tests need user namespaces
         let cmd = ["true"];
-        profile_and_run_with_opts(
-            &cmd,
-            &[vec![
-                "--systemd-options",
-                "CapabilityBoundingSet",
-                "-i",
-                "user",
-            ]],
-            true,
+        let generate = |change_knobs: &str| {
+            let output = Command::new("unshare")
+                .args(["--user", "--map-root-user", "--mount", "sh", "-c"])
+                .arg(format!(r#"{change_knobs} && exec "$@""#))
+                .args(["sh", &shh_bin(), "run", "-i", "user", "--"])
+                .args(cmd)
+                .unwrap();
+            suggested_options(&output.stdout)
+        };
+
+        // Both optional knobs missing, as on a vanilla kernel
+        assert!(
+            generate("mount -t tmpfs tmpfs /proc/sys/kernel")
+                .contains(&"PrivateMounts=true".to_owned())
         );
+
+        // Each knob denying user namespaces
+        for change_knobs in [
+            "echo 0 > /proc/sys/user/max_user_namespaces",
+            "mount -t tmpfs tmpfs /proc/sys/kernel && echo 0 > /proc/sys/kernel/unprivileged_userns_clone",
+            "mount -t tmpfs tmpfs /proc/sys/kernel && echo 1 > /proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+        ] {
+            let sd_opts = generate(change_knobs);
+            let names: Vec<_> = sd_opts
+                .iter()
+                .map(|opt| opt.split_once('=').unwrap().0)
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    "LockPersonality",
+                    "RestrictRealtime",
+                    "MemoryDenyWriteExecute",
+                    "SystemCallArchitectures",
+                    "RestrictAddressFamilies",
+                    "SystemCallFilter",
+                ]
+            );
+            systemd_run(&cmd, &sd_opts, true);
+        }
     }
 
     #[test]

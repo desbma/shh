@@ -3995,13 +3995,9 @@ mod tests {
             "/usr/bin/passwd".into(),
         )];
 
-        // Only the options enforced on the control group, whatever the privileges of the process
+        // No option, whatever the privileges of the process
         for privileges in [root(), non_root(false)] {
-            let names: Vec<_> = resolve_in(user(), privileges, &strict, &exec)
-                .iter()
-                .map(|opt| opt.name)
-                .collect();
-            assert_eq!(names, ["SocketBindDeny", "IPAddressDeny"]);
+            assert_eq!(resolve_in(user(), privileges, &strict, &exec), []);
         }
 
         // Flag already set
@@ -4055,13 +4051,10 @@ mod tests {
             "MemoryDenyWriteExecute",
             "SystemCallArchitectures",
             "RestrictAddressFamilies",
-            "SocketBindDeny",
-            "IPAddressDeny",
             "SystemCallFilter",
         ];
-        let cgroup_only = ["SocketBindDeny", "IPAddressDeny"].as_slice();
         for (action, without_nnp) in [
-            (ProgramAction::JoinUserNamespace, cgroup_only),
+            (ProgramAction::JoinUserNamespace, [].as_slice()),
             (ProgramAction::InspectUntracedProcess, &without_namespace),
         ] {
             let actions = [action];
@@ -4078,8 +4071,8 @@ mod tests {
             };
             assert_eq!(system_options(&actions), system_options(&[]));
 
-            // Only the options a user manager applies without the user namespace, and for a join without
-            // `no_new_privs`, only those enforced on the control group
+            // Only the options a user manager applies without the user namespace, and none for a join without
+            // `no_new_privs`
             for (no_new_privs, expected) in [(false, without_nnp), (true, &without_namespace)] {
                 let privileges = ProcessPrivileges {
                     root: false,
@@ -4163,7 +4156,7 @@ mod tests {
             private_users_lines(252, user(), &strict, &[ProgramAction::JoinUserNamespace]),
             0
         );
-        for name in ["LockPersonality", "SystemCallFilter", "SocketBindDeny"] {
+        for name in ["LockPersonality", "SystemCallFilter"] {
             assert_eq!(
                 (name, private_users_lines(252, user(), &only(name), &[])),
                 (name, 0)
@@ -4172,11 +4165,12 @@ mod tests {
     }
 
     #[test]
-    fn build_options_capability_bounding_set_system_instance_only() {
+    fn build_options_system_instance_only() {
         let _ = simple_logger::SimpleLogger::new().init();
 
+        let names = ["SocketBindDeny", "IPAddressDeny", "CapabilityBoundingSet"];
         let hardening_opts = HardeningOptions {
-            systemd_options: Some(vec!["CapabilityBoundingSet".to_owned()]),
+            systemd_options: Some(names.map(ToOwned::to_owned).to_vec()),
             ..HardeningOptions::strict()
         };
         let names_in = |instance| {
@@ -4185,10 +4179,7 @@ mod tests {
                 .map(|opt| opt.name)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            names_in(systemd::InstanceKind::System),
-            ["CapabilityBoundingSet"]
-        );
+        assert_eq!(names_in(systemd::InstanceKind::System), names);
         assert!(names_in(systemd::InstanceKind::User).is_empty());
     }
 
@@ -4220,20 +4211,31 @@ mod tests {
             .map(|opt| opt.name)
             .collect::<Vec<_>>()
         };
-        for (instance_kind, sysctl_state, expected) in [
-            (
-                systemd::InstanceKind::System,
-                sysctl::State::none(),
-                USER_NAMESPACE_OPTIONS.as_slice(),
-            ),
-            (
-                systemd::InstanceKind::User,
-                sysctl::State::all(),
-                USER_NAMESPACE_OPTIONS.as_slice(),
-            ),
-            (systemd::InstanceKind::User, sysctl::State::none(), &[]),
+        assert_eq!(
+            names_in(systemd::InstanceKind::System, sysctl::State::none()),
+            USER_NAMESPACE_OPTIONS
+        );
+        assert_eq!(
+            names_in(systemd::InstanceKind::User, sysctl::State::all()),
+            USER_NAMESPACE_OPTIONS
+        );
+        for sysctl_state in [
+            sysctl::State::none(),
+            // Each knob alone makes user namespaces unavailable
+            sysctl::State {
+                kernel_unprivileged_userns_clone: false,
+                ..sysctl::State::all()
+            },
+            sysctl::State {
+                user_max_user_namespaces: 0,
+                ..sysctl::State::all()
+            },
+            sysctl::State {
+                kernel_apparmor_restrict_unprivileged_userns: true,
+                ..sysctl::State::all()
+            },
         ] {
-            assert_eq!(names_in(instance_kind, sysctl_state), expected);
+            assert!(names_in(systemd::InstanceKind::User, sysctl_state).is_empty());
         }
     }
 
@@ -4297,10 +4299,6 @@ mod tests {
             "ExecPaths=-/usr/bin/true -/usr/lib64",
             "BindReadOnlyPaths=\"-/a b/f\" -/etc/hostname",
             "SystemCallFilter=~@mount:EPERM @swap:EPERM",
-            "SocketBindDeny=ipv4:tcp",
-            "SocketBindAllow=ipv4:tcp:8080",
-            "IPAddressDeny=any",
-            "IPAddressAllow=127.0.0.1 ::1",
         ] {
             assert_eq!(outcome(line), (line, true, true));
         }
@@ -4308,6 +4306,10 @@ mod tests {
         for line in [
             "CapabilityBoundingSet=~CAP_NET_RAW CAP_SYS_PTRACE",
             "ProtectProc=ptraceable",
+            "SocketBindDeny=ipv4:tcp",
+            "SocketBindAllow=ipv4:tcp:8080",
+            "IPAddressDeny=any",
+            "IPAddressAllow=127.0.0.1 ::1",
         ] {
             assert_eq!(outcome(line), (line, true, false));
         }
