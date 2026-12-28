@@ -25,6 +25,7 @@ opt-level = 1
 
 [build-dependencies]
 const-gen = { version = "1.6.10", default-features = false, features = ["std", "phf"] }
+shlex = { version = "2.0.1", default-features = false, features = ["std"] }
 
 [dependencies]
 anyhow = { version = "1.0.105", default-features = false, features = ["std", "backtrace"] }
