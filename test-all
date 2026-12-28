@@ -1,12 +1,12 @@
 #!/bin/bash -eux
 
 #
-# Usage: test-all [trixie|sid|arch] [TEST_ARGS...]
+# Usage: test-all [debian-trixie|debian-sid|arch] [TEST_ARGS...]
 #
 
 SKIP_ARGS=()
 case "${1:-}" in
-    trixie|sid) DISTRIBUTION="debian-$1"; shift ;;
+    debian-trixie|debian-sid) DISTRIBUTION="$1"; shift ;;
     arch)
         DISTRIBUTION=arch
         # The Arch repositories have no weborf package

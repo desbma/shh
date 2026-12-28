@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        distribution: [trixie, sid]
+        distribution: [debian-trixie, debian-sid]
     env:
       TAR_OPTIONS: --numeric-owner --exclude=*.deb
     steps:
@@ -44,12 +44,12 @@ jobs:
       - run: echo "WEEK=$(date +%G-%V)" >> "${GITHUB_ENV}"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: test-env/target/debian-${{ matrix.distribution }}
-          key: debian-${{ matrix.distribution }}-${{ env.WEEK }}-${{ hashFiles('test-env/setup') }}
+          path: test-env/target/${{ matrix.distribution }}
+          key: ${{ matrix.distribution }}-${{ env.WEEK }}-${{ hashFiles('test-env/setup') }}
       - run: |
           sudo apt update
           sudo apt install debootstrap systemd-container qemu-system-x86 virtiofsd
-          ./test-env/setup debian-${{ matrix.distribution }}
+          ./test-env/setup ${{ matrix.distribution }}
           ./test-all ${{ matrix.distribution }} --skip ping
 
   clippy:

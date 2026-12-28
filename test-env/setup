@@ -1,7 +1,7 @@
 #!/bin/bash -eux
 
 #
-# Host requirements:
+# Host requirements (systemd >= 256 is needed to run the environment):
 #   Debian/Ubuntu: apt install debootstrap openssh-client systemd-container qemu-system-x86 virtiofsd
 #   Arch Linux:    pacman -S debootstrap openssh systemd qemu-system-x86 virtiofsd
 # Additional host requirements for the arch target:
