@@ -4,6 +4,7 @@
 # Host requirements (systemd >= 256 is needed to run the environment):
 #   Debian/Ubuntu: apt install debootstrap openssh-client systemd-container qemu-system-x86 virtiofsd
 #   Arch Linux:    pacman -S debootstrap openssh systemd qemu-system-x86 virtiofsd
+# Additional host requirement for the Ubuntu targets: ubuntu-keyring
 # Additional host requirements for the arch target:
 #   Debian/Ubuntu: apt install arch-install-scripts archlinux-keyring makepkg pacman-package-manager
 #   Arch Linux:    pacman -S arch-install-scripts
@@ -27,9 +28,9 @@ readonly MACHINE_NAME
 
 case "${TARGET_DISTRIBUTION}" in
     arch) readonly UPDATE_COMMAND='pacman -Syu --noconfirm' ;;
-    debian-trixie|debian-sid) readonly UPDATE_COMMAND='apt-get update -qq && apt-get upgrade -qq -y' ;;
+    debian-trixie|debian-sid|ubuntu-noble|ubuntu-resolute) readonly UPDATE_COMMAND='apt-get update -qq && apt-get upgrade -qq -y' ;;
     *)
-        echo "Unsupported target distribution: ${TARGET_DISTRIBUTION} (only debian-trixie, debian-sid and arch are supported)" >&2
+        echo "Unsupported target distribution: ${TARGET_DISTRIBUTION} (only debian-trixie, debian-sid, ubuntu-noble, ubuntu-resolute and arch are supported)" >&2
         exit 1
         ;;
 esac
@@ -83,7 +84,8 @@ EOF
     sudo pacstrap -C "${PACMAN_CONF}" -M "${TARGET_DIR}" --needed "${PACKAGES[@]}" < /dev/null
     echo "${MIRROR}" | sudo tee "${TARGET_DIR}/etc/pacman.d/mirrorlist" > /dev/null
 else
-    readonly PACKAGES=(
+    readonly SUITE="${TARGET_DISTRIBUTION#*-}"
+    PACKAGES=(
         busybox
         ca-certificates
         caddy
@@ -93,7 +95,6 @@ else
         gcc-multilib
         iputils-ping
         iproute2
-        linux-image-amd64
         kmod
         polkitd
         python3
@@ -101,12 +102,35 @@ else
         systemd-resolved
         weborf-daemon
     )
+    DEBOOTSTRAP_ARGS=()
+    case "${TARGET_DISTRIBUTION}" in
+        debian-*) PACKAGES+=(linux-image-amd64) ;;
+        ubuntu-*)
+            # apparmor restricts unprivileged user namespaces, as on an installed Ubuntu
+            PACKAGES+=(apparmor initramfs-tools)
+            DEBOOTSTRAP_ARGS+=("--components=main,universe" --force-check-sig)
+            ;;
+    esac
+    readonly PACKAGES DEBOOTSTRAP_ARGS
 
     # Without a terminal as standard input, wget does not write wget-log files to the current directory
     sudo debootstrap \
+        "${DEBOOTSTRAP_ARGS[@]}" \
         --include="$(IFS=,; echo "${PACKAGES[*]}")" \
-        "${TARGET_DISTRIBUTION#debian-}" \
+        "${SUITE}" \
         "${TARGET_DIR}" < /dev/null
+
+    if [[ "${TARGET_DISTRIBUTION}" = ubuntu-* ]]
+    then
+        # Add the updates suite, which debootstrap leaves out
+        printf 'deb http://archive.ubuntu.com/ubuntu %s main universe\n' "${SUITE}" "${SUITE}-updates" \
+            | sudo tee "${TARGET_DIR}/etc/apt/sources.list" > /dev/null
+        # Module of the VM root file system, which initramfs-tools leaves out
+        echo virtiofs | sudo tee -a "${TARGET_DIR}/etc/initramfs-tools/modules" > /dev/null
+        # Install the kernel after the update, to keep a single one in /boot
+        sudo systemd-nspawn --machine="${MACHINE_NAME}" -D "${TARGET_DIR}" --bind-ro=/etc/resolv.conf --setenv=DEBIAN_FRONTEND=noninteractive --pipe \
+            sh -c "${UPDATE_COMMAND} && apt-get install -qq -y --no-install-recommends linux-image-virtual" < /dev/null
+    fi
 fi
 
 sudo systemd-nspawn --machine="${MACHINE_NAME}" -D "${TARGET_DIR}" --pipe useradd --create-home --shell /bin/bash testuser < /dev/null

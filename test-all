@@ -1,19 +1,20 @@
 #!/bin/bash -eux
 
 #
-# Usage: test-all [debian-trixie|debian-sid|arch] [TEST_ARGS...]
+# Usage: test-all [debian-trixie|debian-sid|ubuntu-noble|ubuntu-resolute|arch] [TEST_ARGS...]
 #
 
-SKIP_ARGS=()
 case "${1:-}" in
-    debian-trixie|debian-sid) DISTRIBUTION="$1"; shift ;;
-    arch)
-        DISTRIBUTION=arch
-        # The Arch repositories have no weborf package
-        SKIP_ARGS=(--skip tests::harden_weborf)
-        shift
-        ;;
+    debian-trixie|debian-sid|ubuntu-noble|ubuntu-resolute|arch) DISTRIBUTION="$1"; shift ;;
     *) DISTRIBUTION=debian-trixie ;;
+esac
+SKIP_ARGS=()
+case "${DISTRIBUTION}" in
+    ubuntu-noble|arch)
+        # On Ubuntu 24.04, systemd drops the CAP_SETUID capability weborf needs, due to NoNewPrivileges= in the
+        # packaged unit; the Arch repositories have no weborf package
+        SKIP_ARGS=(--skip tests::harden_weborf)
+        ;;
 esac
 readonly DISTRIBUTION SKIP_ARGS
 

@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        distribution: [debian-trixie, debian-sid, arch]
+        distribution: [debian-trixie, debian-sid, ubuntu-noble, ubuntu-resolute, arch]
         include:
           - packages: debootstrap
           - distribution: arch

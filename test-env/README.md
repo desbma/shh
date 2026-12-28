@@ -24,4 +24,6 @@ Only x86_64 is supported.
 | --- | --- | --- |
 | Debian 13 (Trixie) | `debian-trixie` | All |
 | Debian unstable (Sid) | `debian-sid` | All except `options`, whose snapshots depend on Trixie program versions |
+| Ubuntu 24.04 LTS (Noble) | `ubuntu-noble` | Same as Sid, without the weborf test (the packaged unit does not start) |
+| Ubuntu 26.04 LTS (Resolute) | `ubuntu-resolute` | Same as Sid |
 | Arch Linux | `arch` | Same as Sid, without the weborf test (no package) |

@@ -30,6 +30,7 @@ MNT_DETACH = 2
 MS_BIND = 0x1000
 MS_PRIVATE = 1 << 18
 MS_REC = 0x4000
+RENAME_EXCHANGE = 2
 STATX_BASIC_STATS = 0x7FF
 # x86_64 syscall numbers
 SYS_access = 21
@@ -335,6 +336,11 @@ match kind:
             libc.syscall(SYS_removexattrat, AT_FDCWD, p, 0, b"user.absent"),
             errno.ENODATA,
         )
+    case "rename-exchange":
+        # The process creates a file next to the path, then exchanges them
+        new = path + ".new"
+        open(new, "x").close()
+        check(libc.renameat2(AT_FDCWD, new.encode(), AT_FDCWD, p, RENAME_EXCHANGE))
     case "setns-mnt":
         # The process joins its own mount namespace from a root and working directory in the directory, which moves
         # both to the namespace root, then makes directories inside it by absolute path and relative to `/`

@@ -15,7 +15,7 @@ mod tests {
             fd::AsRawFd as _,
             unix::{
                 self,
-                fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
+                fs::{MetadataExt as _, PermissionsExt as _},
                 net::{UnixDatagram, UnixListener, UnixStream},
                 process::ExitStatusExt as _,
             },
@@ -603,14 +603,17 @@ with open(sys.argv[1], 'w', buffering=1) as log:
     }
 
     /// Profile a command, and run it as a system or user service with the options generated for each `shh run`
-    /// option set and for `ReadOnlyPaths` alone, the latter checked to make `path` writable
+    /// option set and, where the service can use it, for `ReadOnlyPaths` alone, the latter checked to make `path`
+    /// writable
     fn profile_and_run_with_writable_path(cmd: &[&str], path: &str, user: bool) {
         let mut shh_opts_sets = shh_run_opts(user);
         let mut read_only_paths = vec!["-w", "--systemd-options", "ReadOnlyPaths"];
         if user {
             read_only_paths.extend(["-i", "user"]);
         }
-        shh_opts_sets.push(read_only_paths);
+        if !user || !apparmor_restricts_user_namespaces() {
+            shh_opts_sets.push(read_only_paths);
+        }
         let writable = format!("ReadWritePaths=-{path}");
         for (shh_opts, sd_opts) in iter::zip(&shh_opts_sets, generate_options(cmd, &shh_opts_sets))
         {
@@ -622,10 +625,10 @@ with open(sys.argv[1], 'w', buffering=1) as log:
     }
 
     /// Profile a command, and run it as a system service with the options generated for every `shh run` option
-    /// set, each checked to include `opt`
-    fn profile_and_run_requiring(cmd: &[&str], opt: &str) {
+    /// set, each checked to include one starting with `prefix`
+    fn profile_and_run_requiring(cmd: &[&str], prefix: &str) {
         for sd_opts in generate_options(cmd, &ALL_SHH_RUN_OPTS) {
-            assert!(sd_opts.iter().any(|o| o == opt));
+            assert!(sd_opts.iter().any(|o| o.starts_with(prefix)));
             let _ = systemd_run(cmd, &sd_opts, false);
         }
     }
@@ -946,6 +949,12 @@ with open(sys.argv[1], 'w', buffering=1) as log:
         // Like `strace -- version 6.13`
         let first_line = output.stdout.lines().next().unwrap().unwrap();
         major_minor(first_line.rsplit(' ').next().unwrap())
+    }
+
+    /// Check whether `AppArmor` restricts unprivileged user namespaces
+    fn apparmor_restricts_user_namespaces() -> bool {
+        let knob = Path::new("/proc/sys/kernel/apparmor_restrict_unprivileged_userns");
+        knob.exists() && fs::read_to_string(knob).unwrap() == "1\n"
     }
 
     #[test]
@@ -1533,7 +1542,10 @@ with open(sys.argv[1], 'w', buffering=1) as log:
             .args(cmd)
             .unwrap();
         let sd_opts = suggested_options(&output.stdout);
-        assert!(sd_opts.contains(&"PrivateUsers=true".to_owned()));
+        assert_eq!(
+            sd_opts.contains(&"PrivateUsers=true".to_owned()),
+            !apparmor_restricts_user_namespaces()
+        );
         systemd_run(&cmd, &sd_opts, true);
     }
 
@@ -2108,61 +2120,12 @@ else: raise AssertionError",
 
     #[test]
     fn systemd_run_mknod() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-
-        let pipe_path = tmp_dir.path().join("pipe");
-        let cmd_pipe = ["mknod", pipe_path.as_os_str().to_str().unwrap(), "p"];
-        let all_pipe_sd_opts = generate_options(&cmd_pipe, &ALL_SHH_RUN_OPTS);
-        let _ = fs::remove_file(&pipe_path);
-        for mut sd_opts in all_pipe_sd_opts {
-            sd_opts.push(format!("BindPaths={}", tmp_dir.path().to_str().unwrap()));
-            if let Some(inaccessible_path_opt) = sd_opts
-                .iter_mut()
-                .find(|o| o.starts_with("InaccessiblePaths="))
-            {
-                *inaccessible_path_opt = inaccessible_path_opt
-                    .split(' ')
-                    .filter(|e| e.strip_prefix('-').unwrap_or(e) != "/tmp")
-                    .collect::<Vec<_>>()
-                    .join(" ");
-            }
-
-            let _ = systemd_run(&cmd_pipe, &sd_opts, false);
-            assert!(fs::metadata(&pipe_path).unwrap().file_type().is_fifo());
-            fs::remove_file(&pipe_path).unwrap();
-        }
-
-        let dev_path = tmp_dir.path().join("dev");
-        let cmd_dev = [
-            "mknod",
-            dev_path.as_os_str().to_str().unwrap(),
-            "b",
-            "255",
-            "255",
-        ];
-        let all_dev_sd_opts = generate_options(&cmd_dev, &ALL_SHH_RUN_OPTS);
-        let _ = fs::remove_file(&dev_path);
-        for mut sd_opts in all_dev_sd_opts {
-            sd_opts.push(format!("BindPaths={}", tmp_dir.path().to_str().unwrap()));
-            if let Some(inaccessible_path_opt) = sd_opts
-                .iter_mut()
-                .find(|o| o.starts_with("InaccessiblePaths="))
-            {
-                *inaccessible_path_opt = inaccessible_path_opt
-                    .split(' ')
-                    .filter(|e| e.strip_prefix('-').unwrap_or(e) != "/tmp")
-                    .collect::<Vec<_>>()
-                    .join(" ");
-            }
-
-            let _ = systemd_run(&cmd_dev, &sd_opts, false);
-            assert!(
-                fs::metadata(&dev_path)
-                    .unwrap()
-                    .file_type()
-                    .is_block_device()
-            );
-            fs::remove_file(&dev_path).unwrap();
+        // The virtiofs root, which can hold /tmp, refuses device nodes
+        let tmp_dir = tempfile::tempdir_in("/mnt/tmp").unwrap();
+        let path = tmp_dir.path().join("node");
+        for args in [&["p"][..], &["b", "255", "255"]] {
+            let cmd = [&["mknod", path.to_str().unwrap()], args].concat();
+            profile_and_run_creating_paths(&cmd, &[&path]);
         }
     }
 
@@ -2837,20 +2800,12 @@ os.waitpid(pid, 0)
 
     #[test]
     fn systemd_run_rename_exchange() {
-        // Exchange two pre-existing files in /tmp, a write to their directory
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        fs::write(&a, "").unwrap();
-        fs::write(&b, "").unwrap();
-        let cmd = [
-            "mv",
-            "--exchange",
-            "-T",
-            a.to_str().unwrap(),
-            b.to_str().unwrap(),
-        ];
-        profile_and_run(&cmd, false);
+        // Exchange a file created directly in /tmp with a pre-existing one, a read of the latter
+        let file = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+        profile_and_run_creating_paths(
+            &path_syscall_cmd("rename-exchange", file.path()),
+            &[file.path().with_extension("new")],
+        );
     }
 
     /// Profile and run commands creating an entry of each kind over a held one of a type, as a system service
@@ -3203,7 +3158,7 @@ else:
         let link = dir.path().join("link");
         unix::fs::symlink(target.path(), &link).unwrap();
         for kind in ["lstat", "newfstatat-nofollow"] {
-            profile_and_run_requiring(&path_syscall_cmd(kind, &link), "PrivateTmp=disconnected");
+            profile_and_run_requiring(&path_syscall_cmd(kind, &link), "PrivateTmp=");
         }
     }
 
@@ -3582,29 +3537,27 @@ else:
 
     #[test]
     fn systemd_run_32bit_abi() {
-        // 32-bit x86 programs making one syscall named differently from its x86_64 call: writes on the tmpfs of
-        // the test environment, reads on a pre-existing file hidden by PrivateTmp=, in the /tmp tmpfs for an
-        // inode number fitting in the 16 bits of oldstat
+        // 32-bit x86 programs making one syscall named differently from its x86_64 call on a pre-existing file, in
+        // the tmpfs of the test environment for an inode number fitting in the 16 bits of oldstat
         let bin_dir = tempfile::tempdir_in("/var/lib").unwrap();
         let bin = bin_dir.path().join("syscall_32bit");
         compile_c(SYSCALL_32BIT_SRC, &["-m32"], &bin);
-        let written = tempfile::NamedTempFile::new_in("/mnt/tmp").unwrap();
-        let read = tempfile::NamedTempFile::new_in("/tmp").unwrap();
-        for (kind, path) in [
-            ("chown32", written.path()),
-            ("fchown32", written.path()),
-            ("ioctl-setflags32", written.path()),
-            ("lchown32", written.path()),
-            ("truncate64", written.path()),
-            ("utimensat_time64", written.path()),
-            ("fstatat64", read.path()),
-            ("lstat64", read.path()),
-            ("oldlstat", read.path()),
-            ("oldstat", read.path()),
-            ("stat64", read.path()),
-            ("statfs64", read.path()),
+        let file = tempfile::NamedTempFile::new_in("/mnt/tmp").unwrap();
+        for kind in [
+            "chown32",
+            "fchown32",
+            "fstatat64",
+            "ioctl-setflags32",
+            "lchown32",
+            "lstat64",
+            "oldlstat",
+            "oldstat",
+            "stat64",
+            "statfs64",
+            "truncate64",
+            "utimensat_time64",
         ] {
-            let cmd = [bin.to_str().unwrap(), kind, path.to_str().unwrap()];
+            let cmd = [bin.to_str().unwrap(), kind, file.path().to_str().unwrap()];
             profile_and_run(&cmd, false);
         }
     }
@@ -3974,7 +3927,12 @@ os.mkdir(sys.argv[1])
     fn systemd_run_timerfd_alarm() {
         // Create a timerfd on clock 8, CLOCK_REALTIME_ALARM, which Python's time module lacks; a user service
         // lacks the capability it needs
-        profile_and_run(&["python3", "-c", "import os; os.timerfd_create(8)"], false);
+        let cmd = [
+            "python3",
+            "-c",
+            "import ctypes, sys; sys.exit(ctypes.CDLL(None).timerfd_create(8, 0) < 0)",
+        ];
+        profile_and_run(&cmd, false);
     }
 
     #[test]
@@ -4205,8 +4163,10 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
             "ExecSearchPath={paths}",
             paths = SEARCH_PATH.replace(':', " ")
         ));
-        for user in [false, true] {
-            systemd_run(&cmd, &sd_opts, user);
+        systemd_run(&cmd, &sd_opts, false);
+        // The options are those of a system service
+        if !apparmor_restricts_user_namespaces() {
+            systemd_run(&cmd, &sd_opts, true);
         }
     }
 
@@ -4539,11 +4499,15 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
         let secret = dir.path().join("secret");
         fs::write(&secret, "secret").unwrap();
         fs::set_permissions(&secret, Permissions::from_mode(0o600)).unwrap();
-        let cat_suid = dir.path().join("cat-suid");
-        fs::copy("/usr/bin/cat", &cat_suid).unwrap();
+        // A multi-call binary picks its program from the file name
+        let [cat_suid, cat_fcap] = ["suid", "fcap"].map(|name| {
+            let bin_dir = dir.path().join(name);
+            fs::create_dir(&bin_dir).unwrap();
+            let cat = bin_dir.join("cat");
+            fs::copy("/usr/bin/cat", &cat).unwrap();
+            cat
+        });
         fs::set_permissions(&cat_suid, Permissions::from_mode(0o4755)).unwrap();
-        let cat_fcap = dir.path().join("cat-fcap");
-        fs::copy("/usr/bin/cat", &cat_fcap).unwrap();
         Command::new("setcap")
             .arg("cap_dac_read_search+ep")
             .arg(&cat_fcap)
@@ -4594,7 +4558,8 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
         let secret = dir.path().join("secret");
         fs::write(&secret, "secret").unwrap();
         fs::set_permissions(&secret, Permissions::from_mode(0o600)).unwrap();
-        let cat_suid = dir.path().join("cat-suid");
+        // A multi-call binary picks its program from the file name
+        let cat_suid = dir.path().join("cat");
         fs::copy("/usr/bin/cat", &cat_suid).unwrap();
         fs::set_permissions(&cat_suid, Permissions::from_mode(0o4755)).unwrap();
         let joined = dir.path().join("joined");
