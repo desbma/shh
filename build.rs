@@ -22,7 +22,11 @@ fn is_syscall_line(l: &str) -> bool {
 /// Read the sorted address family names of the C library socket header, excluding `AF_UNSPEC` and `AF_MAX`
 fn address_families() -> Vec<String> {
     // Same extraction as https://github.com/systemd/systemd/blob/v257/src/basic/generate-af-list.sh
-    let output = Command::new("cc")
+    let cc = env::var("CC").unwrap_or_else(|_| "cc".to_owned());
+    let mut cc_args = shlex::split(&cc).unwrap();
+    let cc_bin = cc_args.remove(0);
+    let output = Command::new(cc_bin)
+        .args(cc_args)
         .args(["-E", "-dM", "-include", "sys/socket.h", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
