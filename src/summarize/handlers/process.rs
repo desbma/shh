@@ -1928,7 +1928,7 @@ x86_Thread_features_locked:
         for (name, args) in signal_args(own, own) {
             assert_eq!(
                 summarize_syscall(own_syscall(name, args)),
-                vec![ProgramAction::Syscalls([name.into()].into())]
+                vec![ProgramAction::Syscall(name.into())]
             );
         }
     }
@@ -1941,7 +1941,7 @@ x86_Thread_features_locked:
                 summarize_syscall(own_syscall(name, args)),
                 vec![
                     ProgramAction::KillOther,
-                    ProgramAction::Syscalls([name.into()].into()),
+                    ProgramAction::Syscall(name.into()),
                 ]
             );
         }
@@ -1969,7 +1969,7 @@ x86_Thread_features_locked:
                 )),
                 vec![
                     ProgramAction::KillOther,
-                    ProgramAction::Syscalls(["pidfd_send_signal".into()].into()),
+                    ProgramAction::Syscall("pidfd_send_signal".into()),
                 ]
             );
         }
@@ -1994,7 +1994,7 @@ x86_Thread_features_locked:
                         flags
                     ],
                 )),
-                vec![ProgramAction::Syscalls(["pidfd_send_signal".into()].into())]
+                vec![ProgramAction::Syscall("pidfd_send_signal".into())]
             );
         }
     }

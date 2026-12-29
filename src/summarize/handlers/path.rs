@@ -654,7 +654,7 @@ mod tests {
                 summarize(syscalls, program_state()).unwrap(),
                 vec![
                     ProgramAction::SetAttributes("/var/lib/test".into()),
-                    ProgramAction::Syscalls([name.into()].into()),
+                    ProgramAction::Syscall(name.into()),
                 ]
             );
         }
@@ -770,7 +770,7 @@ mod tests {
             summarize(syscalls, state).unwrap(),
             vec![
                 ProgramAction::SetAttributes(link),
-                ProgramAction::Syscalls(["fchownat".into()].into()),
+                ProgramAction::Syscall("fchownat".into()),
             ]
         );
     }
@@ -869,7 +869,7 @@ mod tests {
                     summarize([Ok(syscall(name, args))], program_state()).unwrap(),
                     [
                         path_actions.clone(),
-                        vec![ProgramAction::Syscalls([name.into()].into())]
+                        vec![ProgramAction::Syscall(name.into())]
                     ]
                     .concat()
                 );
@@ -894,7 +894,7 @@ mod tests {
         ))];
         assert_eq!(
             summarize(syscalls, state).unwrap(),
-            vec![ProgramAction::Syscalls(["utimensat".into()].into())]
+            vec![ProgramAction::Syscall("utimensat".into())]
         );
     }
 
@@ -952,7 +952,7 @@ mod tests {
                 old.into_iter()
                     .chain([ProgramAction::Create(link.clone())])
                     .chain(same_mount)
-                    .chain([ProgramAction::Syscalls([name.into()].into())])
+                    .chain([ProgramAction::Syscall(name.into())])
                     .collect::<Vec<_>>()
             );
         }
@@ -979,7 +979,7 @@ mod tests {
                 vec![
                     ProgramAction::Read(path.clone()),
                     ProgramAction::Create(path),
-                    ProgramAction::Syscalls(["mkdir".into()].into()),
+                    ProgramAction::Syscall("mkdir".into()),
                 ]
             );
         }
@@ -1028,7 +1028,7 @@ mod tests {
                     reads.into_iter().map(ProgramAction::Read).collect(),
                     vec![
                         ProgramAction::Create(created),
-                        ProgramAction::Syscalls(["symlink".into()].into()),
+                        ProgramAction::Syscall("symlink".into()),
                     ],
                 ]
                 .concat()
@@ -1059,7 +1059,7 @@ mod tests {
                 ProgramAction::Read(public),
                 ProgramAction::Read(bridge),
                 ProgramAction::Create(cache_dir.join("subdir/new")),
-                ProgramAction::Syscalls(["mkdir".into()].into()),
+                ProgramAction::Syscall("mkdir".into()),
             ]
         );
     }
@@ -1087,7 +1087,7 @@ mod tests {
             summarize_syscall(lsetxattr),
             vec![
                 ProgramAction::SetAttributes(link),
-                ProgramAction::Syscalls(["lsetxattr".into()].into()),
+                ProgramAction::Syscall("lsetxattr".into()),
             ]
         );
     }
@@ -1109,7 +1109,7 @@ mod tests {
                 summarize([Ok(lchown(link_bytes))], program_state()).unwrap(),
                 vec![
                     ProgramAction::SetAttributes(link.clone()),
-                    ProgramAction::Syscalls([name.into()].into()),
+                    ProgramAction::Syscall(name.into()),
                 ]
             );
             for suffix in [&b"/"[..], b"/."] {
@@ -1122,7 +1122,7 @@ mod tests {
                     vec![
                         ProgramAction::Read(link.clone()),
                         ProgramAction::SetAttributes(target.clone()),
-                        ProgramAction::Syscalls([name.into()].into()),
+                        ProgramAction::Syscall(name.into()),
                     ]
                 );
             }
@@ -1180,7 +1180,7 @@ mod tests {
                 vec![
                     ProgramAction::Read(link.clone()),
                     ProgramAction::Read(target.clone()),
-                    ProgramAction::Syscalls([name.into()].into()),
+                    ProgramAction::Syscall(name.into()),
                 ]
             );
         }
@@ -1253,7 +1253,7 @@ mod tests {
                     summarize_syscall(sc),
                     [
                         path_actions.clone(),
-                        vec![ProgramAction::Syscalls([name.into()].into())]
+                        vec![ProgramAction::Syscall(name.into())]
                     ]
                     .concat()
                 );
@@ -1459,7 +1459,7 @@ mod tests {
                     summarize([Ok(syscall(name, args))], program_state()).unwrap(),
                     [
                         path_actions.clone(),
-                        vec![ProgramAction::Syscalls([name.into()].into())]
+                        vec![ProgramAction::Syscall(name.into())]
                     ]
                     .concat()
                 );
@@ -1485,7 +1485,7 @@ mod tests {
             summarize_syscall(sc),
             vec![
                 ProgramAction::Read("/var/lib/file".into()),
-                ProgramAction::Syscalls(["readlink".into()].into()),
+                ProgramAction::Syscall("readlink".into()),
             ]
         );
     }
@@ -1561,7 +1561,7 @@ mod tests {
                     summarize([Ok(syscall(name, args))], program_state()).unwrap(),
                     [
                         path_actions.clone(),
-                        vec![ProgramAction::Syscalls([name.into()].into())]
+                        vec![ProgramAction::Syscall(name.into())]
                     ]
                     .concat()
                 );
@@ -1584,7 +1584,7 @@ mod tests {
             )),
             vec![
                 ProgramAction::Read(link),
-                ProgramAction::Syscalls(["faccessat2".into()].into()),
+                ProgramAction::Syscall("faccessat2".into()),
             ]
         );
     }
@@ -1607,7 +1607,7 @@ mod tests {
                     ],
                     0,
                 )),
-                vec![ProgramAction::Syscalls(["fanotify_mark".into()].into())]
+                vec![ProgramAction::Syscall("fanotify_mark".into())]
             );
         }
     }
@@ -1630,7 +1630,7 @@ mod tests {
         ] {
             expected.extend([
                 ProgramAction::Read("/etc".into()),
-                ProgramAction::Syscalls(["fanotify_mark".into()].into()),
+                ProgramAction::Syscall("fanotify_mark".into()),
             ]);
             assert_eq!(
                 summarize_syscall(make_syscall(
@@ -1918,7 +1918,7 @@ mod tests {
                 .into_iter()
                 .map(|path| ProgramAction::Read(path.clone()))
                 .collect();
-            expected.push(ProgramAction::Syscalls([name.into()].into()));
+            expected.push(ProgramAction::Syscall(name.into()));
             // Relative labels resolve inside the temporary directory, where nothing has their name
             assert_eq!(
                 summarize(
@@ -1956,7 +1956,7 @@ mod tests {
                 .into_iter()
                 .map(|path| ProgramAction::Read(path.clone()))
                 .collect();
-            expected.push(ProgramAction::Syscalls([name.into()].into()));
+            expected.push(ProgramAction::Syscall(name.into()));
             assert_eq!(
                 summarize(
                     [Ok(syscall(name, args))],
@@ -2142,11 +2142,7 @@ mod tests {
         ] {
             assert_eq!(
                 summarize([Ok(syscall(name, args))], program_state()).unwrap(),
-                [
-                    path_actions,
-                    vec![ProgramAction::Syscalls([name.into()].into())]
-                ]
-                .concat()
+                [path_actions, vec![ProgramAction::Syscall(name.into())]].concat()
             );
         }
     }

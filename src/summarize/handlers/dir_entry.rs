@@ -275,7 +275,7 @@ mod tests {
                     temp_dir_dst.path().join("b"),
                     temp_dir_dst.path().to_owned()
                 ),
-                ProgramAction::Syscalls(["renameat".into()].into()),
+                ProgramAction::Syscall("renameat".into()),
             ]
         );
     }
@@ -298,7 +298,7 @@ mod tests {
             vec![
                 ProgramAction::RequireSameMount("/var/lib/apt".into(), "/var/lib/misc".into()),
                 ProgramAction::RemoveAbsentFrom("/var/lib/apt".into()),
-                ProgramAction::Syscalls(["rename".into()].into()),
+                ProgramAction::Syscall("rename".into()),
             ]
         );
     }
@@ -332,7 +332,7 @@ mod tests {
                 ProgramAction::Create(new.clone()),
                 ProgramAction::RequireNoMountWithin(src_dir.join("old")),
                 ProgramAction::RequireSameMount(new, temp_dir.path().to_path_buf()),
-                ProgramAction::Syscalls(["renameat".into()].into()),
+                ProgramAction::Syscall("renameat".into()),
             ]
         );
     }
@@ -362,7 +362,7 @@ mod tests {
                 ProgramAction::Create(dst.clone()),
                 ProgramAction::RequireNoMountWithin(src),
                 ProgramAction::RequireSameMount(dst, temp_dir.path().to_owned()),
-                ProgramAction::Syscalls(["renameat".into()].into()),
+                ProgramAction::Syscall("renameat".into()),
             ]
         );
     }
@@ -396,7 +396,7 @@ mod tests {
                 ProgramAction::Create(existing.clone()),
                 ProgramAction::RequireNoMountWithin("/src/file".into()),
                 ProgramAction::RequireSameMount(existing, temp_dir.path().to_owned()),
-                ProgramAction::Syscalls(["renameat2".into()].into()),
+                ProgramAction::Syscall("renameat2".into()),
             ]
         );
     }
@@ -433,7 +433,7 @@ mod tests {
                 ProgramAction::Create(new.clone()),
                 ProgramAction::RequireNoMountWithin(old),
                 ProgramAction::RequireSameMount(new, dst_dir),
-                ProgramAction::Syscalls(["renameat".into()].into()),
+                ProgramAction::Syscall("renameat".into()),
             ]
         );
     }
@@ -459,7 +459,7 @@ mod tests {
                 vec![
                     ProgramAction::Remove("/var/lib/test".into()),
                     ProgramAction::RequireSameMount("/var/lib/test".into(), "/var/lib".into()),
-                    ProgramAction::Syscalls([name.into()].into()),
+                    ProgramAction::Syscall(name.into()),
                 ]
             );
         }
@@ -475,7 +475,7 @@ mod tests {
             summarize_syscall(sc),
             vec![
                 ProgramAction::RemoveAbsentFrom("/var/lib".into()),
-                ProgramAction::Syscalls(["unlink".into()].into()),
+                ProgramAction::Syscall("unlink".into()),
             ]
         );
     }
@@ -492,7 +492,7 @@ mod tests {
                 ProgramAction::Read("/var/lib/full".into()),
                 ProgramAction::Remove("/var/lib/full".into()),
                 ProgramAction::RequireSameMount("/var/lib/full".into(), "/var/lib".into()),
-                ProgramAction::Syscalls(["rmdir".into()].into()),
+                ProgramAction::Syscall("rmdir".into()),
             ]
         );
     }
@@ -540,7 +540,7 @@ mod tests {
                         ProgramAction::Create(target_dir.join("new")),
                     ])
                     .chain(same_mount)
-                    .chain([ProgramAction::Syscalls([name.into()].into())])
+                    .chain([ProgramAction::Syscall(name.into())])
                     .collect::<Vec<_>>()
             );
         }
@@ -603,7 +603,7 @@ mod tests {
             expected.extend([
                 ProgramAction::Create(new.clone()),
                 ProgramAction::RequireSameMount(old.clone(), temp_dir.path().to_owned()),
-                ProgramAction::Syscalls([name.into()].into()),
+                ProgramAction::Syscall(name.into()),
             ]);
             assert_eq!(
                 summarize([Ok(syscall(name, args))], program_state()).unwrap(),
@@ -653,7 +653,7 @@ mod tests {
                     ProgramAction::Read(existing.clone()),
                     ProgramAction::Create(existing.clone()),
                     ProgramAction::RequireSameMount(target_dir.clone(), temp_dir.path().to_owned()),
-                    ProgramAction::Syscalls([name.into()].into()),
+                    ProgramAction::Syscall(name.into()),
                 ]
             );
         }
@@ -679,7 +679,7 @@ mod tests {
                 ProgramAction::Read(existing.clone()),
                 ProgramAction::Create(existing),
                 ProgramAction::RequireSameMount("/src".into(), temp_dir.path().to_owned()),
-                ProgramAction::Syscalls(["link".into()].into()),
+                ProgramAction::Syscall("link".into()),
             ]
         );
     }

@@ -359,9 +359,9 @@ mod tests {
         strace::{TraceItem, parse_fd_metadata},
         summarize::{
             handlers::tests::{
-                bind_inet_action, buf_expr, decoded_fd_expr, fd_expr, int_literal, macro_expr,
-                make_bind_inet, make_failed_syscall, make_syscall, named_symbol, summarize_syscall,
-                syscall,
+                actions, bind_inet_action, buf_expr, decoded_fd_expr, fd_expr, int_literal,
+                macro_expr, make_bind_inet, make_failed_syscall, make_syscall, named_symbol,
+                summarize_syscall, syscall,
             },
             program_state, summarize,
         },
@@ -389,7 +389,7 @@ mod tests {
                 Some(errno) => make_failed_syscall(name, args.to_vec(), errno),
                 None => make_syscall(name, args.to_vec(), 0),
             };
-            actions.push(ProgramAction::Syscalls([name.into()].into()));
+            actions.push(ProgramAction::Syscall(name.into()));
             assert_eq!(summarize_syscall(sc), actions);
         }
     }
@@ -418,7 +418,7 @@ mod tests {
         ))];
         assert_eq!(
             summarize(syscalls, program_state()).unwrap(),
-            vec![ProgramAction::Syscalls(["bind".into()].into())]
+            vec![ProgramAction::Syscall("bind".into())]
         );
     }
 
@@ -579,7 +579,7 @@ mod tests {
                 vec![],
             ),
         ] {
-            path_actions.push(ProgramAction::Syscalls([name.into()].into()));
+            path_actions.push(ProgramAction::Syscall(name.into()));
             assert_eq!(summarize_syscall(make_syscall(name, args, 0)), path_actions);
         }
 
@@ -591,7 +591,7 @@ mod tests {
                 ProgramAction::Read(sock_link.clone()),
                 ProgramAction::Create(sock_link.clone()),
                 ProgramAction::BindUnixSocket(sock_link),
-                ProgramAction::Syscalls(["bind".into()].into()),
+                ProgramAction::Syscall("bind".into()),
             ]
         );
     }
@@ -720,7 +720,7 @@ mod tests {
                     ),
                     make_syscall(name, vec![int_literal(3), msgs, int_literal(0)], ret),
                 ],
-                expected,
+                &expected,
             );
         }
     }
@@ -746,7 +746,7 @@ mod tests {
                 vec![ProgramAction::Read(sock.clone())],
             ),
         ] {
-            actions.push(ProgramAction::Syscalls([name.into()].into()));
+            actions.push(ProgramAction::Syscall(name.into()));
             assert_eq!(
                 summarize_syscall(make_failed_syscall(
                     name,
@@ -860,16 +860,9 @@ mod tests {
         network_activity(SocketFamily::Ipv4, socket_type, kind, address)
     }
 
-    /// Summarize calls, and check their actions are network activities followed by the names of the calls
-    fn assert_network_activities(calls: Vec<Syscall>, activities: Vec<ProgramAction>) {
-        let names = calls.iter().map(|sc| sc.name.clone()).collect();
-        let syscalls = calls
-            .into_iter()
-            .map(|sc| Ok(TraceItem::Complete(Box::new(sc))));
-        assert_eq!(
-            summarize(syscalls, program_state()).unwrap(),
-            [activities, vec![ProgramAction::Syscalls(names)]].concat()
-        );
+    /// Check calls are summarized into network activities, without the syscall names
+    fn assert_network_activities(calls: Vec<Syscall>, activities: &[ProgramAction]) {
+        assert_eq!(actions(calls), activities);
     }
 
     #[test]
@@ -881,7 +874,7 @@ mod tests {
                 inet_socket("SOCK_STREAM", "TCP:[7]"),
                 make_bind_inet(1000, 3, 0),
             ],
-            vec![
+            &[
                 inet_activity(
                     SocketType::Stream,
                     NetworkActivityKind::SocketCreation,
@@ -1024,7 +1017,7 @@ mod tests {
             }
             assert_network_activities(
                 vec![inet_socket("SOCK_DGRAM", "socket:[7]"), call],
-                activities,
+                &activities,
             );
         }
     }
@@ -1209,7 +1202,7 @@ mod tests {
                 ],
             ),
         ] {
-            assert_network_activities(calls, activities);
+            assert_network_activities(calls, &activities);
         }
     }
 
@@ -1264,7 +1257,7 @@ mod tests {
                     call,
                     sendto(1000, fd_expr(fd, "socket:[7]")),
                 ],
-                activities,
+                &activities,
             );
         }
     }
@@ -1491,7 +1484,7 @@ mod tests {
                     vec![sendto(2000, used), bind],
                 ]
                 .concat(),
-                activities,
+                &activities,
             );
         }
     }
@@ -1532,16 +1525,9 @@ mod tests {
             socket.ret_val.as_mut().unwrap().metadata =
                 Some(Box::new(parse_fd_metadata("socket:[7]")));
             let syscalls = [socket, read(sock())].map(|sc| Ok(TraceItem::Complete(Box::new(sc))));
-            assert_eq!(
-                summarize(syscalls, ProgramState::new("/", bindv6only)).unwrap(),
-                [
-                    activities,
-                    vec![ProgramAction::Syscalls(
-                        ["socket".into(), "read".into()].into()
-                    )]
-                ]
-                .concat()
-            );
+            let mut actions = summarize(syscalls, ProgramState::new("/", bindv6only)).unwrap();
+            actions.retain(|a| !matches!(a, ProgramAction::Syscall(_)));
+            assert_eq!(actions, activities);
         }
     }
 
@@ -1670,7 +1656,7 @@ mod tests {
                     peer.map(|m| Box::new(parse_fd_metadata(m)));
                 assert_network_activities(
                     vec![socket(af, created_metadata), call],
-                    [vec![created(af.parse().unwrap())], activities.clone()].concat(),
+                    &[vec![created(af.parse().unwrap())], activities.clone()].concat(),
                 );
             }
         }
@@ -1689,7 +1675,7 @@ mod tests {
                     "EAGAIN",
                 ),
             ],
-            vec![created(SocketFamily::Ipv4)],
+            &[created(SocketFamily::Ipv4)],
         );
     }
 }

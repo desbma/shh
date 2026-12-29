@@ -281,7 +281,7 @@ mod tests {
                 if name == "pkey_mprotect" {
                     args.push(int_literal(-1));
                 }
-                expected.push(ProgramAction::Syscalls([name.into()].into()));
+                expected.push(ProgramAction::Syscall(name.into()));
                 assert_eq!(summarize_syscall(make_syscall(name, args, 0)), expected);
             }
         }
@@ -358,7 +358,7 @@ mod tests {
                 vec![ProgramAction::MakeMemoryExecutable],
             ),
         ] {
-            expected.push(ProgramAction::Syscalls(["shmat".into()].into()));
+            expected.push(ProgramAction::Syscall("shmat".into()));
             assert_eq!(
                 summarize_syscall(make_syscall(
                     "shmat",

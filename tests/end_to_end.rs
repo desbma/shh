@@ -512,21 +512,51 @@ mod tests {
 
     #[test]
     fn finish_profile_notify_main_pid() {
-        // The unit's main process exits on stop before `shh run`, still tracing a child outside the unit
+        // The unit's main process exits on stop before `shh run`, still tracing a child outside the unit, and the unit's
+        // syscall filter denies listing its control groups
         const NOTIFY_MAIN_PID_SCRIPT: &str = include_str!("notify_main_pid.sh");
         let service_name = "shh-notify-test";
         let script_path = "/run/shh-notify-main-pid.sh";
         fs::write(script_path, NOTIFY_MAIN_PID_SCRIPT).unwrap();
         let unit_path = install_unit(
             service_name,
-            &format!("[Service]\nType=notify\nExecStart=/bin/sh {script_path}\n"),
+            &format!(
+                "[Service]\nType=notify\nSystemCallFilter=~getdents64\nTimeoutStopSec=10\n\
+                 ExecStart=/bin/sh {script_path}\n"
+            ),
         );
 
         start_profile(service_name, &[]);
         wait_active(service_name);
+        assert_systemctl_succeeds("stop", service_name);
         finish_profile_without_restart(service_name);
 
         fs::remove_file(script_path).unwrap();
+        remove_unit(&unit_path);
+    }
+
+    #[test]
+    fn finish_profile_stop_timeout() {
+        // The command reads a file on the stop signal, and is killed at the stop timeout of its unit
+        let service_name = "shh-stop-timeout-test";
+        let ready_path = format!("/tmp/{service_name}");
+        let home_file = "/home/shh-stop-timeout-test";
+        fs::write(home_file, "").unwrap();
+        let unit_path = install_unit(
+            service_name,
+            &format!(
+                "[Service]\nTimeoutStopSec=1\nExecStart=/bin/sh -c 'trap \"cat {home_file}\" TERM; \
+                 echo x > {ready_path}; while true; do sleep 0.1; done'\n"
+            ),
+        );
+
+        start_profile(service_name, &[]);
+        wait_written(service_name, &ready_path);
+        finish_profile_without_restart(service_name)
+            .stderr(predicate::str::contains("ProtectHome=read-only"));
+
+        fs::remove_file(home_file).unwrap();
+        fs::remove_file(&ready_path).unwrap();
         remove_unit(&unit_path);
     }
 

@@ -282,11 +282,16 @@ with open(sys.argv[1], 'w', buffering=1) as log:
     print('done', file=log)
 ";
 
+    /// Shell script logging its start, then the end of a slow stop
+    const SLOW_STOP_SCRIPT: &str = r#"trap 'trap "" TERM; sleep 6; echo done >> "$0"; exit' TERM
+echo ready > "$0"
+sleep infinity & wait"#;
+
     /// Unit property giving strace the capabilities `shh service start-profile` adds
     const TRACER_CAPS_PROPERTY: &str = "AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH";
 
     /// Unit property relaxing a syscall filter as `shh service start-profile` does
-    const PROFILING_SYSCALL_FILTER_PROPERTY: &str = "SystemCallFilter=@debug capget capset flock pipe2 prctl readlink readlinkat signalfd4 waitid";
+    const PROFILING_SYSCALL_FILTER_PROPERTY: &str = "SystemCallFilter=@debug capget capset flock getdents64 pipe2 prctl readlink readlinkat signalfd4 waitid";
 
     /// `shh run` arguments starting the command without the capabilities of `TRACER_CAPS_PROPERTY`
     const DROP_TRACER_CAPS_ARGS: [&str; 2] = ["--drop-caps", "sys_ptrace,dac_read_search"];
@@ -711,18 +716,46 @@ with open(sys.argv[1], 'w', buffering=1) as log:
         assert!(!suggested_options(&output.stdout).is_empty());
     }
 
+    /// Stop a unit, and check the content of its log and that its profile is usable
+    fn check_stop(unit: &str, log: &Path, profile: &Path, expected_log: &str) {
+        Command::new("systemctl").args(["stop", unit]).unwrap();
+        assert_eq!(fs::read_to_string(log).unwrap(), expected_log);
+        assert_profile_generates_options(profile);
+    }
+
     /// Reload then stop a unit profiling `LOG_SIGNALS_SCRIPT`, and check each signal is logged once and its profile is
     /// usable
     fn check_reload_and_stop(unit: &str, log: &Path, profile: &Path) {
         Command::new("systemctl").args(["reload", unit]).unwrap();
         // The signal may be logged after the reload command has exited
         wait_until(|| fs::read_to_string(log).unwrap().contains("SIGHUP"));
-        Command::new("systemctl").args(["stop", unit]).unwrap();
-        assert_eq!(
-            fs::read_to_string(log).unwrap(),
-            "ready\nSIGHUP\nSIGTERM\ndone\n"
+        check_stop(unit, log, profile, "ready\nSIGHUP\nSIGTERM\ndone\n");
+    }
+
+    /// Profile a command outliving the stop timeout of its unit, stop the unit, and check its merged profile holds the
+    /// path of the log file, the last argument of the command
+    fn check_stop_timeout(
+        unit: &str,
+        properties: &[&str],
+        run_args: &[&str],
+        cmd: &[&str],
+        dir: &Path,
+    ) {
+        let [merged, profile] =
+            ["merged", "profile"].map(|name| dir.join(name).to_str().unwrap().to_owned());
+        let bin = shh_bin();
+        let merge = format!("ExecStopPost={bin} merge-profile-data -o {merged} {profile}");
+        let (log, _) = start_profiled_unit(
+            unit,
+            &bin,
+            &[&["TimeoutStopSec=2", &merge], properties].concat(),
+            run_args,
+            cmd,
+            dir,
         );
-        assert_profile_generates_options(profile);
+        Command::new("systemctl").args(["stop", unit]).unwrap();
+        let merged = fs::read(&merged).unwrap();
+        assert!(String::from_utf8_lossy(&merged).contains(log.to_str().unwrap()));
     }
 
     /// Profile a forking unit with a `shh` binary, properties and `shh run` arguments, and check its daemon, whose PID is
@@ -1264,7 +1297,9 @@ with open(sys.argv[1], 'w', buffering=1) as log:
             .arg(shh_bin())
             .args(["run", "-p"])
             .arg(dir.path().join("profile"))
-            .args(["--", "python3", "-c", LOG_SIGNALS_SCRIPT])
+            .args(["--", "sh", "-c"])
+            .arg(r#"trap "" TERM; sleep 100 & trap - TERM; exec python3 -c "$0" "$1""#)
+            .arg(LOG_SIGNALS_SCRIPT)
             .arg(&log)
             .unwrap();
         assert_eq!(fs::read_to_string(&log).unwrap(), "ready\nSIGTERM\ndone\n");
@@ -1279,7 +1314,8 @@ with open(sys.argv[1], 'w', buffering=1) as log:
             .arg(shh_bin())
             .args(["run", "-p"])
             .arg(dir.path().join("profile"))
-            .args(["--", "sh", "-c", "sleep 100 & echo $PPID; wait"])
+            .args(["--", "sh", "-c"])
+            .arg(r#"trap "" TERM; sleep 100 & trap - TERM; echo $PPID; wait"#)
             .stdout(process::Stdio::piped())
             .stderr(process::Stdio::null())
             .spawn()
@@ -1378,6 +1414,23 @@ with open(sys.argv[1], 'w', buffering=1) as log:
             .unwrap();
         assert!(!suggested_options(&output.stdout).is_empty());
         assert!(!fs::exists(&profile).unwrap());
+    }
+
+    #[test]
+    fn merge_profile_data_unterminated() {
+        // A profile cut short without a stop timeout
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        fs::write(&profile, "").unwrap();
+        for service_result in [None, Some("success")] {
+            Command::new(shh_bin())
+                .args(["merge-profile-data", "--"])
+                .arg(&profile)
+                .envs(service_result.map(|r| ("SERVICE_RESULT", r)))
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("Unterminated profile data file"));
+        }
     }
 
     #[test]
@@ -4460,9 +4513,117 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
             &["python3", "-c", LOG_SIGNALS_SCRIPT],
             dir.path(),
         );
-        Command::new("systemctl").args(["stop", UNIT]).unwrap();
-        assert_eq!(fs::read_to_string(&log).unwrap(), "ready\nSIGQUIT\ndone\n");
-        assert_profile_generates_options(&profile);
+        check_stop(UNIT, &log, &profile, "ready\nSIGQUIT\ndone\n");
+    }
+
+    #[test]
+    fn systemd_run_stop_sub_cgroup() {
+        // A unit with delegation whose command leaves a process slow to stop in a sub-control-group, and whose syscall
+        // filter denies listing them, relaxed as `shh service start-profile` does
+        const UNIT: &str = "shh-test-stop-sub-cgroup";
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            "set -e\n\
+             IFS=: read -r _ _ cgroup < /proc/self/cgroup\n\
+             payload=\"/sys/fs/cgroup$cgroup/payload\"\n\
+             mkdir \"$payload\"\n\
+             echo 0 > \"$payload/cgroup.procs\"\n\
+             {SLOW_STOP_SCRIPT}"
+        );
+        let (log, profile) = start_profiled_unit(
+            UNIT,
+            &shh_bin(),
+            &[
+                "Delegate=yes",
+                "SystemCallFilter=~getdents64",
+                PROFILING_SYSCALL_FILTER_PROPERTY,
+            ],
+            &[],
+            &["sh", "-c", r#"sh -c "$0" "$1" & wait"#, &script],
+            dir.path(),
+        );
+        check_stop(UNIT, &log, &profile, "ready\ndone\n");
+    }
+
+    #[test]
+    fn systemd_run_forking_slow_stop() {
+        // A forking unit whose daemon, outside the process group of the command, is slow to stop
+        const UNIT: &str = "shh-test-forking-slow-stop";
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid").to_str().unwrap().to_owned();
+        let script =
+            format!(r#"setsid sh -c "$0" "$1" </dev/null >/dev/null 2>&1 & echo $! > {pid_file}"#);
+        let (log, profile) = start_profiled_unit(
+            UNIT,
+            &shh_bin(),
+            &["Type=forking", &format!("PIDFile={pid_file}")],
+            &["--forking"],
+            &["sh", "-c", &script, SLOW_STOP_SCRIPT],
+            dir.path(),
+        );
+        check_stop(UNIT, &log, &profile, "ready\ndone\n");
+    }
+
+    #[test]
+    fn systemd_run_stop_command_left_process() {
+        // A unit whose stop command signals its main process, which leaves a process slow to stop
+        // Its signal differs from the one of the service manager, as two equal pending signals merge into one
+        const UNIT: &str = "shh-test-stop-command-left";
+        let dir = tempfile::tempdir().unwrap();
+        let (log, profile) = start_profiled_unit(
+            UNIT,
+            &shh_bin(),
+            &["ExecStop=/bin/kill -INT $MAINPID"],
+            &[],
+            &["sh", "-c", r#"sh -c "$0" "$1" & wait"#, SLOW_STOP_SCRIPT],
+            dir.path(),
+        );
+        check_stop(UNIT, &log, &profile, "ready\ndone\n");
+    }
+
+    #[test]
+    fn systemd_run_stop_timeout() {
+        // A unit whose command ignores the stop signal
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"trap "" TERM; echo ready > "$0"; while true; do sleep 0.1; done"#;
+        check_stop_timeout(
+            "shh-test-stop-timeout",
+            &[],
+            &[],
+            &["sh", "-c", script],
+            dir.path(),
+        );
+    }
+
+    #[test]
+    fn systemd_run_forking_stop_timeout_left_process() {
+        // A forking unit whose daemon exits on one of its stop signals, and leaves a process ignoring them
+        let dir = tempfile::tempdir().unwrap();
+        let [pid_file, left_pid_file] =
+            ["pid", "left-pid"].map(|name| dir.path().join(name).to_str().unwrap().to_owned());
+        let script = format!(
+            r#"exec </dev/null >/dev/null 2>&1
+trap "" HUP INT
+setsid sh -c 'while true; do sleep 0.1; done' &
+echo $! > {left_pid_file}
+trap - HUP INT
+setsid sh -c 'echo ready > "$0"; exec sleep infinity' "$0" &
+echo $! > {pid_file}"#
+        );
+        check_stop_timeout(
+            "shh-test-forking-stop-timeout",
+            &[
+                "Type=forking",
+                &format!("PIDFile={pid_file}"),
+                "KillSignal=SIGINT",
+                "SendSIGHUP=yes",
+            ],
+            &["--forking"],
+            &["sh", "-c", &script],
+            dir.path(),
+        );
+        let left_pid = fs::read_to_string(&left_pid_file).unwrap();
+        assert!(!fs::exists(Path::new("/proc").join(left_pid.trim_end())).unwrap());
     }
 
     #[test]
@@ -4559,7 +4720,16 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
                     "Executing {helper:?} may grant privileges, which a tracer lacking CAP_SYS_PTRACE voids"
                 )));
         }
-        assert!(fs::read(&profile).unwrap().is_empty());
+        // The profile given up is not taken for one cut by the stop timeout
+        Command::new(shh_bin())
+            .args(["merge-profile-data", "--"])
+            .arg(&profile)
+            .env("SERVICE_RESULT", "timeout")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "Profile data file {profile:?} was given up by its writer"
+            )));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File},
-    io::{self, BufWriter, Read as _},
+    io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -48,8 +48,23 @@ impl InstanceProfile {
     }
 }
 
-/// Profile data file a profiled command writes, locked until written
-pub(crate) struct ProfileWriter(File);
+/// Record of a profile data file
+#[derive(serde::Serialize, serde::Deserialize)]
+enum ProfileRecord {
+    /// Action of the profiled command
+    Action(ProgramAction),
+    /// End of a complete profile
+    End,
+    /// End of a profile its writer gave up
+    GivenUp,
+}
+
+/// Profile data file of a profiled command, locked until dropped
+pub(crate) struct ProfileWriter {
+    file: File,
+    /// Whether the profile is marked complete
+    finished: bool,
+}
 
 impl ProfileWriter {
     /// Create and lock a profile data file
@@ -57,18 +72,48 @@ impl ProfileWriter {
         let file = File::create(path).with_context(|| format!("Failed to create {path:?}"))?;
         file.lock()
             .with_context(|| format!("Failed to lock {path:?}"))?;
-        Ok(Self(file))
+        Ok(Self {
+            file,
+            finished: false,
+        })
     }
 
-    /// Write the actions of the profiled command, then release the lock
-    pub(crate) fn write(self, actions: &[ProgramAction]) -> anyhow::Result<()> {
-        postcard::to_io(actions, BufWriter::new(self.0)).context("Failed to serialize profile")?;
+    /// Append an action of the profiled command
+    pub(crate) fn append(&mut self, action: &ProgramAction) -> anyhow::Result<()> {
+        self.append_record(&ProfileRecord::Action(action.clone()))
+    }
+
+    /// Mark the profile as complete, then release the lock
+    pub(crate) fn finish(mut self) -> anyhow::Result<()> {
+        self.append_record(&ProfileRecord::End)?;
+        self.finished = true;
         Ok(())
+    }
+
+    fn append_record(&mut self, record: &ProfileRecord) -> anyhow::Result<()> {
+        let record_data =
+            postcard::to_stdvec(record).context("Failed to serialize profile record")?;
+        self.file
+            .write_all(&record_data)
+            .context("Failed to write profile record")
     }
 }
 
-/// Read the actions of a profile data file, waiting for its writer to release it, none if the file does not exist
-pub(crate) fn read(path: &Path) -> anyhow::Result<Option<Vec<ProgramAction>>> {
+impl Drop for ProfileWriter {
+    fn drop(&mut self) {
+        if !self.finished
+            && let Err(err) = self.append_record(&ProfileRecord::GivenUp)
+        {
+            log::error!("Failed to mark the profile as given up: {err:#}");
+        }
+    }
+}
+
+/// Read a profile data file, waiting for its writer to release it, none if the file does not exist
+pub(crate) fn read(
+    path: &Path,
+    allow_unterminated: bool,
+) -> anyhow::Result<Option<Vec<ProgramAction>>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -81,9 +126,33 @@ pub(crate) fn read(path: &Path) -> anyhow::Result<Option<Vec<ProgramAction>>> {
     #[expect(clippy::verbose_file_reads)]
     file.read_to_end(&mut profile_data)
         .with_context(|| format!("Failed to read {path:?}"))?;
-    postcard::from_bytes(&profile_data)
-        .map(Some)
-        .with_context(|| format!("Failed to deserialize profile from {path:?}"))
+    let mut unread = profile_data.as_slice();
+    let mut actions = Vec::new();
+    loop {
+        match postcard::take_from_bytes(unread) {
+            Ok((ProfileRecord::Action(action), rest)) => {
+                actions.push(action);
+                unread = rest;
+            }
+            Ok((ProfileRecord::End, _)) => break,
+            Ok((ProfileRecord::GivenUp, _)) => {
+                anyhow::bail!("Profile data file {path:?} was given up by its writer")
+            }
+            // A killed writer leaves no mark, and may leave its last record cut short
+            Err(postcard::Error::DeserializeUnexpectedEnd) => {
+                anyhow::ensure!(
+                    allow_unterminated,
+                    "Unterminated profile data file {path:?}"
+                );
+                break;
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to deserialize profile from {path:?}"));
+            }
+        }
+    }
+    Ok(Some(actions))
 }
 
 #[cfg(test)]
@@ -99,12 +168,15 @@ mod tests {
     fn read_waits_for_writer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("001");
-        let actions = vec![ProgramAction::CommandStart];
-        let writer = ProfileWriter::create(&path).unwrap();
-        let reader = thread::spawn(move || read(&path).unwrap());
+        let mut writer = ProfileWriter::create(&path).unwrap();
+        let reader = thread::spawn(move || read(&path, false).unwrap());
         sleep(Duration::from_millis(100));
-        writer.write(&actions).unwrap();
-        assert_eq!(reader.join().unwrap(), Some(actions));
+        writer.append(&ProgramAction::CommandStart).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(
+            reader.join().unwrap(),
+            Some(vec![ProgramAction::CommandStart])
+        );
     }
 
     #[test]
@@ -127,19 +199,56 @@ mod tests {
     #[test]
     fn read_missing_file() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read(&dir.path().join("001")).unwrap(), None);
+        assert_eq!(read(&dir.path().join("001"), false).unwrap(), None);
     }
 
     #[test]
-    fn read_empty_file() {
-        // Left by a killed writer
-        let file = tempfile::NamedTempFile::new().unwrap();
-        assert!(read(file.path()).is_err());
+    fn read_unfinished_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("001");
+        let actions = ["/a", "/b"].map(|p| ProgramAction::Read(p.into()));
+        let mut writer = ProfileWriter::create(&path).unwrap();
+        for action in &actions {
+            writer.append(action).unwrap();
+        }
+        writer.finish().unwrap();
+        let finished = fs::read(&path).unwrap();
+        for (profile_data, expected) in [
+            ([].as_slice(), [].as_slice()),
+            // Without its mark, then with its last action cut short
+            (&finished[..finished.len() - 1], &actions),
+            (&finished[..finished.len() - 2], &actions[..1]),
+        ] {
+            fs::write(&path, profile_data).unwrap();
+            assert_eq!(read(&path, true).unwrap(), Some(expected.to_vec()));
+            assert_eq!(
+                read(&path, false).unwrap_err().to_string(),
+                format!("Unterminated profile data file {path:?}")
+            );
+        }
+
+        // No record starts with this byte
+        fs::write(&path, b"\x7f").unwrap();
+        assert!(read(&path, true).is_err());
     }
 
     #[test]
-    fn profile_write_reports_flush_failure() {
-        let writer = ProfileWriter::create(Path::new("/dev/full")).unwrap();
-        assert!(writer.write(&[ProgramAction::CommandStart]).is_err());
+    fn read_abandoned_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("001");
+        let mut writer = ProfileWriter::create(&path).unwrap();
+        writer.append(&ProgramAction::CommandStart).unwrap();
+        drop(writer);
+        assert_eq!(
+            read(&path, true).unwrap_err().to_string(),
+            format!("Profile data file {path:?} was given up by its writer")
+        );
+    }
+
+    #[test]
+    fn append_reports_write_failure() {
+        let mut writer = ProfileWriter::create(Path::new("/dev/full")).unwrap();
+        assert!(writer.append(&ProgramAction::CommandStart).is_err());
+        assert!(writer.finish().is_err());
     }
 }

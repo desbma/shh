@@ -199,7 +199,7 @@ mod tests {
             vec![
                 ProgramAction::Create("/var/lib/test".into()),
                 ProgramAction::Write("/var/lib/test".into()),
-                ProgramAction::Syscalls(["creat".into()].into()),
+                ProgramAction::Syscall("creat".into()),
             ]
         );
     }
@@ -217,7 +217,7 @@ mod tests {
             vec![
                 ProgramAction::Create("/backup:[20261115]".into()),
                 ProgramAction::Write("/backup:[20261115]".into()),
-                ProgramAction::Syscalls(["creat".into()].into()),
+                ProgramAction::Syscall("creat".into()),
             ]
         );
     }
@@ -259,11 +259,7 @@ mod tests {
             ))];
             assert_eq!(
                 summarize(syscalls, program_state()).unwrap(),
-                [
-                    actions,
-                    vec![ProgramAction::Syscalls(["openat2".into()].into())]
-                ]
-                .concat()
+                [actions, vec![ProgramAction::Syscall("openat2".into())]].concat()
             );
         }
     }
@@ -323,7 +319,7 @@ mod tests {
                         .map(|l| ProgramAction::Read(root.join(l)))
                         .chain([
                             ProgramAction::Read(root.join("usr/lib/file")),
-                            ProgramAction::Syscalls(["openat2".into()].into()),
+                            ProgramAction::Syscall("openat2".into()),
                         ])
                         .collect::<Vec<_>>()
                 );
@@ -413,7 +409,7 @@ mod tests {
             ),
         ] {
             let syscalls = [Ok(openat2_resolve(dirfd, path, &["O_RDONLY"], resolve))];
-            actions.push(ProgramAction::Syscalls(["openat2".into()].into()));
+            actions.push(ProgramAction::Syscall("openat2".into()));
             assert_eq!(summarize(syscalls, program_state()).unwrap(), actions);
         }
     }
@@ -451,7 +447,7 @@ mod tests {
                 &["O_NOFOLLOW", "O_PATH"],
                 &["RESOLVE_NO_XDEV"],
             ))];
-            actions.push(ProgramAction::Syscalls(["openat2".into()].into()));
+            actions.push(ProgramAction::Syscall("openat2".into()));
             assert_eq!(summarize(syscalls, program_state()).unwrap(), actions);
         }
     }
@@ -481,7 +477,7 @@ mod tests {
             summarize(syscalls, program_state()).unwrap(),
             vec![
                 ProgramAction::Create("/tmp/#80".into()),
-                ProgramAction::Syscalls(["openat".into()].into()),
+                ProgramAction::Syscall("openat".into()),
             ]
         );
     }
@@ -503,7 +499,7 @@ mod tests {
             summarize(syscalls, program_state()).unwrap(),
             vec![
                 ProgramAction::Read("/tmp/cache".into()),
-                ProgramAction::Syscalls(["openat".into()].into()),
+                ProgramAction::Syscall("openat".into()),
             ]
         );
     }
@@ -557,7 +553,7 @@ mod tests {
                     ProgramAction::Read(existing.clone()),
                     ProgramAction::Create(existing.clone()),
                     ProgramAction::Write(existing.clone()),
-                    ProgramAction::Syscalls([name.into()].into()),
+                    ProgramAction::Syscall(name.into()),
                 ]
             );
         }
@@ -596,7 +592,7 @@ mod tests {
                 .iter()
                 .map(|action| action(path.clone()))
                 .collect();
-            expected.push(ProgramAction::Syscalls(["openat".into()].into()));
+            expected.push(ProgramAction::Syscall("openat".into()));
             assert_eq!(summarize_syscall(sc), expected);
         }
 
@@ -619,7 +615,7 @@ mod tests {
                 ProgramAction::Read(link.clone()),
                 ProgramAction::Create(link.clone()),
                 ProgramAction::WriteSpecial(link),
-                ProgramAction::Syscalls(["openat".into()].into()),
+                ProgramAction::Syscall("openat".into()),
             ]
         );
     }
@@ -655,7 +651,7 @@ mod tests {
                 ProgramAction::Read(link.clone()),
                 ProgramAction::Create(link.clone()),
                 ProgramAction::Write(link),
-                ProgramAction::Syscalls(["openat".into()].into()),
+                ProgramAction::Syscall("openat".into()),
             ]
         );
     }
@@ -721,7 +717,7 @@ mod tests {
                 vec![
                     ProgramAction::Read(existing.clone()),
                     ProgramAction::Create(existing.clone()),
-                    ProgramAction::Syscalls([name.into()].into()),
+                    ProgramAction::Syscall(name.into()),
                 ]
             );
         }
@@ -745,7 +741,7 @@ mod tests {
                 summarize([Ok(syscall("mknodat", args))], program_state()).unwrap(),
                 vec![
                     ProgramAction::Create(fifo.clone()),
-                    ProgramAction::Syscalls(["mknodat".into()].into()),
+                    ProgramAction::Syscall("mknodat".into()),
                 ]
             );
         }
@@ -781,7 +777,7 @@ mod tests {
                 vec![
                     ProgramAction::Read(link_dir.clone()),
                     ProgramAction::Create(target_dir.join("fifo")),
-                    ProgramAction::Syscalls([name.into()].into()),
+                    ProgramAction::Syscall(name.into()),
                 ]
             );
         }

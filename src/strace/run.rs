@@ -121,6 +121,7 @@ impl Strace {
         // with a unique process group, which strace belongs to, we can still reliably kill strace.
         // Strace also runs with `--kill-on-exit` so the subtree will be reliably killed even if the tracee created
         // another process group (sshd does this).
+        log::info!("Stopping strace");
         // Ignore errors because it may have already naturally stopped
         let _ = self.signal_group(signal::SIGKILL);
     }

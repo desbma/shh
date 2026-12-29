@@ -837,12 +837,12 @@ mod tests {
         );
         let sandboxed = [
             ProgramAction::CommandStart,
-            ProgramAction::Syscalls(["read".parse().unwrap()].into()),
+            ProgramAction::Syscall("read".parse().unwrap()),
         ];
         let unsandboxed = [
             ProgramAction::CommandStart,
             ProgramAction::Write("/etc/plop.conf".into()),
-            ProgramAction::Syscalls(["mount".parse().unwrap()].into()),
+            ProgramAction::Syscall("mount".parse().unwrap()),
             ProgramAction::NetworkActivity(
                 NetworkActivity {
                     af: SocketFamily::Ipv4,
@@ -1564,7 +1564,7 @@ mod tests {
                 policy: SchedulingPolicy::Ext,
                 reset_on_fork: false,
             },
-            ProgramAction::Syscalls(["sched_setattr".into()].into()),
+            ProgramAction::Syscall("sched_setattr".into()),
         ] {
             assert!(resolve(&opts, &[action], Path::new("/"), &hardening_opts).is_empty());
         }
@@ -3631,9 +3631,9 @@ mod tests {
         let (opts, hardening_opts) = test_options_standard(&["CapabilityBoundingSet"]);
 
         for action in [
-            ProgramAction::Syscalls(["ptrace".into()].into()),
-            ProgramAction::Syscalls(["migrate_pages".into()].into()),
-            ProgramAction::Syscalls(["move_pages".into()].into()),
+            ProgramAction::Syscall("ptrace".into()),
+            ProgramAction::Syscall("migrate_pages".into()),
+            ProgramAction::Syscall("move_pages".into()),
             ProgramAction::InspectTracedProcess,
             ProgramAction::InspectUntracedProcess,
             ProgramAction::AdviseOnOtherProcessMemory,
@@ -3651,7 +3651,7 @@ mod tests {
         let (opts, hardening_opts) = test_options_standard(&["CapabilityBoundingSet"]);
 
         for action in [
-            ProgramAction::Syscalls(["setpriority".into()].into()),
+            ProgramAction::Syscall("setpriority".into()),
             ProgramAction::AdviseOnOtherProcessMemory,
         ] {
             let candidates = resolve(&opts, &[action], Path::new("/"), &hardening_opts);
@@ -3664,7 +3664,7 @@ mod tests {
     fn resolve_capability_bounding_set_nice_kernel_version() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        let actions = [ProgramAction::Syscalls(["process_madvise".into()].into())];
+        let actions = [ProgramAction::Syscall("process_madvise".into())];
         assert!(!drops_cap(
             &KernelVersion::new(6, 11, 0),
             &actions,
@@ -3692,7 +3692,7 @@ mod tests {
             assert!(!drops_cap(&from, &actions, "CAP_PERFMON"));
         }
         for syscall in ["perf_event_open", "bpf"] {
-            let actions = [ProgramAction::Syscalls([syscall.into()].into())];
+            let actions = [ProgramAction::Syscall(syscall.into())];
             for kernel_version in [&before, &from] {
                 assert!(!drops_cap(kernel_version, &actions, "CAP_PERFMON"));
             }
@@ -3706,12 +3706,9 @@ mod tests {
         let (opts, hardening_opts) = test_options_standard(&["CapabilityBoundingSet"]);
 
         for (action, drops_cap_kill) in [
-            (ProgramAction::Syscalls(["ioctl".into()].into()), true),
+            (ProgramAction::Syscall("ioctl".into()), true),
             (ProgramAction::AcceptKeyboardSignal, false),
-            (
-                ProgramAction::Syscalls(["perf_event_open".into()].into()),
-                false,
-            ),
+            (ProgramAction::Syscall("perf_event_open".into()), false),
         ] {
             let candidates = resolve(&opts, &[action], Path::new("/"), &hardening_opts);
             assert_eq!(candidates.len(), 1);
@@ -3729,10 +3726,10 @@ mod tests {
         let (opts, hardening_opts) = test_options_standard(&["CapabilityBoundingSet"]);
 
         for (action, drops_cap_sys_tty_config) in [
-            (ProgramAction::Syscalls(["ioctl".into()].into()), true),
+            (ProgramAction::Syscall("ioctl".into()), true),
             (ProgramAction::ControlVirtualConsole, false),
             (ProgramAction::AcceptKeyboardSignal, false),
-            (ProgramAction::Syscalls(["vhangup".into()].into()), false),
+            (ProgramAction::Syscall("vhangup".into()), false),
         ] {
             let candidates = resolve(&opts, &[action], Path::new("/"), &hardening_opts);
             assert_eq!(candidates.len(), 1);
@@ -4007,7 +4004,7 @@ mod tests {
         assert_eq!(standard.len(), 1);
         assert!(standard[0].starts_with("SystemCallFilter=~@aio:EPERM "));
         assert!(standard[0].ends_with(" io_uring_setup:EPERM"));
-        let aio = [ProgramAction::Syscalls(["io_setup".into()].into())];
+        let aio = [ProgramAction::Syscall("io_setup".into())];
         assert_eq!(
             resolve_in(HardeningMode::Standard, &aio),
             [standard[0].replace("@aio:EPERM ", "")]

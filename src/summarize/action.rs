@@ -1,7 +1,7 @@
 //! Program runtime actions
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     convert::Infallible,
     net::IpAddr,
     num::NonZeroU16,
@@ -84,8 +84,8 @@ pub(crate) enum ProgramAction {
         policy: SchedulingPolicy,
         reset_on_fork: bool,
     },
-    /// Names of the syscalls counted during summarization
-    Syscalls(BTreeSet<SyscallName>),
+    /// Make a syscall
+    Syscall(SyscallName),
     /// Inhibit suspend
     Wakeup,
     /// Open a path not known to be a device, FIFO or socket for writing, truncate it, or check write access to it

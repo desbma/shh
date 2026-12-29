@@ -20,7 +20,10 @@ use std::{
     os::unix::process::CommandExt as _,
     path::{Path, PathBuf},
     process::{self, Command},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, sleep},
     time::Duration,
 };
@@ -60,16 +63,19 @@ const HANDLED_SIGNALS: [signal::Signal; 15] = [
     signal::SIGPWR,
 ];
 
+/// Time left to the profiled processes to exit, before killing them along with strace
+const STRACE_STOP_DELAY: Duration = Duration::from_secs(5);
+
 /// Outcome of a signal received while a command is profiled
 #[cfg_attr(test, derive(Debug, Eq, PartialEq))]
 enum SignalAction {
     /// Send the signal to the profiled command
     Relay,
-    /// Send the signal to the profiled command, then stop strace once the command has exited
+    /// Stop the profiled command, then strace
     StopCommand,
-    /// Send the signal to the process group of the profiled command, then stop strace after a delay
+    /// Stop the process group of the profiled command, then strace
     StopGroup,
-    /// Stop strace after a delay
+    /// Stop strace after the profiled service
     StopStrace,
 }
 
@@ -92,21 +98,27 @@ fn signal_action(
     }
 }
 
-/// Stop strace after a delay
-fn delayed_stop(st: &strace::Strace) {
-    // Time left to the profiled processes to exit, before killing them along with strace
-    const SIGNAL_STRACE_STOP_DELAY: Duration = Duration::from_secs(5);
-
-    sleep(SIGNAL_STRACE_STOP_DELAY);
-    log::info!("Stopping strace");
-    st.stop();
-}
-
-/// Wait for the profiled command to exit, stop the processes outliving it, then strace
-fn stop_after_command(st: &strace::Strace) -> anyhow::Result<()> {
+/// Stop strace after the profiled command
+fn stop_after_command(st: &strace::Strace, manager_stopping: &AtomicBool) -> anyhow::Result<()> {
     st.wait_command()?;
     st.signal_group(signal::SIGTERM)?;
-    delayed_stop(st);
+    sleep(STRACE_STOP_DELAY);
+    // The service manager may be stopping the service by now
+    if !manager_stopping.load(Ordering::Relaxed) {
+        st.stop();
+    }
+    Ok(())
+}
+
+/// Stop strace after the profiled service
+fn stop_after_service(st: &strace::Strace) -> anyhow::Result<()> {
+    const CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+    let dir = unit_cgroup_dir(&cgroup_membership()?)?;
+    while holds_traced_process(&dir)? {
+        sleep(CHECK_INTERVAL);
+    }
+    st.stop();
     Ok(())
 }
 
@@ -117,31 +129,47 @@ fn handle_signals(
     parent_is_manager: bool,
     st: &Arc<strace::Strace>,
 ) -> anyhow::Result<()> {
+    let manager_stopping = Arc::new(AtomicBool::new(false));
     while let Some(info) = signals.read_signal().context("Failed to read signal")? {
         let sig = signal::Signal::try_from(i32::try_from(info.ssi_signo)?)?;
         let sender = unistd::Pid::from_raw(i32::try_from(info.ssi_pid)?);
         log::info!("Got signal {sig} from process {sender}");
-        let action = signal_action(sig, sender, parent, parent_is_manager);
-        let relayed = match action {
-            SignalAction::Relay | SignalAction::StopCommand => st.signal_command(sig),
-            SignalAction::StopGroup => st.signal_group(sig),
-            SignalAction::StopStrace => Ok(()),
+        let log_relay_error = |relayed: anyhow::Result<()>| {
+            if let Err(err) = relayed {
+                log::error!("Failed to relay signal {sig}: {err:#}");
+            }
         };
-        if let Err(err) = relayed {
-            log::error!("Failed to relay signal {sig}: {err:#}");
-        }
-        match action {
-            SignalAction::Relay => (),
+        match signal_action(sig, sender, parent, parent_is_manager) {
+            SignalAction::Relay => log_relay_error(st.signal_command(sig)),
             SignalAction::StopCommand => {
+                log_relay_error(st.signal_command(sig));
                 // The sender may wait for our exit, which the processes outliving the command delay
                 let st = Arc::clone(st);
+                let manager_stopping = Arc::clone(&manager_stopping);
                 thread::spawn(move || {
-                    if let Err(err) = stop_after_command(&st) {
+                    if let Err(err) = stop_after_command(&st, &manager_stopping) {
                         log::error!("Failed to stop the processes outliving the command: {err:#}");
                     }
                 });
             }
-            SignalAction::StopGroup | SignalAction::StopStrace => delayed_stop(st),
+            SignalAction::StopGroup => {
+                log_relay_error(st.signal_group(sig));
+                sleep(STRACE_STOP_DELAY);
+                st.stop();
+            }
+            SignalAction::StopStrace => {
+                if manager_stopping.swap(true, Ordering::Relaxed) {
+                    // Second signal, sent after the `ExecStopPost=` commands
+                    st.stop();
+                } else {
+                    let st = Arc::clone(st);
+                    thread::spawn(move || {
+                        if let Err(err) = stop_after_service(&st) {
+                            log::error!("Failed to wait for the processes of the service: {err:#}");
+                        }
+                    });
+                }
+            }
         }
     }
     Ok(())
@@ -173,6 +201,59 @@ fn send_command_status(st: &strace::Strace, mut writer: io::PipeWriter) -> anyho
     writer
         .write_all(&status.to_ne_bytes())
         .context("Failed to write to pipe")
+}
+
+/// Read the `/proc/PID/cgroup` content of the current process
+fn cgroup_membership() -> anyhow::Result<String> {
+    const PATH: &str = "/proc/self/cgroup";
+    fs::read_to_string(PATH).with_context(|| format!("Failed to read {PATH:?}"))
+}
+
+/// Find a service's control group directory from the `/proc/PID/cgroup` content of one of its processes
+fn unit_cgroup_dir(membership: &str) -> anyhow::Result<PathBuf> {
+    let path = membership
+        .lines()
+        .find_map(|l| l.strip_prefix("0::/"))
+        .with_context(|| format!("Unexpected control group membership {membership:?}"))?;
+    let unit_path = Path::new(path)
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|e| e == "service"))
+        // In a control group namespace, the control group of the service is the root
+        .unwrap_or(Path::new(""));
+    Ok(Path::new("/sys/fs/cgroup").join(unit_path))
+}
+
+/// Tell whether a control group directory, or any directory below it, holds a traced process
+fn holds_traced_process(dir: &Path) -> anyhow::Result<bool> {
+    let procs_path = dir.join("cgroup.procs");
+    let pids = fs::read_to_string(&procs_path)
+        .with_context(|| format!("Failed to read {procs_path:?}"))?;
+    for pid in pids.lines() {
+        let proc_dir = Path::new("/proc").join(pid);
+        match fs::read_to_string(proc_dir.join("status")) {
+            Ok(status) if status.lines().any(|l| l == "TracerPid:\t0") => (),
+            Ok(_) => return Ok(true),
+            // Any process may exit in the meantime
+            Err(err) if proc_dir.try_exists()? => {
+                return Err(err).with_context(|| format!("Failed to read status of process {pid}"));
+            }
+            Err(_) => (),
+        }
+    }
+    for entry in fs::read_dir(dir).with_context(|| format!("Failed to list {dir:?}"))? {
+        let entry = entry.with_context(|| format!("Failed to list {dir:?}"))?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let sub_dir = entry.path();
+        match holds_traced_process(&sub_dir) {
+            Ok(true) => return Ok(true),
+            // Any sub-control-group may be removed in the meantime
+            Err(err) if sub_dir.try_exists()? => return Err(err),
+            Ok(false) | Err(_) => (),
+        }
+    }
+    Ok(false)
 }
 
 /// Find a service's control group directory from the `/proc/PID/cgroup` content of a control command started after its
@@ -447,7 +528,7 @@ fn main() -> anyhow::Result<()> {
             let sysctl_state = sysctl::State::fetch()?;
 
             // Lock the profile data file before the trace starts, for readers to wait for it
-            let profile_output = profile_data_path
+            let mut profile_output = profile_data_path
                 .map(|path| profile::ProfileWriter::create(&path).map(|writer| (path, writer)))
                 .transpose()?;
 
@@ -493,10 +574,14 @@ fn main() -> anyhow::Result<()> {
             // Summarize actions
             let handled = summarize::handled_syscall_names();
             let logs = strace_output.log_lines(handled);
+            let sink = |action: &summarize::ProgramAction| match &mut profile_output {
+                Some((_, profile_writer)) => profile_writer.append(action),
+                None => Ok(()),
+            };
             let actions = if wrapped {
-                summarize::summarize(summarize::skip_launcher(logs), state)
+                summarize::summarize_with_sink(summarize::skip_launcher(logs), state, sink)
             } else {
-                summarize::summarize(logs, state)
+                summarize::summarize_with_sink(logs, state, sink)
             }
             .context("Failed to summarize syscalls")?;
             log::debug!("{actions:?}");
@@ -527,9 +612,8 @@ fn main() -> anyhow::Result<()> {
                 .iter()
                 .any(|a| matches!(a, summarize::ProgramAction::Exec(_)));
             if let Some((path, profile_writer)) = profile_output {
-                // Dump profile data
-                log::info!("Writing profile data into {path:?}...");
-                profile_writer.write(&actions)?;
+                profile_writer.finish()?;
+                log::info!("Profile data written into {path:?}");
             } else if started {
                 // Resolve
                 let sd_opts = systemd::build_options(&systemd::OptionContext {
@@ -556,9 +640,7 @@ fn main() -> anyhow::Result<()> {
             anyhow::ensure!(started, "The profiled command never started");
         }
         cl::Action::MoveProfilingProcesses => {
-            const MEMBERSHIP_PATH: &str = "/proc/self/cgroup";
-            let membership = fs::read_to_string(MEMBERSHIP_PATH)
-                .with_context(|| format!("Failed to read {MEMBERSHIP_PATH:?}"))?;
+            let membership = cgroup_membership()?;
             let dir = service_cgroup_dir(&membership)
                 .with_context(|| format!("Unexpected control group membership {membership:?}"))?;
             move_profiling_processes(&dir)?;
@@ -588,6 +670,14 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
 
+            // The service manager signals the commands of a service whose stop times out, while its profiles may still be
+            // written
+            signal::SigSet::all()
+                .thread_block()
+                .context("Failed to block signals")?;
+            // The service manager then kills the processes left, `shh run` included
+            let stop_timed_out = env::var_os("SERVICE_RESULT").is_some_and(|r| r == "timeout");
+
             // Load and merge profile data
             let mut read_paths = Vec::new();
             let mut command_runs = Vec::new();
@@ -597,7 +687,7 @@ fn main() -> anyhow::Result<()> {
                 optional,
             } in paths
             {
-                let profile = if let Some(profile) = profile::read(&path)? {
+                let profile = if let Some(profile) = profile::read(&path, stop_timed_out)? {
                     log::debug!("Read profile data file {path:?}");
                     read_paths.push(path);
                     profile
@@ -799,6 +889,8 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::BufRead as _;
+
     use super::*;
 
     #[test]
@@ -900,6 +992,66 @@ mod tests {
         ] {
             assert_eq!(service_cgroup_dir(membership), dir.map(PathBuf::from));
         }
+    }
+
+    #[test]
+    fn unit_cgroup_dir_from_membership() {
+        for (membership, dir) in [
+            (
+                "0::/system.slice/a.service\n",
+                "/sys/fs/cgroup/system.slice/a.service",
+            ),
+            (
+                "0::/system.slice/a.service/shh-profile\n",
+                "/sys/fs/cgroup/system.slice/a.service",
+            ),
+            (
+                "0::/user.slice/user@1000.service/app.slice/b.service/x/y\n",
+                "/sys/fs/cgroup/user.slice/user@1000.service/app.slice/b.service",
+            ),
+            // In a control group namespace
+            ("0::/\n", "/sys/fs/cgroup"),
+            ("0::/sub\n", "/sys/fs/cgroup"),
+        ] {
+            assert_eq!(unit_cgroup_dir(membership).unwrap(), PathBuf::from(dir));
+        }
+        assert!(unit_cgroup_dir("1:name=systemd:/a.service\n").is_err());
+    }
+
+    #[test]
+    fn traced_process_left_in_tree() {
+        let mut exited = Command::new("true").spawn().unwrap();
+        exited.wait().unwrap();
+        let mut strace = Command::new("strace")
+            .args(["--kill-on-exit", "-o", "/dev/null"])
+            .args(["sh", "-c", "echo $$; exec cat"])
+            .stdin(process::Stdio::piped())
+            .stdout(process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut traced_pid = String::new();
+        io::BufReader::new(strace.stdout.take().unwrap())
+            .read_line(&mut traced_pid)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sub_dir = dir.path().join("a/b");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let untraced_pids = format!("{}\n{}\n", strace.id(), exited.id());
+        for cgroup_dir in sub_dir.ancestors().take(3) {
+            fs::write(cgroup_dir.join("cgroup.procs"), &untraced_pids).unwrap();
+        }
+        assert!(!holds_traced_process(dir.path()).unwrap());
+
+        fs::write(
+            sub_dir.join("cgroup.procs"),
+            format!("{untraced_pids}{traced_pid}"),
+        )
+        .unwrap();
+        assert!(holds_traced_process(dir.path()).unwrap());
+        strace.wait().unwrap();
+
+        fs::remove_file(sub_dir.join("cgroup.procs")).unwrap();
+        assert!(holds_traced_process(dir.path()).is_err());
     }
 
     #[test]

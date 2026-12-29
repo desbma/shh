@@ -361,7 +361,7 @@ pub(crate) mod tests {
     /// Summarize calls and process events into their actions, without the syscall names
     pub(crate) fn item_actions(items: impl IntoIterator<Item = TraceItem>) -> Vec<ProgramAction> {
         let mut actions = summarize(items.into_iter().map(Ok), program_state()).unwrap();
-        actions.retain(|a| !matches!(a, ProgramAction::Syscalls(_)));
+        actions.retain(|a| !matches!(a, ProgramAction::Syscall(_)));
         actions
     }
 

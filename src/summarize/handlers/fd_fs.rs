@@ -236,7 +236,7 @@ mod tests {
         ] {
             assert_eq!(
                 summarize_syscall(make_syscall("fstat", vec![fd], 0)),
-                [ProgramAction::Syscalls(["fstat".into()].into())]
+                [ProgramAction::Syscall("fstat".into())]
             );
         }
     }
@@ -251,7 +251,7 @@ mod tests {
             summarize_syscall(make_syscall("fstat", vec![fd_expr(3, &link)], 0)),
             vec![
                 ProgramAction::Read(link),
-                ProgramAction::Syscalls(["fstat".into()].into()),
+                ProgramAction::Syscall("fstat".into()),
             ]
         );
     }
@@ -329,7 +329,7 @@ mod tests {
                 summarize_syscall(sc),
                 vec![
                     ProgramAction::SetAttributes("/var/lib/test".into()),
-                    ProgramAction::Syscalls([name].into()),
+                    ProgramAction::Syscall(name),
                 ]
             );
         }
@@ -350,7 +350,7 @@ mod tests {
                 summarize_syscall(sc),
                 vec![
                     ProgramAction::Read("/var/lib/test".into()),
-                    ProgramAction::Syscalls([name.into()].into()),
+                    ProgramAction::Syscall(name.into()),
                 ]
             );
         }
@@ -382,10 +382,7 @@ mod tests {
             ),
         ] {
             let name = sc.name.clone();
-            assert_eq!(
-                summarize_syscall(sc),
-                vec![ProgramAction::Syscalls([name].into())]
-            );
+            assert_eq!(summarize_syscall(sc), vec![ProgramAction::Syscall(name)]);
         }
     }
 
@@ -430,7 +427,7 @@ mod tests {
         ] {
             let args = vec![fd_expr(3, device), named_symbol(request), int_literal(0)];
             let mut expected: Vec<_> = action.into_iter().collect();
-            expected.push(ProgramAction::Syscalls(["ioctl".into()].into()));
+            expected.push(ProgramAction::Syscall("ioctl".into()));
             assert_eq!(summarize_syscall(make_syscall("ioctl", args, 0)), expected);
         }
     }
@@ -458,7 +455,7 @@ mod tests {
                     same_mount_as_parent(sibling),
                     same_mount_as_parent(nested),
                     same_mount_as_parent(mux),
-                    ProgramAction::Syscalls(["ioctl".into()].into()),
+                    ProgramAction::Syscall("ioctl".into()),
                 ],
             );
         }

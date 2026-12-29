@@ -265,10 +265,7 @@ mod tests {
                     vec![named_symbol("CLOCK_REALTIME_ALARM"), int_literal(0)],
                     0,
                 )),
-                vec![
-                    ProgramAction::SetAlarm,
-                    ProgramAction::Syscalls([name.into()].into()),
-                ]
+                vec![ProgramAction::SetAlarm, ProgramAction::Syscall(name.into()),]
             );
         }
     }

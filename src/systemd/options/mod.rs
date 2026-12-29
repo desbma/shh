@@ -729,12 +729,7 @@ impl OptionValueEffect {
                 .accessed_path()
                 .is_none_or(|p| !removed_paths.matches(p)),
             OptionValueEffect::DenySyscalls(denied) => match action {
-                ProgramAction::Syscalls(syscalls) => {
-                    let denied_syscalls = denied.syscalls();
-                    !syscalls
-                        .iter()
-                        .any(|name| denied_syscalls.contains(name.as_str()))
-                }
+                ProgramAction::Syscall(name) => !denied.syscalls().contains(name.as_str()),
                 _ => true,
             },
             OptionValueEffect::Multiple(_) => {

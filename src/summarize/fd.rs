@@ -259,13 +259,10 @@ mod tests {
                         }
                         .into()
                     ),
+                    ProgramAction::Syscall("socket".into()),
+                    ProgramAction::Syscall(name.into()),
                     bind_inet_action(SocketType::Stream, 80),
-                    ProgramAction::Syscalls(
-                        ["socket", name, "bind"]
-                            .into_iter()
-                            .map(Into::into)
-                            .collect()
-                    ),
+                    ProgramAction::Syscall("bind".into()),
                 ]
             );
         }

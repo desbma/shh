@@ -123,7 +123,7 @@ impl HeldItems {
     fn handle(
         &mut self,
         item: HeldItem,
-        emit: &mut impl FnMut(ProgramAction),
+        emit: &mut impl FnMut(ProgramAction) -> anyhow::Result<()>,
         state: &mut ProgramState,
     ) -> anyhow::Result<()> {
         if !self.started {
@@ -164,7 +164,7 @@ impl HeldItems {
                     .into_iter()
                     .chain(same_mounts)
                     .chain(accessed_entry.then_some(ProgramAction::AccessNetworkNamespaceEntry))
-                    .for_each(&mut *emit);
+                    .try_for_each(&mut *emit)?;
                 if let Some(pid) = state.spawned.take() {
                     let items: Vec<_> = self.items.extract_if(.., |i| i.pid() == pid).collect();
                     for i in items {
@@ -193,7 +193,7 @@ impl HeldItems {
     /// Summarize every held item, as those of a process of unknown creation
     fn release(
         &mut self,
-        emit: &mut impl FnMut(ProgramAction),
+        emit: &mut impl FnMut(ProgramAction) -> anyhow::Result<()>,
         state: &mut ProgramState,
     ) -> anyhow::Result<()> {
         if !self.items.is_empty() {
@@ -323,19 +323,25 @@ where
 }
 
 /// Summarize trace items into the distinct actions of the program, each at its first occurrence
-pub(crate) fn summarize<I>(
+///
+/// The sink gets each action before the next item is read
+pub(crate) fn summarize_with_sink<I, S>(
     items: I,
     mut program_state: ProgramState,
+    mut sink: S,
 ) -> anyhow::Result<Vec<ProgramAction>>
 where
     I: IntoIterator<Item = anyhow::Result<TraceItem>>,
+    S: FnMut(&ProgramAction) -> anyhow::Result<()>,
 {
     let mut actions = Vec::new();
     let mut seen = HashSet::new();
     let mut emit = |action: ProgramAction| {
         if seen.insert(action.clone()) {
+            sink(&action)?;
             actions.push(action);
         }
+        anyhow::Ok(())
     };
     let mut stats: HashMap<SyscallName, u64> = HashMap::new();
     let mut held = HeldItems::default();
@@ -360,23 +366,26 @@ where
             continue;
         }
         let name = match item {
-            TraceItem::Name { name, .. } => name,
+            TraceItem::Name { name, .. } => Some(name),
             TraceItem::Complete(syscall) if should_handle(&syscall) => {
                 let name = syscall.name.clone();
                 held.handle(HeldItem::Call(syscall), &mut emit, &mut program_state)?;
-                name
+                Some(name)
             }
-            TraceItem::Complete(syscall) => syscall.name,
+            TraceItem::Complete(syscall) => Some(syscall.name),
             TraceItem::Process(event) => {
                 held.handle(HeldItem::Process(event), &mut emit, &mut program_state)?;
-                continue;
+                None
             }
             TraceItem::CompatAbiSwitch => {
-                emit(ProgramAction::CompatSyscall);
-                continue;
+                emit(ProgramAction::CompatSyscall)?;
+                None
             }
         };
-        *stats.entry(name).or_default() += 1;
+        if let Some(name) = name {
+            emit(ProgramAction::Syscall(name.clone()))?;
+            *stats.entry(name).or_default() += 1;
+        }
     }
     held.release(&mut emit, &mut program_state)?;
 
@@ -387,10 +396,16 @@ where
         }
     }
 
-    // Create single action with the names of counted syscalls
-    actions.push(ProgramAction::Syscalls(stats.into_keys().collect()));
-
     Ok(actions)
+}
+
+/// Summarize trace items without a sink
+#[cfg(test)]
+pub(crate) fn summarize<I>(items: I, state: ProgramState) -> anyhow::Result<Vec<ProgramAction>>
+where
+    I: IntoIterator<Item = anyhow::Result<TraceItem>>,
+{
+    summarize_with_sink(items, state, |_| Ok(()))
 }
 
 #[cfg(test)]
@@ -400,7 +415,7 @@ pub(crate) fn program_state() -> ProgramState {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{cell::RefCell, fs};
 
     use super::*;
     use crate::{
@@ -423,7 +438,7 @@ mod tests {
             HeldItem::Process(ProcessEvent::Exit { pid: 2001 }),
             HeldItem::Process(ProcessEvent::Exit { pid: 2000 }),
         ] {
-            held.handle(item, &mut drop, &mut state).unwrap();
+            held.handle(item, &mut |_| Ok(()), &mut state).unwrap();
         }
         let mut expected = program_state();
         expected.thread_groups.insert(1000, 1000);
@@ -843,9 +858,7 @@ mod tests {
         ];
         assert_eq!(
             summarize(items.map(Ok), program_state()).unwrap(),
-            [ProgramAction::Syscalls(
-                ["access".into(), "connect".into(), "sched_yield".into()].into()
-            )]
+            ["connect", "access", "sched_yield"].map(|name| ProgramAction::Syscall(name.into()))
         );
     }
 
@@ -931,9 +944,10 @@ mod tests {
             summarize(skip_launcher(items.map(Ok)), program_state()).unwrap(),
             [
                 ProgramAction::Exec(program),
+                ProgramAction::Syscall("execve".into()),
                 ProgramAction::Create("/program-dir".into()),
+                ProgramAction::Syscall("mkdir".into()),
                 ProgramAction::Exec(other_program),
-                ProgramAction::Syscalls(["execve".into(), "mkdir".into()].into()),
             ]
         );
     }
@@ -942,15 +956,15 @@ mod tests {
     fn compat_abi_switch_recorded() {
         assert_eq!(
             summarize([Ok(TraceItem::CompatAbiSwitch)], program_state()).unwrap(),
-            [
-                ProgramAction::CompatSyscall,
-                ProgramAction::Syscalls([].into())
-            ]
+            [ProgramAction::CompatSyscall]
         );
     }
 
     #[test]
-    fn repeated_actions_kept_once() {
+    fn distinct_actions_passed_as_read() {
+        let received = RefCell::new(Vec::new());
+        // Number of actions received when each item is read
+        let mut received_counts = Vec::new();
         let items = [
             call_item(lstat("/a")),
             call_item(lstat("/b")),
@@ -958,16 +972,41 @@ mod tests {
             call_item(lstat("/b")),
             TraceItem::CompatAbiSwitch,
             call_item(make_syscall("fstat", vec![fd_expr(3, "/a")], 0)),
-        ];
+        ]
+        .into_iter()
+        .inspect(|_| received_counts.push(received.borrow().len()));
+        let actions = summarize_with_sink(items.map(Ok), program_state(), |action| {
+            received.borrow_mut().push(action.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(received_counts, [0, 2, 3, 4, 4, 4]);
+        assert_eq!(received.into_inner(), actions);
         assert_eq!(
-            summarize(items.map(Ok), program_state()).unwrap(),
+            actions,
             [
                 ProgramAction::Read("/a".into()),
+                ProgramAction::Syscall("lstat".into()),
                 ProgramAction::Read("/b".into()),
                 ProgramAction::CompatSyscall,
-                ProgramAction::Syscalls(["fstat".into(), "lstat".into()].into()),
+                ProgramAction::Syscall("fstat".into()),
             ]
         );
+    }
+
+    #[test]
+    fn sink_failure_reported() {
+        // The items give 3 actions
+        for failed in 1..=3 {
+            let items = [call_item(lstat("/a")), TraceItem::CompatAbiSwitch];
+            let mut received = 0;
+            let res = summarize_with_sink(items.map(Ok), program_state(), |_| {
+                received += 1;
+                anyhow::ensure!(received != failed);
+                Ok(())
+            });
+            assert!(res.is_err());
+        }
     }
 
     #[test]
