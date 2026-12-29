@@ -1438,19 +1438,48 @@ with open(sys.argv[1], 'w', buffering=1) as log:
         let systemctl = |args: &[&str]| {
             user_manager_command("systemctl").args(args).unwrap();
         };
-        let shh_service = |action: &str| {
+        let shh_service = |args: &[&str]| {
             user_manager_command("systemd-run")
-                .args(["-P", "-G", "--wait", "--", &shh_bin(), "service", action])
-                .args([name, "-i", "user", "--no-restart"])
-                .unwrap();
+                .args(["-P", "-G", "--wait", "--", &shh_bin(), "service"])
+                .args(args)
+                .args([name, "-i", "user"])
+                .unwrap()
         };
-        fs::write(&unit_path, "[Service]\nType=oneshot\nExecStart=/bin/true\n").unwrap();
-        systemctl(&["daemon-reload"]);
-        shh_service("start-profile");
-        systemctl(&["daemon-reload"]);
-        // Returns once the command has exited
-        systemctl(&["start", name]);
-        shh_service("finish-profile");
+        let dir = shared_tempdir();
+        let set_id_true = dir.path().join("true");
+        fs::copy("/bin/true", &set_id_true).unwrap();
+        fs::set_permissions(&set_id_true, Permissions::from_mode(0o4755)).unwrap();
+        // No option is compatible with a set-user-ID program
+        for (cmd, has_options) in [(set_id_true.to_str().unwrap(), false), ("/bin/true", true)] {
+            fs::write(
+                &unit_path,
+                format!("[Service]\nType=oneshot\nExecStart={cmd}\n"),
+            )
+            .unwrap();
+            systemctl(&["daemon-reload"]);
+            shh_service(&["start-profile", "--no-restart"]);
+            systemctl(&["daemon-reload"]);
+            // Returns once the command has exited
+            systemctl(&["start", name]);
+            shh_service(&["finish-profile", "-a", "--no-restart"])
+                .assert()
+                .stderr(
+                    predicate::str::contains("Resolved systemd options:")
+                        .count(usize::from(has_options)),
+                )
+                .stderr(
+                    predicate::str::contains("No resolved systemd option")
+                        .count(usize::from(!has_options)),
+                );
+            user_manager_command("systemctl")
+                .args(["show", "-P", "DropInPaths", name])
+                .assert()
+                .success()
+                .stdout(
+                    predicate::str::contains("zz_shh-harden.conf").count(usize::from(has_options)),
+                );
+        }
+        shh_service(&["reset"]);
         fs::remove_file(&unit_path).unwrap();
         systemctl(&["daemon-reload"]);
     }
@@ -1501,7 +1530,7 @@ with open(sys.argv[1], 'w', buffering=1) as log:
     #[test]
     fn systemd_run_system_instance_options_user_instance() {
         // Options only the system manager supports, requested alone for a unit of the test user's manager
-        let shh_opts = vec![
+        let shh_opts = [
             "-f",
             "-i",
             "user",
@@ -1510,9 +1539,16 @@ with open(sys.argv[1], 'w', buffering=1) as log:
             "SocketBindDeny",
             "IPAddressDeny",
         ];
-        for sd_opts in generate_options(&["true"], &[shh_opts]) {
-            assert_eq!(sd_opts, [""; 0]);
-        }
+        let output = Command::new(shh_bin())
+            .env("RUST_LOG", "warn")
+            .arg("run")
+            .args(shh_opts)
+            .args(["--", "true"])
+            .unwrap();
+        assert!(suggested_options(&output.stdout).is_empty());
+        output
+            .assert()
+            .stderr(predicate::str::contains("No resolved systemd option"));
     }
 
     #[test]

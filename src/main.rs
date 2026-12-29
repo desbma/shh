@@ -713,21 +713,22 @@ fn main() -> anyhow::Result<()> {
             )?;
             let resolved_opts =
                 resolve_profiles(&profiles, &service.instance, &sd_version, &kernel_version)
-                    .context("Failed to resolve options")?
-                    .iter()
-                    .join("\n");
+                    .context("Failed to resolve options")?;
             service
                 .remove_profile_fragment()
                 .context("Failed to remove systemd unit profiling fragment")?;
-            log::info!("Resolved systemd options:\n{resolved_opts}");
-            if apply && !resolved_opts.is_empty() {
-                let fragment_path = service
-                    .add_hardening_fragment(&resolved_opts)
-                    .context("Failed to write systemd unit hardening fragment")?;
-                if edit {
-                    edit_file(&fragment_path).with_context(|| {
-                        format!("Failed to edit geneted frament {fragment_path:?}")
-                    })?;
+            if !resolved_opts.is_empty() {
+                let rendered_opts = resolved_opts.iter().join("\n");
+                log::info!("Resolved systemd options:\n{rendered_opts}");
+                if apply {
+                    let fragment_path = service
+                        .add_hardening_fragment(&rendered_opts)
+                        .context("Failed to write systemd unit hardening fragment")?;
+                    if edit {
+                        edit_file(&fragment_path).with_context(|| {
+                            format!("Failed to edit generated fragment {fragment_path:?}")
+                        })?;
+                    }
                 }
             }
             service

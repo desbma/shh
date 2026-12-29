@@ -284,6 +284,10 @@ pub(crate) fn resolve(
         hardening_opts.merge_paths_threshold,
     );
 
+    if resolved_opts.is_empty() {
+        log::warn!("No resolved systemd option");
+    }
+
     // Deduplicate
     resolved_opts.into_iter().unique().collect()
 }
