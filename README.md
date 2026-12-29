@@ -69,6 +69,10 @@ Arch Linux users can install the [shh AUR package](https://aur.archlinux.org/pac
 
 Nixos/Nix users can install the latest package from the [unstable branch](https://search.nixos.org/packages?channel=unstable&show=shh&query=shh).
 
+### Conda
+
+Conda users can install the [shh conda-forge package](https://anaconda.org/conda-forge/shh).
+
 ## Usage
 
 ### Hardening a service
