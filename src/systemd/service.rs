@@ -505,6 +505,16 @@ impl Service {
             .any(|path| fragment_path == Path::new(path)))
     }
 
+    /// Check if the service is waiting for its current run to stop, before starting again
+    pub(crate) fn is_restarting(&self) -> anyhow::Result<bool> {
+        let jobs =
+            self.systemctl_stdout(&["list-jobs", "--no-legend", "--full", &self.property("Id")?])?;
+        // The columns are the job ID, the unit, the job type, and its state
+        Ok(jobs
+            .lines()
+            .any(|line| line.split_ascii_whitespace().nth(2) == Some("restart")))
+    }
+
     /// Read the profiles of the instances profiled since the profiling fragment was written, failing if one of
     /// `instances` has none
     pub(crate) fn read_profiles(&self, instances: &[Self]) -> anyhow::Result<Vec<InstanceProfile>> {

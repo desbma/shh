@@ -576,8 +576,9 @@ mod tests {
     #[test]
     fn start_profile_running_instances() {
         // Instances running before profiling stop with no profile data but their stop command's, their unit never
-        // failing
-        let instances = ["shh-running-test@a", "shh-running-test@b"];
+        // failing, and finishing is refused until they restart
+        let instances = ["shh-running-test@a", r"shh-running-test@b\x2dc"];
+        let stop_path = "/run/shh-running-test-stop";
         let failure_marker_name = "shh-running-test-failed";
         let failure_marker_path = format!("/run/systemd/system/{failure_marker_name}.service");
         fs::write(
@@ -590,9 +591,9 @@ mod tests {
             "shh-running-test@",
             &format!(
                 "[Unit]\nOnFailure={failure_marker_name}.service\n\
-                 [Service]\nType=notify\n\
+                 [Service]\nType=notify\nTimeoutStopSec=60\n\
                  ExecStart=/bin/sh -c 'systemd-notify --ready && exec sleep infinity'\n\
-                 ExecStop=/bin/true\n"
+                 ExecStop=/bin/sh -c 'test %i = a || until test -e {stop_path}; do sleep 0.1; done'\n"
             ),
         );
         for instance in instances {
@@ -601,8 +602,20 @@ mod tests {
 
         start_profile(instances[0], &[]);
         wait_active(instances[0]);
-        // The other instance stops under the profiling config
-        assert_systemctl_succeeds("stop", instances[1]);
+        let profiled_run = invocation_id(instances[0]);
+        Command::new(shh_bin())
+            .args(["service", "finish-profile", instances[0], "--no-restart"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "{}.service is still restarting",
+                instances[1]
+            )));
+        fs::write(stop_path, "").unwrap();
+        for instance in instances {
+            wait_active(instance);
+        }
+        assert_eq!(invocation_id(instances[0]), profiled_run);
         finish_profile_without_restart(instances[0]);
         assert!(
             !Command::new("systemctl")
@@ -612,6 +625,7 @@ mod tests {
                 .success()
         );
 
+        fs::remove_file(stop_path).unwrap();
         fs::remove_file(&failure_marker_path).unwrap();
         remove_unit(&unit_path);
     }
@@ -1201,12 +1215,13 @@ mod tests {
         let instances = ["shh-stopping-test@a", "shh-stopping-test@b"];
         let home_file = "/home/shh-stopping-test";
         fs::write(home_file, "x\n").unwrap();
+        let a_profile = format!("{}/{}.service", profiles_dir(instances[0]), instances[0]);
         let unit_path = install_unit(
             "shh-stopping-test@",
             &format!(
                 "[Service]\nType=oneshot\nRemainAfterExit=yes\n\
                  ExecStart=/bin/sh -c 'test %i = a || cat {home_file}'\n\
-                 ExecStop=/bin/sh -c 'test %i = a || sleep 5'\n"
+                 ExecStop=/bin/sh -c 'test %i = a || until test -e {a_profile}; do sleep 0.1; done'\n"
             ),
         );
         start_profile(instances[0], &["--no-restart"]);

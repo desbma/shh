@@ -693,6 +693,11 @@ fn main() -> anyhow::Result<()> {
             let instances = service.instances()?;
             // Check for failures before stopping the service
             for instance in &instances {
+                anyhow::ensure!(
+                    !instance.is_restarting()?,
+                    "{unit_name} is still restarting, retry once it is profiled",
+                    unit_name = instance.unit_name()
+                );
                 let exit_result = instance
                     .property("Result")
                     .context("Failed to get service result")?;

@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File},
-    io::{self, Read as _},
+    io::{self, BufWriter, Read as _},
     path::{Path, PathBuf},
 };
 
@@ -61,8 +61,8 @@ impl ProfileWriter {
     }
 
     /// Write the actions of the profiled command, then release the lock
-    pub(crate) fn write(mut self, actions: &[ProgramAction]) -> anyhow::Result<()> {
-        postcard::to_io(actions, &mut self.0).context("Failed to serialize profile")?;
+    pub(crate) fn write(self, actions: &[ProgramAction]) -> anyhow::Result<()> {
+        postcard::to_io(actions, BufWriter::new(self.0)).context("Failed to serialize profile")?;
         Ok(())
     }
 }
@@ -135,5 +135,11 @@ mod tests {
         // Left by a killed writer
         let file = tempfile::NamedTempFile::new().unwrap();
         assert!(read(file.path()).is_err());
+    }
+
+    #[test]
+    fn profile_write_reports_flush_failure() {
+        let writer = ProfileWriter::create(Path::new("/dev/full")).unwrap();
+        assert!(writer.write(&[ProgramAction::CommandStart]).is_err());
     }
 }
