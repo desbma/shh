@@ -19,6 +19,8 @@ use anyhow::Context as _;
 use itertools::Itertools as _;
 use nix::libc::pid_t;
 
+#[cfg(all(feature = "nightly", test))]
+pub(crate) use self::handlers::tests as handler_tests;
 pub(crate) use self::{
     action::{
         ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramAction,
@@ -121,7 +123,7 @@ impl HeldItems {
     fn handle(
         &mut self,
         item: HeldItem,
-        actions: &mut Vec<ProgramAction>,
+        emit: &mut impl FnMut(ProgramAction),
         state: &mut ProgramState,
     ) -> anyhow::Result<()> {
         if !self.started {
@@ -131,7 +133,7 @@ impl HeldItems {
         if !state.thread_groups.contains_key(&item.pid()) {
             self.items.push(item);
             if self.items.len() > MAX_HELD_ITEMS {
-                self.release(actions, state)?;
+                self.release(emit, state)?;
             }
             return Ok(());
         }
@@ -143,16 +145,13 @@ impl HeldItems {
                 log::trace!("{syscall:?}");
                 // The paths of a call resolve from the root set before the call
                 let root = state.dirs.get(syscall.pid).root.clone();
-                let first_new = actions.len();
+                let mut actions = Vec::new();
                 handler
-                    .handle(&syscall, actions, state)
+                    .handle(&syscall, &mut actions, state)
                     .with_context(|| format!("Failed to summarize syscall {syscall:?}"))?;
                 // An access at or below an entry of a kernel object the program may create shares the mount of the
                 // directory listing the objects
-                let mut paths = actions
-                    .iter()
-                    .skip(first_new)
-                    .filter_map(ProgramAction::accessed_path);
+                let mut paths = actions.iter().filter_map(ProgramAction::accessed_path);
                 let same_mounts: Vec<_> = paths
                     .clone()
                     .filter_map(|path| {
@@ -161,13 +160,15 @@ impl HeldItems {
                     })
                     .collect();
                 let accessed_entry = paths.any(|path| is_network_namespace_entry(path, &root));
-                actions.extend(same_mounts);
                 actions
-                    .extend(accessed_entry.then_some(ProgramAction::AccessNetworkNamespaceEntry));
+                    .into_iter()
+                    .chain(same_mounts)
+                    .chain(accessed_entry.then_some(ProgramAction::AccessNetworkNamespaceEntry))
+                    .for_each(&mut *emit);
                 if let Some(pid) = state.spawned.take() {
                     let items: Vec<_> = self.items.extract_if(.., |i| i.pid() == pid).collect();
                     for i in items {
-                        self.handle(i, actions, state)?;
+                        self.handle(i, emit, state)?;
                     }
                 }
             }
@@ -192,7 +193,7 @@ impl HeldItems {
     /// Summarize every held item, as those of a process of unknown creation
     fn release(
         &mut self,
-        actions: &mut Vec<ProgramAction>,
+        emit: &mut impl FnMut(ProgramAction),
         state: &mut ProgramState,
     ) -> anyhow::Result<()> {
         if !self.items.is_empty() {
@@ -204,7 +205,7 @@ impl HeldItems {
         for item in mem::take(&mut self.items) {
             // A process created by an earlier released item keeps its thread group
             state.thread_groups.entry(item.pid()).or_insert(item.pid());
-            self.handle(item, actions, state)?;
+            self.handle(item, emit, state)?;
         }
         Ok(())
     }
@@ -321,6 +322,7 @@ where
     })
 }
 
+/// Summarize trace items into the distinct actions of the program, each at its first occurrence
 pub(crate) fn summarize<I>(
     items: I,
     mut program_state: ProgramState,
@@ -329,6 +331,12 @@ where
     I: IntoIterator<Item = anyhow::Result<TraceItem>>,
 {
     let mut actions = Vec::new();
+    let mut seen = HashSet::new();
+    let mut emit = |action: ProgramAction| {
+        if seen.insert(action.clone()) {
+            actions.push(action);
+        }
+    };
     let mut stats: HashMap<SyscallName, u64> = HashMap::new();
     let mut held = HeldItems::default();
     let mut denied = HashSet::new();
@@ -355,25 +363,22 @@ where
             TraceItem::Name { name, .. } => name,
             TraceItem::Complete(syscall) if should_handle(&syscall) => {
                 let name = syscall.name.clone();
-                held.handle(HeldItem::Call(syscall), &mut actions, &mut program_state)?;
+                held.handle(HeldItem::Call(syscall), &mut emit, &mut program_state)?;
                 name
             }
             TraceItem::Complete(syscall) => syscall.name,
             TraceItem::Process(event) => {
-                held.handle(HeldItem::Process(event), &mut actions, &mut program_state)?;
+                held.handle(HeldItem::Process(event), &mut emit, &mut program_state)?;
                 continue;
             }
             TraceItem::CompatAbiSwitch => {
-                actions.push(ProgramAction::CompatSyscall);
+                emit(ProgramAction::CompatSyscall);
                 continue;
             }
         };
         *stats.entry(name).or_default() += 1;
     }
-    held.release(&mut actions, &mut program_state)?;
-
-    // Almost free optimization
-    actions.dedup();
+    held.release(&mut emit, &mut program_state)?;
 
     // Report stats
     if log::log_enabled!(log::Level::Debug) {
@@ -409,7 +414,6 @@ mod tests {
     #[test]
     fn exit_frees_process_state() {
         // An exited process leaves no state behind
-        let mut actions = Vec::new();
         let mut state = program_state();
         let mut held = HeldItems::default();
         let thread_spawn = clone3(2000, 2001, &["CLONE_VM", "CLONE_SIGHAND", "CLONE_THREAD"]);
@@ -419,7 +423,7 @@ mod tests {
             HeldItem::Process(ProcessEvent::Exit { pid: 2001 }),
             HeldItem::Process(ProcessEvent::Exit { pid: 2000 }),
         ] {
-            held.handle(item, &mut actions, &mut state).unwrap();
+            held.handle(item, &mut drop, &mut state).unwrap();
         }
         let mut expected = program_state();
         expected.thread_groups.insert(1000, 1000);
@@ -429,35 +433,30 @@ mod tests {
     #[test]
     fn other_process_inspection() {
         // A process is outside the trace before its creation and after its exit
-        let readlink = |entry: &str| {
-            let path = format!("/proc/2000/{entry}");
-            call_item(make_syscall("readlink", vec![buf_expr(path.as_bytes())], 1))
-        };
-        let actions = item_actions([
-            call_item(make_syscall("chroot", vec![buf_expr(b"/jail")], 0)),
-            readlink("exe"),
-            call_item(make_syscall("fork", vec![], 2000)),
-            readlink("cwd"),
-            TraceItem::Process(ProcessEvent::Exit { pid: 2000 }),
-            readlink("root"),
-        ]);
-        let entry = |name| Path::new("/jail/proc/2000").join(name);
-        let same_mount = |name| ProgramAction::RequireSameMount(entry(name), "/jail/proc".into());
-        assert_eq!(
-            actions,
-            [
-                ProgramAction::Read("/jail".into()),
-                ProgramAction::InspectUntracedProcess,
-                ProgramAction::Read(entry("exe")),
-                same_mount("exe"),
-                ProgramAction::InspectTracedProcess,
-                ProgramAction::Read(entry("cwd")),
-                same_mount("cwd"),
-                ProgramAction::InspectUntracedProcess,
-                ProgramAction::Read(entry("root")),
-                same_mount("root"),
-            ]
-        );
+        let fork = || call_item(make_syscall("fork", vec![], 2000));
+        let exit = TraceItem::Process(ProcessEvent::Exit { pid: 2000 });
+        let entry = PathBuf::from("/jail/proc/2000/exe");
+        for (events, inspection) in [
+            (vec![], ProgramAction::InspectUntracedProcess),
+            (vec![fork()], ProgramAction::InspectTracedProcess),
+            (vec![fork(), exit], ProgramAction::InspectUntracedProcess),
+        ] {
+            let chroot = make_syscall("chroot", vec![buf_expr(b"/jail")], 0);
+            let readlink = make_syscall("readlink", vec![buf_expr(b"/proc/2000/exe")], 1);
+            let items = [call_item(chroot)]
+                .into_iter()
+                .chain(events)
+                .chain([call_item(readlink)]);
+            assert_eq!(
+                item_actions(items),
+                [
+                    ProgramAction::Read("/jail".into()),
+                    inspection,
+                    ProgramAction::Read(entry.clone()),
+                    ProgramAction::RequireSameMount(entry.clone(), "/jail/proc".into()),
+                ]
+            );
+        }
     }
 
     /// Build an `openat` call opening an absolute path for writing
@@ -637,16 +636,18 @@ mod tests {
 
     #[test]
     fn chroot_net_sysctl_same_mount() {
-        let entry = PathBuf::from("/jail/proc/sys/net/ipv4/ip_forward");
+        // The path read before the chroot is below a procfs only once the chroot is done
+        let entry = "/jail/proc/sys/net/ipv4/ip_forward";
         assert_eq!(
             actions([
+                lstat(entry),
                 make_syscall("chroot", vec![buf_expr(b"/jail")], 0),
-                write_open(1000, "/proc/sys/net/ipv4/ip_forward"),
+                lstat("/proc/sys/net/ipv4/ip_forward"),
             ]),
             [
+                ProgramAction::Read(entry.into()),
                 ProgramAction::Read("/jail".into()),
-                ProgramAction::Write(entry.clone()),
-                ProgramAction::RequireSameMount(entry, "/jail/proc/sys/net".into()),
+                ProgramAction::RequireSameMount(entry.into(), "/jail/proc/sys/net".into()),
                 ProgramAction::AccessNetworkNamespaceEntry,
             ]
         );
@@ -654,25 +655,37 @@ mod tests {
 
     #[test]
     fn interface_entry_same_mount() {
-        let [mtu, link] = [
-            "/sys/devices/virtual/net/shh104/mtu",
-            "/sys/class/net/shh104",
-        ]
-        .map(PathBuf::from);
+        let mtu = "/sys/devices/virtual/net/shh104/mtu";
+        let link = "/sys/class/net/shh104";
+        for (call, access, entry, dir) in [
+            (
+                write_open(1000, mtu),
+                ProgramAction::Write(mtu.into()),
+                mtu,
+                "/sys/devices/virtual/net",
+            ),
+            (
+                lstat(link),
+                ProgramAction::Read(link.into()),
+                link,
+                "/sys/class/net",
+            ),
+        ] {
+            assert_eq!(
+                actions([call]),
+                [
+                    access,
+                    ProgramAction::RequireSameMount(entry.into(), dir.into()),
+                    ProgramAction::AccessNetworkNamespaceEntry,
+                ]
+            );
+        }
         assert_eq!(
             actions([
-                write_open(1000, "/sys/devices/virtual/net/shh104/mtu"),
-                lstat("/sys/class/net/shh104"),
                 lstat("/sys/class/net"),
                 lstat("/sys/devices/virtual/input/mice"),
             ]),
             [
-                ProgramAction::Write(mtu.clone()),
-                ProgramAction::RequireSameMount(mtu, "/sys/devices/virtual/net".into()),
-                ProgramAction::AccessNetworkNamespaceEntry,
-                ProgramAction::Read(link.clone()),
-                ProgramAction::RequireSameMount(link, "/sys/class/net".into()),
-                ProgramAction::AccessNetworkNamespaceEntry,
                 ProgramAction::Read("/sys/class/net".into()),
                 ProgramAction::Read("/sys/devices/virtual/input/mice".into()),
             ]
@@ -709,27 +722,24 @@ mod tests {
             ],
             4,
         );
-        let [jailed, host] = [
-            "/jail/sys/devices/virtual/net/shh104/mtu",
-            "/sys/devices/virtual/net/shh104/mtu",
-        ]
-        .map(PathBuf::from);
-        assert_eq!(
-            actions([
-                make_syscall("chroot", vec![buf_expr(b"/jail")], 0),
+        for (open, dir) in [
+            (
                 write_open(1000, "/sys/devices/virtual/net/shh104/mtu"),
-                open_at,
-            ]),
-            [
-                ProgramAction::Read("/jail".into()),
-                ProgramAction::Write(jailed.clone()),
-                ProgramAction::RequireSameMount(jailed, "/jail/sys/devices/virtual/net".into()),
-                ProgramAction::AccessNetworkNamespaceEntry,
-                ProgramAction::Write(host.clone()),
-                ProgramAction::RequireSameMount(host, "/sys/devices/virtual/net".into()),
-                ProgramAction::AccessNetworkNamespaceEntry,
-            ]
-        );
+                "/jail/sys/devices/virtual/net",
+            ),
+            (open_at, "/sys/devices/virtual/net"),
+        ] {
+            let mtu = Path::new(dir).join("shh104/mtu");
+            assert_eq!(
+                actions([make_syscall("chroot", vec![buf_expr(b"/jail")], 0), open]),
+                [
+                    ProgramAction::Read("/jail".into()),
+                    ProgramAction::Write(mtu.clone()),
+                    ProgramAction::RequireSameMount(mtu, dir.into()),
+                    ProgramAction::AccessNetworkNamespaceEntry,
+                ]
+            );
+        }
     }
 
     #[test]
@@ -755,48 +765,57 @@ mod tests {
         }
         let in_procfs =
             |path: &str, procfs: &str| ProgramAction::RequireSameMount(path.into(), procfs.into());
-        assert_eq!(
-            actions([
-                lstat("/proc/1000/net/dev"),
-                lstat("/proc/2000/net/dev_snmp6/eth0"),
-                lstat("/proc/1000/task/1000/net/dev"),
-                lstat("/proc/1000/net"),
-                lstat("/proc/1000/status"),
-                make_syscall(
+        for (path, inspection, is_entry) in [
+            ("/proc/1000/net/dev", None, true),
+            (
+                "/proc/2000/net/dev_snmp6/eth0",
+                Some(ProgramAction::InspectUntracedProcess),
+                true,
+            ),
+            ("/proc/1000/task/1000/net/dev", None, true),
+            ("/proc/1000/net", None, false),
+            ("/proc/1000/status", None, false),
+        ] {
+            let mut expected = Vec::from_iter(inspection);
+            expected.extend([read(path), in_procfs(path, "/proc")]);
+            expected.extend(is_entry.then_some(ProgramAction::AccessNetworkNamespaceEntry));
+            assert_eq!(actions([lstat(path)]), expected);
+        }
+        let chroot = || make_syscall("chroot", vec![buf_expr(b"/jail")], 0);
+        for (calls, expected) in [
+            (
+                vec![make_syscall(
                     "fstat",
                     vec![fd_expr(4, "/srv/proc/sys/net/core/somaxconn")],
-                    0
-                ),
-                make_syscall("chroot", vec![buf_expr(b"/jail")], 0),
-                lstat("/proc/1000/net/dev"),
-                // A procfs descriptor opened before the chroot names entries of the host's procfs
-                make_syscall("fstat", vec![fd_expr(3, "/proc/1000/net/snmp")], 0),
-            ]),
-            [
-                read("/proc/1000/net/dev"),
-                in_procfs("/proc/1000/net/dev", "/proc"),
-                ProgramAction::AccessNetworkNamespaceEntry,
-                ProgramAction::InspectUntracedProcess,
-                read("/proc/2000/net/dev_snmp6/eth0"),
-                in_procfs("/proc/2000/net/dev_snmp6/eth0", "/proc"),
-                ProgramAction::AccessNetworkNamespaceEntry,
-                read("/proc/1000/task/1000/net/dev"),
-                in_procfs("/proc/1000/task/1000/net/dev", "/proc"),
-                ProgramAction::AccessNetworkNamespaceEntry,
-                read("/proc/1000/net"),
-                in_procfs("/proc/1000/net", "/proc"),
-                read("/proc/1000/status"),
-                in_procfs("/proc/1000/status", "/proc"),
-                read("/srv/proc/sys/net/core/somaxconn"),
-                read("/jail"),
-                read("/jail/proc/1000/net/dev"),
-                in_procfs("/jail/proc/1000/net/dev", "/jail/proc"),
-                ProgramAction::AccessNetworkNamespaceEntry,
-                read("/proc/1000/net/snmp"),
-                in_procfs("/proc/1000/net/snmp", "/proc"),
-                ProgramAction::AccessNetworkNamespaceEntry,
-            ]
-        );
+                    0,
+                )],
+                vec![read("/srv/proc/sys/net/core/somaxconn")],
+            ),
+            (
+                vec![chroot(), lstat("/proc/1000/net/dev")],
+                vec![
+                    read("/jail"),
+                    read("/jail/proc/1000/net/dev"),
+                    in_procfs("/jail/proc/1000/net/dev", "/jail/proc"),
+                    ProgramAction::AccessNetworkNamespaceEntry,
+                ],
+            ),
+            // A procfs descriptor opened before the chroot names entries of the host's procfs
+            (
+                vec![
+                    chroot(),
+                    make_syscall("fstat", vec![fd_expr(3, "/proc/1000/net/snmp")], 0),
+                ],
+                vec![
+                    read("/jail"),
+                    read("/proc/1000/net/snmp"),
+                    in_procfs("/proc/1000/net/snmp", "/proc"),
+                    ProgramAction::AccessNetworkNamespaceEntry,
+                ],
+            ),
+        ] {
+            assert_eq!(actions(calls), expected);
+        }
     }
 
     #[test]
@@ -925,7 +944,28 @@ mod tests {
             summarize([Ok(TraceItem::CompatAbiSwitch)], program_state()).unwrap(),
             [
                 ProgramAction::CompatSyscall,
-                ProgramAction::Syscalls(HashSet::new())
+                ProgramAction::Syscalls([].into())
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_actions_kept_once() {
+        let items = [
+            call_item(lstat("/a")),
+            call_item(lstat("/b")),
+            TraceItem::CompatAbiSwitch,
+            call_item(lstat("/b")),
+            TraceItem::CompatAbiSwitch,
+            call_item(make_syscall("fstat", vec![fd_expr(3, "/a")], 0)),
+        ];
+        assert_eq!(
+            summarize(items.map(Ok), program_state()).unwrap(),
+            [
+                ProgramAction::Read("/a".into()),
+                ProgramAction::Read("/b".into()),
+                ProgramAction::CompatSyscall,
+                ProgramAction::Syscalls(["fstat".into(), "lstat".into()].into()),
             ]
         );
     }

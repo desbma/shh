@@ -1,7 +1,7 @@
 //! Program runtime actions
 
 use std::{
-    collections::HashSet,
+    collections::BTreeSet,
     convert::Infallible,
     net::IpAddr,
     num::NonZeroU16,
@@ -15,7 +15,7 @@ use crate::strace::SyscallName;
 pub(crate) const REFUSED_SYSCALL_ERRNO: &str = "EPERM";
 
 /// A high level program runtime action, which does *not* map 1-1 with a syscall
-#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ProgramAction {
     /// Register for a signal on console keyboard requests
     AcceptKeyboardSignal,
@@ -85,7 +85,7 @@ pub(crate) enum ProgramAction {
         reset_on_fork: bool,
     },
     /// Names of the syscalls counted during summarization
-    Syscalls(HashSet<SyscallName>),
+    Syscalls(BTreeSet<SyscallName>),
     /// Inhibit suspend
     Wakeup,
     /// Open a path not known to be a device, FIFO or socket for writing, truncate it, or check write access to it
@@ -115,7 +115,7 @@ impl ProgramAction {
 }
 
 /// Network (socket) activity
-#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct NetworkActivity {
     pub af: SocketFamily,
     pub socket_type: SocketType,
@@ -127,7 +127,7 @@ pub(crate) struct NetworkActivity {
 }
 
 /// Local port a bind asks for
-#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum LocalPort {
     Fixed(NonZeroU16),
     /// Any free port, picked by the kernel
@@ -135,7 +135,7 @@ pub(crate) enum LocalPort {
 }
 
 /// Address of a network activity
-#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ActivityAddress {
     Ip(IpAddr),
     /// No IP address applies to the activity
@@ -145,7 +145,7 @@ pub(crate) enum ActivityAddress {
 }
 
 /// Socket activity
-#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum NetworkActivityKind {
     Accept,
     Bind,
@@ -179,7 +179,7 @@ impl NetworkActivityKind {
 }
 
 /// Kernel scheduling policy
-#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum SchedulingPolicy {
     Batch,
     Ext,
@@ -189,7 +189,7 @@ pub(crate) enum SchedulingPolicy {
     RoundRobin,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum SocketFamily {
     Ipv4,
     Ipv6,
@@ -208,7 +208,7 @@ impl FromStr for SocketFamily {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 #[expect(clippy::arbitrary_source_item_ordering)]
 pub(crate) enum SocketType {
     Datagram,

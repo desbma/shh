@@ -872,25 +872,24 @@ x86_Thread_features_locked:
         let jail = tempfile::tempdir().unwrap();
         unix::fs::symlink("/target", jail.path().join("link")).unwrap();
         fs::write(jail.path().join("target"), "").unwrap();
-        assert_eq!(
-            actions([
-                path_syscall(1000, "chroot", jail.path().as_os_str().as_bytes()),
-                path_syscall(1000, "stat", "/link"),
-                path_syscall(1000, "stat", "/../file"),
-                path_syscall(1000, "execve", "/link"),
-                path_syscall(1000, "chdir", "/link"),
-            ]),
-            vec![
-                ProgramAction::Read(jail.path().to_owned()),
-                ProgramAction::Read(jail.path().join("link")),
-                ProgramAction::Read(jail.path().join("target")),
-                ProgramAction::Read(jail.path().join("file")),
-                ProgramAction::Read(jail.path().join("link")),
-                ProgramAction::Exec(jail.path().join("target")),
-                ProgramAction::Read(jail.path().join("link")),
-                ProgramAction::Read(jail.path().join("target")),
-            ]
-        );
+        let [link, target] = ["link", "target"].map(|name| jail.path().join(name));
+        for (name, access) in [
+            ("stat", ProgramAction::Read(target.clone())),
+            ("execve", ProgramAction::Exec(target.clone())),
+            ("chdir", ProgramAction::Read(target)),
+        ] {
+            assert_eq!(
+                actions([
+                    path_syscall(1000, "chroot", jail.path().as_os_str().as_bytes()),
+                    path_syscall(1000, name, "/../link"),
+                ]),
+                [
+                    ProgramAction::Read(jail.path().to_owned()),
+                    ProgramAction::Read(link.clone()),
+                    access,
+                ]
+            );
+        }
     }
 
     #[test]
@@ -1215,20 +1214,22 @@ x86_Thread_features_locked:
 
     #[test]
     fn pivot_root_follows_final_symlinks() {
-        // Both paths follow their symlinks
+        // Both paths follow their symlinks, the second going through the first
         let tmp_dir = tempfile::tempdir().unwrap();
         let jail = tmp_dir.path().join("jail");
-        let link = tmp_dir.path().join("link");
-        fs::create_dir(&jail).unwrap();
-        unix::fs::symlink(&jail, &link).unwrap();
+        let old = jail.join("old");
+        let [jail_link, old_link] = ["jail_link", "old_link"].map(|name| tmp_dir.path().join(name));
+        fs::create_dir_all(&old).unwrap();
+        unix::fs::symlink(&jail, &jail_link).unwrap();
+        unix::fs::symlink(jail_link.join("old"), &old_link).unwrap();
         assert_eq!(
-            actions([pivot_root(1000, &link, &link)]),
+            actions([pivot_root(1000, &jail_link, &old_link)]),
             vec![
-                ProgramAction::Read(link.clone()),
+                ProgramAction::Read(jail_link),
                 ProgramAction::Read(jail.clone()),
-                ProgramAction::PivotRoot(jail.clone()),
-                ProgramAction::Read(link),
-                ProgramAction::Read(jail),
+                ProgramAction::PivotRoot(jail),
+                ProgramAction::Read(old_link),
+                ProgramAction::Read(old),
             ]
         );
     }
@@ -1237,58 +1238,28 @@ x86_Thread_features_locked:
     fn pivot_root_rebases_working_directory() {
         // The root keeps its path, a working directory at or below the new root its place below the root, and one
         // outside it is left alone
-        for (cwd, new_root, put_old, expected) in [
-            (
-                "/jail",
-                ".",
-                "old",
-                vec![
-                    ProgramAction::Read("/jail".into()),
-                    ProgramAction::PivotRoot("/jail".into()),
-                    ProgramAction::Read("/jail/old".into()),
-                    ProgramAction::Create("/absolute".into()),
-                    ProgramAction::Read("/".into()),
-                    ProgramAction::Create("/new".into()),
-                    ProgramAction::Create("/rel".into()),
-                ],
-            ),
-            (
-                "/jail/sub",
-                "/jail",
-                "/jail/old",
-                vec![
-                    ProgramAction::Read("/jail/sub".into()),
-                    ProgramAction::Read("/jail".into()),
-                    ProgramAction::PivotRoot("/jail".into()),
-                    ProgramAction::Read("/jail/old".into()),
-                    ProgramAction::Create("/absolute".into()),
-                    ProgramAction::Read("/sub".into()),
-                    ProgramAction::Create("/sub/new".into()),
-                    ProgramAction::Create("/sub/rel".into()),
-                ],
-            ),
-            (
-                "/srv",
-                "/jail",
-                "/jail/old",
-                vec![
-                    ProgramAction::Read("/srv".into()),
-                    ProgramAction::Read("/jail".into()),
-                    ProgramAction::PivotRoot("/jail".into()),
-                    ProgramAction::Read("/jail/old".into()),
-                    ProgramAction::Create("/absolute".into()),
-                    ProgramAction::Read("/srv".into()),
-                    ProgramAction::Create("/srv/new".into()),
-                    ProgramAction::Create("/srv/rel".into()),
-                ],
-            ),
+        for (cwd, new_root, put_old, new_cwd, root_read) in [
+            ("/jail", ".", "old", "/", None),
+            ("/jail/sub", "/jail", "/jail/old", "/sub", Some("/jail")),
+            ("/outside", "/jail", "/jail/old", "/outside", Some("/jail")),
         ] {
+            let new_cwd = Path::new(new_cwd);
+            let mut expected = vec![ProgramAction::Read(cwd.into())];
+            expected.extend(root_read.map(|path| ProgramAction::Read(path.into())));
+            expected.extend([
+                ProgramAction::PivotRoot("/jail".into()),
+                ProgramAction::Read("/jail/old".into()),
+                ProgramAction::Create("/absolute".into()),
+                ProgramAction::Read(new_cwd.join("inner")),
+                ProgramAction::Create(new_cwd.join("inner/new")),
+                ProgramAction::Create(new_cwd.join("rel")),
+            ]);
             assert_eq!(
                 actions([
                     path_syscall(1000, "chdir", cwd),
                     pivot_root(1000, new_root, put_old),
                     path_syscall(1000, "mkdir", "/absolute"),
-                    path_syscall(1000, "chroot", "."),
+                    path_syscall(1000, "chroot", "inner"),
                     path_syscall(1000, "mkdir", "/new"),
                     path_syscall(1000, "mkdir", "rel"),
                 ]),
@@ -1617,22 +1588,16 @@ x86_Thread_features_locked:
     #[test]
     fn thread_group_inspection() {
         // A thread is in the thread group of its creator until it exits or takes the place of its leader
-        let readlink =
-            |pid, target: pid_t| path_syscall(pid, "readlink", format!("/proc/{target}/exe"));
-        let traced = ProgramAction::InspectTracedProcess;
-        let exe = |pid: pid_t| PathBuf::from(format!("/proc/{pid}/exe"));
-        let read = |pid| ProgramAction::Read(exe(pid));
-        let same_mount = |pid| ProgramAction::RequireSameMount(exe(pid), "/proc".into());
-        assert_eq!(
-            item_actions([
+        let spawns = || {
+            [
                 call_item(clone3(1000, 1001, THREAD_FLAGS)),
                 call_item(clone3(1001, 1002, THREAD_FLAGS)),
                 call_item(proc_syscall(1000, "fork", vec![], 2000)),
-                call_item(readlink(1001, 1000)),
-                call_item(readlink(1002, 1001)),
-                call_item(readlink(2000, 1001)),
-                call_item(readlink(1000, 2000)),
-                // PIDs of exited or superseding threads, reused by processes
+            ]
+        };
+        // PIDs of exited or superseding threads, reused by processes
+        let reuses = || {
+            vec![
                 TraceItem::Process(ProcessEvent::Exit { pid: 1001 }),
                 TraceItem::Process(ProcessEvent::Superseded {
                     leader_pid: 1000,
@@ -1640,28 +1605,27 @@ x86_Thread_features_locked:
                 }),
                 call_item(proc_syscall(2000, "fork", vec![], 1001)),
                 call_item(proc_syscall(2000, "fork", vec![], 1002)),
-                call_item(readlink(1001, 1000)),
-                call_item(readlink(1002, 1000)),
-            ]),
-            [
-                read(1000),
-                same_mount(1000),
-                read(1001),
-                same_mount(1001),
-                traced.clone(),
-                read(1001),
-                same_mount(1001),
-                traced.clone(),
-                read(2000),
-                same_mount(2000),
-                traced.clone(),
-                read(1000),
-                same_mount(1000),
-                traced,
-                read(1000),
-                same_mount(1000),
             ]
-        );
+        };
+        for (events, pid, target, inspected) in [
+            (vec![], 1001, 1000, false),
+            (vec![], 1002, 1001, false),
+            (vec![], 2000, 1001, true),
+            (vec![], 1000, 2000, true),
+            (reuses(), 1001, 1000, true),
+            (reuses(), 1002, 1000, true),
+        ] {
+            let exe = PathBuf::from(format!("/proc/{target}/exe"));
+            let readlink = call_item(path_syscall(pid, "readlink", exe.as_os_str().as_bytes()));
+            let items = spawns().into_iter().chain(events).chain([readlink]);
+            let mut expected = Vec::new();
+            expected.extend(inspected.then_some(ProgramAction::InspectTracedProcess));
+            expected.extend([
+                ProgramAction::Read(exe.clone()),
+                ProgramAction::RequireSameMount(exe, "/proc".into()),
+            ]);
+            assert_eq!(item_actions(items), expected);
+        }
     }
 
     #[test]
@@ -1815,11 +1779,12 @@ x86_Thread_features_locked:
 
     #[test]
     fn calls_of_unknown_creation() {
-        // The calls of a process whose creation the trace never shows are summarized last
+        // The calls of a process whose creation the trace never shows are summarized last, and repeat no action
         assert_eq!(
             actions([
                 path_syscall(1000, "chdir", "/a"),
                 path_syscall(2000, "mkdir", "x"),
+                path_syscall(2000, "lstat", "/a"),
                 path_syscall(1000, "mkdir", "y"),
             ]),
             vec![

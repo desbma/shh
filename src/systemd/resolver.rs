@@ -388,7 +388,7 @@ mod tests {
         )
     }
 
-    fn build_test_options(
+    pub(super) fn build_test_options(
         systemd_major: u16,
         instance_kind: &systemd::InstanceKind,
         privileges: &ProcessPrivileges,
@@ -443,7 +443,7 @@ mod tests {
     }
 
     /// Resolve options for the actions of sandboxed commands
-    fn resolve(
+    pub(super) fn resolve(
         opts: &Vec<OptionDescription>,
         actions: &[ProgramAction],
         working_dir: &Path,
@@ -4292,5 +4292,52 @@ mod tests {
         let candidates = resolve(&opts, &actions, Path::new("/"), &hardening_opts);
         assert_eq!(candidates.len(), 1);
         assert!(!candidates[0].to_string().contains("CAP_NET_RAW"));
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "nightly")]
+mod benchs {
+    extern crate test;
+
+    use test::Bencher;
+
+    use super::{
+        tests::{build_test_options, resolve},
+        *,
+    };
+    use crate::{
+        summarize::{
+            handler_tests::{buf_expr, syscall},
+            program_state, summarize,
+        },
+        systemd::{InstanceKind, ProcessPrivileges},
+    };
+
+    /// Benchmark the resolution for a command polling the same files, and creating a temporary directory each time
+    #[bench]
+    fn bench_resolve_polling_command(b: &mut Bencher) {
+        let path_call = |name, path: &str| syscall(name, vec![buf_expr(path.as_bytes())]);
+        let calls = (0..2000).flat_map(|round| {
+            let tmp_dir = format!("/tmp/bench.{round}");
+            [
+                path_call("mkdir", &tmp_dir),
+                path_call("lstat", &tmp_dir),
+                path_call("lstat", "/proc/sys/net/core/somaxconn"),
+                path_call("lstat", "/proc/sys/net/ipv4/ip_forward"),
+                path_call("lstat", "/etc/bench.conf"),
+                path_call("lstat", "/usr/lib/bench.so"),
+                path_call("rmdir", &tmp_dir),
+            ]
+        });
+        let actions = summarize(calls.map(Ok), program_state()).unwrap();
+        let hardening_opts = HardeningOptions::strict();
+        let opts = build_test_options(
+            257,
+            &InstanceKind::System,
+            &ProcessPrivileges::ROOT,
+            &hardening_opts,
+        );
+        b.iter(|| resolve(&opts, &actions, Path::new("/"), &hardening_opts));
     }
 }

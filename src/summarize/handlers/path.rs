@@ -463,8 +463,9 @@ mod tests {
     use super::*;
     use crate::summarize::{
         handlers::tests::{
-            actions, at_fdcwd_expr, binary_or_flags, buf_expr, fd_expr, int_literal, macro_expr,
-            make_failed_syscall, make_syscall, named_symbol, summarize_syscall, syscall,
+            actions, at_fdcwd_expr, binary_or_flags, buf_expr, fd_expr, int_literal, item_actions,
+            macro_expr, make_failed_syscall, make_syscall, named_symbol, summarize_syscall,
+            syscall,
         },
         program_state, summarize,
         syscall_map::SYSCALL_MAP,
@@ -663,8 +664,6 @@ mod tests {
     fn write_symlink_follow() {
         let _ = simple_logger::SimpleLogger::new().init();
 
-        let state = program_state();
-
         let temp_dir = tempfile::tempdir().unwrap();
         let target = temp_dir.path().join("target");
         let link = temp_dir.path().join("link");
@@ -674,78 +673,74 @@ mod tests {
         let link_dir = temp_dir.path().join("link_dir");
         fs::create_dir(&target_dir).unwrap();
         unix::fs::symlink(&target_dir, &link_dir).unwrap();
-        let link_str = link.to_str().unwrap();
-        let syscalls = [
-            Ok(syscall(
-                "utimensat",
-                vec![
-                    named_symbol("AT_FDCWD"),
-                    buf_expr(link_str.as_bytes()),
-                    named_symbol("NULL"),
-                    named_symbol("AT_SYMLINK_NOFOLLOW"),
-                ],
-            )),
-            Ok(syscall(
-                "chmod",
-                vec![buf_expr(link_str.as_bytes()), int_literal(0o644)],
-            )),
-            Ok(syscall(
-                "chown32",
-                vec![
-                    buf_expr(link_str.as_bytes()),
-                    int_literal(0),
-                    int_literal(0),
-                ],
-            )),
-            Ok(syscall(
-                "truncate64",
-                vec![buf_expr(link_str.as_bytes()), int_literal(0)],
-            )),
-            Ok(syscall("unlink", vec![buf_expr(link_str.as_bytes())])),
-            // A trailing slash follows the symlink despite AT_SYMLINK_NOFOLLOW
-            Ok(syscall(
-                "utimensat",
-                vec![
-                    named_symbol("AT_FDCWD"),
-                    buf_expr(format!("{}/", link_dir.to_str().unwrap()).as_bytes()),
-                    named_symbol("NULL"),
-                    named_symbol("AT_SYMLINK_NOFOLLOW"),
-                ],
-            )),
-            Ok(syscall(
-                "unlink",
-                vec![buf_expr(link_dir.join("file").as_os_str().as_bytes())],
-            )),
-        ];
-        assert_eq!(
-            summarize(syscalls, state).unwrap(),
+        let path_expr = |path: &Path| buf_expr(path.as_os_str().as_bytes());
+        let utimensat_args = |path: &Path| {
             vec![
-                ProgramAction::SetAttributes(link.clone()),
-                ProgramAction::Read(link.clone()),
-                ProgramAction::SetAttributes(target.clone()),
-                ProgramAction::Read(link.clone()),
-                ProgramAction::SetAttributes(target.clone()),
-                ProgramAction::Read(link.clone()),
-                ProgramAction::Write(target),
-                ProgramAction::Remove(link.clone()),
-                ProgramAction::RequireSameMount(link, temp_dir.path().to_owned()),
-                ProgramAction::Read(link_dir.clone()),
-                ProgramAction::SetAttributes(target_dir.clone()),
-                ProgramAction::Read(link_dir),
-                ProgramAction::Remove(target_dir.join("file")),
-                ProgramAction::RequireSameMount(target_dir.join("file"), target_dir.clone()),
-                ProgramAction::Syscalls(
-                    [
-                        "chmod".into(),
-                        "chown32".into(),
-                        "truncate64".into(),
-                        "unlink".into(),
-                        "utimensat".into()
-                    ]
-                    .into()
-                ),
+                named_symbol("AT_FDCWD"),
+                path_expr(path),
+                named_symbol("NULL"),
+                named_symbol("AT_SYMLINK_NOFOLLOW"),
             ]
-        );
+        };
+        for (name, args, expected) in [
+            (
+                "utimensat",
+                utimensat_args(&link),
+                vec![ProgramAction::SetAttributes(link.clone())],
+            ),
+            (
+                "chmod",
+                vec![path_expr(&link), int_literal(0o644)],
+                vec![
+                    ProgramAction::Read(link.clone()),
+                    ProgramAction::SetAttributes(target.clone()),
+                ],
+            ),
+            (
+                "chown32",
+                vec![path_expr(&link), int_literal(0), int_literal(0)],
+                vec![
+                    ProgramAction::Read(link.clone()),
+                    ProgramAction::SetAttributes(target.clone()),
+                ],
+            ),
+            (
+                "truncate64",
+                vec![path_expr(&link), int_literal(0)],
+                vec![
+                    ProgramAction::Read(link.clone()),
+                    ProgramAction::Write(target),
+                ],
+            ),
+            (
+                "unlink",
+                vec![path_expr(&link)],
+                vec![
+                    ProgramAction::Remove(link.clone()),
+                    ProgramAction::RequireSameMount(link, temp_dir.path().to_owned()),
+                ],
+            ),
+            // A trailing slash follows the symlink despite AT_SYMLINK_NOFOLLOW
+            (
+                "utimensat",
+                utimensat_args(&link_dir.join("")),
+                vec![
+                    ProgramAction::Read(link_dir.clone()),
+                    ProgramAction::SetAttributes(target_dir.clone()),
+                ],
+            ),
+            (
+                "unlink",
+                vec![path_expr(&link_dir.join("file"))],
+                vec![
+                    ProgramAction::Read(link_dir),
+                    ProgramAction::Remove(target_dir.join("file")),
+                    ProgramAction::RequireSameMount(target_dir.join("file"), target_dir),
+                ],
+            ),
+        ] {
+            assert_eq!(item_actions([syscall(name, args)]), expected);
+        }
     }
 
     #[test]
