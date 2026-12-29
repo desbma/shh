@@ -20,8 +20,8 @@ pub(crate) use self::path_merge::merge_option_paths;
 use crate::{
     cl::HardeningOptions,
     summarize::{
-        ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, PathWalk, ProgramAction,
-        SchedulingPolicy, SocketFamily, SocketType, split_at_last, traverse_path_within,
+        ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, PathWalk, PrevActions,
+        ProgramAction, SchedulingPolicy, SocketFamily, SocketType, traverse_path_within,
     },
     sysctl,
     systemd::{self, KernelVersion, SystemdVersion, options::specs::OPTION_SPECS},
@@ -49,7 +49,7 @@ pub(crate) trait OptionUpdater: fmt::Debug {
         &self,
         cur_effect: &OptionValueEffect,
         action: &ProgramAction,
-        prev_actions: &[ProgramAction],
+        prev_actions: PrevActions<'_>,
     ) -> Option<OptionValueEffect>;
 
     /// Widen a single effect into one keeping a host path visible, or return `None` if impossible
@@ -600,7 +600,7 @@ impl OptionValueEffect {
     pub(crate) fn keeps_exceptions_mounted(
         &self,
         action: &ProgramAction,
-        prev_actions: &[ProgramAction],
+        prev_actions: PrevActions<'_>,
     ) -> bool {
         let mut exceptions = match self {
             OptionValueEffect::ReadOnlyMount(paths) | OptionValueEffect::NoExecMount(paths) => {
@@ -627,7 +627,7 @@ impl OptionValueEffect {
     pub(crate) fn is_compatible_with(
         &self,
         action: &ProgramAction,
-        prev_actions: &[ProgramAction],
+        prev_actions: PrevActions<'_>,
     ) -> bool {
         match action {
             ProgramAction::RequireSameMount(a, b) => {
@@ -671,18 +671,16 @@ impl OptionValueEffect {
             },
             OptionValueEffect::EmptyMount(empty_paths) => {
                 let was_created = |path: &Path| {
-                    let creates =
-                        |a: &ProgramAction| matches!(a, ProgramAction::Create(p) if p == path);
                     let sharing_start = if empty_paths.shared {
-                        ProgramAction::InstanceStart
+                        prev_actions.instance_start()
                     } else {
-                        ProgramAction::CommandStart
+                        prev_actions.command_start()
                     };
-                    let (earlier_actions, sharing_actions) =
-                        split_at_last(prev_actions, &sharing_start);
                     // A creation of an entry already created on another mount may be an open expecting its content,
                     // which this mount lacks
-                    sharing_actions.iter().any(creates) && !earlier_actions.iter().any(creates)
+                    prev_actions
+                        .first_creation(path)
+                        .is_some_and(|position| position >= sharing_start)
                 };
                 // A path created on the empty base, outside the exceptions mounting existing host entries
                 let created = |path: &Path| empty_paths.covers_for_read(path) && was_created(path);
@@ -1026,14 +1024,15 @@ fn shows_entry_within(action: &ProgramAction, path: &Path) -> bool {
 fn creates_entry_holding_exception<'a>(
     mut exceptions: impl Iterator<Item = &'a PathBuf>,
     created: &Path,
-    prev_actions: &[ProgramAction],
+    prev_actions: PrevActions<'_>,
 ) -> bool {
     // An exception mounts nothing when its host entry is missing, and an earlier access shows the entry exists
     exceptions.any(|e| e.starts_with(created))
         && !prev_actions
+            .command_actions()
             .iter()
+            // The entry is most often shown right before its creation
             .rev()
-            .take_while(|a| !matches!(a, ProgramAction::CommandStart))
             .any(|a| shows_entry_within(a, created))
 }
 

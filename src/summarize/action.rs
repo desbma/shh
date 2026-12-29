@@ -1,7 +1,7 @@
 //! Program runtime actions
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     convert::Infallible,
     net::IpAddr,
     num::NonZeroU16,
@@ -228,10 +228,90 @@ impl FromStr for SocketType {
     }
 }
 
-/// Split actions before the last marker, or at the start if absent
-pub(crate) fn split_at_last<'a>(
+/// Program actions, with the position of the first creation of each path
+pub(crate) struct ActionIndex<'a> {
     actions: &'a [ProgramAction],
-    marker: &ProgramAction,
-) -> (&'a [ProgramAction], &'a [ProgramAction]) {
-    actions.split_at(actions.iter().rposition(|a| a == marker).unwrap_or(0))
+    first_creations: HashMap<&'a Path, usize>,
+}
+
+impl<'a> ActionIndex<'a> {
+    pub(crate) fn new(actions: &'a [ProgramAction]) -> Self {
+        let mut first_creations = HashMap::new();
+        for (position, action) in actions.iter().enumerate() {
+            if let ProgramAction::Create(path) = action {
+                first_creations.entry(path.as_path()).or_insert(position);
+            }
+        }
+        Self {
+            actions,
+            first_creations,
+        }
+    }
+
+    /// Get all the actions
+    pub(crate) fn actions(&self) -> &'a [ProgramAction] {
+        self.actions
+    }
+
+    /// Iterate over the actions, each with the actions before it
+    pub(crate) fn iter_with_prev(
+        &self,
+    ) -> impl Iterator<Item = (&'a ProgramAction, PrevActions<'_>)> {
+        let mut command_start = 0;
+        let mut instance_start = 0;
+        self.actions
+            .iter()
+            .enumerate()
+            .map(move |(position, action)| {
+                let prev_actions = PrevActions {
+                    command_start,
+                    index: self,
+                    instance_start,
+                    position,
+                };
+                match action {
+                    ProgramAction::CommandStart => command_start = position,
+                    ProgramAction::InstanceStart => instance_start = position,
+                    _ => (),
+                }
+                (action, prev_actions)
+            })
+    }
+}
+
+/// Actions before a position
+#[derive(Clone, Copy)]
+pub(crate) struct PrevActions<'a> {
+    command_start: usize,
+    index: &'a ActionIndex<'a>,
+    instance_start: usize,
+    position: usize,
+}
+
+impl<'a> PrevActions<'a> {
+    /// Get the position of the last command start, or 0 if absent
+    pub(crate) fn command_start(self) -> usize {
+        self.command_start
+    }
+
+    /// Get the position of the last instance start, or 0 if absent
+    pub(crate) fn instance_start(self) -> usize {
+        self.instance_start
+    }
+
+    /// Get the position of the first creation of a path, if any
+    pub(crate) fn first_creation(self, path: &Path) -> Option<usize> {
+        self.index
+            .first_creations
+            .get(path)
+            .copied()
+            .filter(|p| *p < self.position)
+    }
+
+    /// Get the actions from the last command start on
+    pub(crate) fn command_actions(self) -> &'a [ProgramAction] {
+        let (actions, _) = self.index.actions.split_at(self.position);
+        let (_, command_actions) = actions.split_at(self.command_start);
+        command_actions
+    }
 }

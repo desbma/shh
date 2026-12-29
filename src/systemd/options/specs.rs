@@ -14,8 +14,8 @@ use crate::{
     cl::HardeningMode,
     strace::INJECTED_FAILURES,
     summarize::{
-        ActivityAddress, LocalPort, NetworkActivityKind, ProgramAction, REFUSED_SYSCALL_ERRNO,
-        SchedulingPolicy, SocketFamily, SocketType, split_at_last,
+        ActivityAddress, LocalPort, NetworkActivityKind, PrevActions, ProgramAction,
+        REFUSED_SYSCALL_ERRNO, SchedulingPolicy, SocketFamily, SocketType,
     },
     systemd::{
         ListOptionValue, OptionDescription,
@@ -685,7 +685,7 @@ impl OptionUpdater for ReadOnlyPaths {
         &self,
         cur_effect: &OptionValueEffect,
         action: &ProgramAction,
-        _prev_actions: &[ProgramAction],
+        _prev_actions: PrevActions<'_>,
     ) -> Option<OptionValueEffect> {
         let action_path = match action {
             ProgramAction::Write(action_path)
@@ -835,7 +835,7 @@ impl OptionUpdater for InaccessiblePaths {
         &self,
         cur_effect: &OptionValueEffect,
         action: &ProgramAction,
-        prev_actions: &[ProgramAction],
+        prev_actions: PrevActions<'_>,
     ) -> Option<OptionValueEffect> {
         let (action_path, action_ro) = match action {
             ProgramAction::Read(action_path)
@@ -863,13 +863,12 @@ impl OptionUpdater for InaccessiblePaths {
         // An entry an earlier command created on its own empty base has no host entry to mount; only a writable
         // base holds such entries
         if !empty_paths.base_ro
-            && split_at_last(prev_actions, &ProgramAction::CommandStart)
-                .0
-                .iter()
-                .any(|a| {
-                    matches!(a, ProgramAction::Create(p)
-                    if new_exception_path.starts_with(p) && empty_paths.covers_for_read(p))
-                })
+            && new_exception_path.ancestors().any(|p| {
+                prev_actions
+                    .first_creation(p)
+                    .is_some_and(|position| position < prev_actions.command_start())
+                    && empty_paths.covers_for_read(p)
+            })
         {
             return None;
         }
@@ -1012,7 +1011,7 @@ impl OptionUpdater for NoExecPaths {
         &self,
         cur_effect: &OptionValueEffect,
         action: &ProgramAction,
-        _prev_actions: &[ProgramAction],
+        _prev_actions: PrevActions<'_>,
     ) -> Option<OptionValueEffect> {
         let action_path = match action {
             ProgramAction::Exec(action_path) | ProgramAction::PivotRoot(action_path) => {
@@ -1224,7 +1223,7 @@ impl OptionUpdater for SocketBindDeny {
         &self,
         cur_effect: &OptionValueEffect,
         action: &ProgramAction,
-        _prev_actions: &[ProgramAction],
+        _prev_actions: PrevActions<'_>,
     ) -> Option<OptionValueEffect> {
         let OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(effect_na)) = cur_effect
         else {
@@ -1327,7 +1326,7 @@ impl OptionUpdater for IpAddressDeny {
         &self,
         cur_effect: &OptionValueEffect,
         action: &ProgramAction,
-        _prev_actions: &[ProgramAction],
+        _prev_actions: PrevActions<'_>,
     ) -> Option<OptionValueEffect> {
         let OptionValueEffect::DenyAction(DeniableAction::NetworkActivity(effect_na)) = cur_effect
         else {

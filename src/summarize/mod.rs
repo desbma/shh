@@ -23,8 +23,8 @@ use nix::libc::pid_t;
 pub(crate) use self::handlers::tests as handler_tests;
 pub(crate) use self::{
     action::{
-        ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, ProgramAction,
-        REFUSED_SYSCALL_ERRNO, SchedulingPolicy, SocketFamily, SocketType, split_at_last,
+        ActionIndex, ActivityAddress, LocalPort, NetworkActivity, NetworkActivityKind, PrevActions,
+        ProgramAction, REFUSED_SYSCALL_ERRNO, SchedulingPolicy, SocketFamily, SocketType,
     },
     handlers::{PathWalk, traverse_path_within},
 };

@@ -10,7 +10,7 @@ use itertools::Itertools as _;
 use super::{ListOptionValue, options::merge_option_paths};
 use crate::{
     cl::HardeningOptions,
-    summarize::ProgramAction,
+    summarize::{ActionIndex, PrevActions, ProgramAction},
     systemd::options::{
         ListMode, OptionDescription, OptionEffect, OptionUpdater, OptionValue, OptionValueEffect,
         OptionWithValue,
@@ -23,6 +23,13 @@ enum ActionOptionEffectCompatibility {
     /// Compatible once the option is replaced by these options
     CompatibleIfChanged(Vec<OptionWithValue>),
     Incompatible,
+}
+
+/// Inputs every option is checked against
+struct ResolutionInputs<'a> {
+    all_actions: ActionIndex<'a>,
+    sandboxed_actions: ActionIndex<'a>,
+    working_dirs: &'a [&'a Path],
 }
 
 /// Merge options into a list, appending those no option of the list absorbs
@@ -41,12 +48,11 @@ fn merge_options(options: &mut Vec<OptionWithValue>, others: Vec<OptionWithValue
 fn update_for_actions(
     subeff: &mut Cow<'_, OptionValueEffect>,
     updater: Option<&dyn OptionUpdater>,
-    actions: &[ProgramAction],
-    check: impl Fn(&OptionValueEffect, &ProgramAction, &[ProgramAction]) -> bool,
+    actions: &ActionIndex<'_>,
+    check: impl Fn(&OptionValueEffect, &ProgramAction, PrevActions<'_>) -> bool,
 ) -> Option<bool> {
     let mut changed = false;
-    for (i, action) in actions.iter().enumerate() {
-        let (prev_actions, _) = actions.split_at(i);
+    for (action, prev_actions) in actions.iter_with_prev() {
         if check(subeff, action, prev_actions) {
             continue;
         }
@@ -70,9 +76,7 @@ fn update_for_actions(
 fn actions_compatible(
     eff: &OptionValueEffect,
     opt: &OptionDescription,
-    all_actions: &[ProgramAction],
-    sandboxed_actions: &[ProgramAction],
-    working_dirs: &[&Path],
+    inputs: &ResolutionInputs<'_>,
     required_paths: &[&Path],
 ) -> ActionOptionEffectCompatibility {
     let updater = opt.updater;
@@ -80,9 +84,9 @@ fn actions_compatible(
     for subeff in &mut subeffs {
         let reaches_all = opt.reaches_unsandboxed_commands || subeff.reaches_every_command();
         let actions = if reaches_all {
-            all_actions
+            &inputs.all_actions
         } else {
-            sandboxed_actions
+            &inputs.sandboxed_actions
         };
         loop {
             let Some(mut changed) = update_for_actions(
@@ -98,7 +102,7 @@ fn actions_compatible(
                 let Some(exceptions_changed) = update_for_actions(
                     subeff,
                     updater,
-                    all_actions,
+                    &inputs.all_actions,
                     OptionValueEffect::keeps_exceptions_mounted,
                 ) else {
                     return ActionOptionEffectCompatibility::Incompatible;
@@ -106,13 +110,14 @@ fn actions_compatible(
                 changed |= exceptions_changed;
             }
             // Checked after the actions, which can add the exceptions keeping the working directory
-            for (path, is_working_dir) in working_dirs
+            for (path, is_working_dir) in inputs
+                .working_dirs
                 .iter()
                 .map(|p| (p, true))
                 .chain(required_paths.iter().map(|p| (p, false)))
             {
                 let kept = if is_working_dir {
-                    subeff.allows_working_dir(path, actions)
+                    subeff.allows_working_dir(path, actions.actions())
                 } else {
                     subeff.keeps_required_path(path)
                 };
@@ -156,23 +161,14 @@ fn resolve_list(
     opt: &OptionDescription,
     list: &ListOptionValue,
     effects: &[OptionValueEffect],
-    actions: &[ProgramAction],
-    sandboxed_actions: &[ProgramAction],
-    working_dirs: &[&Path],
+    inputs: &ResolutionInputs<'_>,
     required_paths: &[&Path],
 ) -> Option<Vec<OptionWithValue>> {
     debug_assert_eq!(list.values.len(), effects.len());
     let mut changed_options = Vec::new();
     let mut enabled_list_vals = Vec::new();
     for (list_val, list_val_eff) in list.values.iter().zip(effects) {
-        let compatible = actions_compatible(
-            list_val_eff,
-            opt,
-            actions,
-            sandboxed_actions,
-            working_dirs,
-            required_paths,
-        );
+        let compatible = actions_compatible(list_val_eff, opt, inputs, required_paths);
         let enable_opt_val = match list.mode {
             ListMode::WhiteList => {
                 matches!(compatible, ActionOptionEffectCompatibility::Incompatible)
@@ -223,6 +219,11 @@ pub(crate) fn resolve(
     );
     log::debug!("{opts:#?}");
 
+    let inputs = ResolutionInputs {
+        all_actions: ActionIndex::new(actions),
+        sandboxed_actions: ActionIndex::new(sandboxed_actions),
+        working_dirs,
+    };
     let mut resolved_opts = Vec::new();
     // Host paths the effects of the values resolved so far require
     let mut required_paths = Vec::new();
@@ -234,14 +235,7 @@ pub(crate) fn resolve(
                     effect,
                     required_paths: value_required_paths,
                 } => {
-                    match actions_compatible(
-                        effect,
-                        opt,
-                        actions,
-                        sandboxed_actions,
-                        working_dirs,
-                        &required_paths,
-                    ) {
+                    match actions_compatible(effect, opt, &inputs, &required_paths) {
                         ActionOptionEffectCompatibility::Compatible => {
                             resolved_opts.push(OptionWithValue {
                                 name: opt.name,
@@ -259,15 +253,8 @@ pub(crate) fn resolve(
                     let OptionValue::List(list) = &opt_value_desc.value else {
                         unreachable!()
                     };
-                    let Some(options) = resolve_list(
-                        opt,
-                        list,
-                        effects,
-                        actions,
-                        sandboxed_actions,
-                        working_dirs,
-                        &required_paths,
-                    ) else {
+                    let Some(options) = resolve_list(opt, list, effects, &inputs, &required_paths)
+                    else {
                         continue;
                     };
                     resolved_opts.extend(options);
@@ -822,6 +809,12 @@ mod tests {
                 actions.push(ProgramAction::Create("/tmp/data".into()));
             }
             actions.push(ProgramAction::Read("/tmp/data".into()));
+            actions.extend([
+                ProgramAction::InstanceStart,
+                ProgramAction::CommandStart,
+                ProgramAction::Create("/tmp/other".into()),
+                ProgramAction::Read("/tmp/other".into()),
+            ]);
             assert_eq!(
                 resolve_strings(&opts, &actions, Path::new("/"), &hardening_opts),
                 expected
@@ -3003,8 +2996,6 @@ mod tests {
             ProgramAction::Create("/tmp/lock".into()),
             ProgramAction::Write("/tmp/lock".into()),
             ProgramAction::Remove("/tmp/lock".into()),
-            ProgramAction::Create("/tmp/lock".into()),
-            ProgramAction::Write("/tmp/lock".into()),
         ];
         assert_eq!(
             resolve_merged_paths(&["InaccessiblePaths"], &actions),
@@ -3096,7 +3087,7 @@ mod tests {
             ProgramAction::Write("/tmp/data".into()),
             ProgramAction::Exec("/tmp/data".into()),
             ProgramAction::Remove("/tmp/data".into()),
-            ProgramAction::Create("/tmp/data/file".into()),
+            ProgramAction::Create("/tmp/data/new".into()),
             ProgramAction::Read("/tmp/data/file".into()),
         ] {
             let mut actions = vec![
@@ -3122,6 +3113,21 @@ mod tests {
             );
             // A creation may open the entry of the earlier command
             actions.insert(actions.len() - 1, ProgramAction::Create("/tmp/data".into()));
+            assert_eq!(
+                resolve_merged_paths(&["InaccessiblePaths"], &actions),
+                ["InaccessiblePaths=-/dev -/etc -/opt -/usr -/var"]
+            );
+        }
+
+        // An access below a directory before its creation does not put the created directory on the host
+        for path in ["/tmp/dir", "/tmp/dir/new"] {
+            let actions = [
+                ProgramAction::CommandStart,
+                ProgramAction::Read("/tmp/dir/old".into()),
+                ProgramAction::Create("/tmp/dir".into()),
+                ProgramAction::CommandStart,
+                ProgramAction::Read(path.into()),
+            ];
             assert_eq!(
                 resolve_merged_paths(&["InaccessiblePaths"], &actions),
                 ["InaccessiblePaths=-/dev -/etc -/opt -/usr -/var"]
