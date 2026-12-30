@@ -1200,6 +1200,58 @@ sleep infinity & wait"#;
             .stdout(predicate::str::contains("started\n"));
     }
 
+    /// Check that a command started by a launcher ignores the same signals when profiled
+    fn assert_profiled_ignored_signals(launcher: impl Fn() -> Command) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut profiled = launcher();
+        profiled
+            .args([&shh_bin(), "run", "-p"])
+            .arg(dir.path().join("profile"))
+            .arg("--");
+        let [direct, profiled] = [launcher(), profiled].map(|mut cmd| {
+            cmd.args(["grep", "SigIgn", "/proc/self/status"])
+                .timeout(Duration::from_secs(60))
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone()
+        });
+        assert_eq!(
+            String::from_utf8(profiled).unwrap(),
+            String::from_utf8(direct).unwrap()
+        );
+    }
+
+    #[test]
+    fn run_inherited_signal_actions() {
+        for script in [
+            r#"exec "$@""#,
+            r#"trap '' PIPE; exec "$@""#,
+            r#"trap '' ALRM; exec "$@""#,
+            r#"trap '' PIPE ALRM; exec "$@""#,
+        ] {
+            assert_profiled_ignored_signals(|| {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", script, "sh"]);
+                cmd
+            });
+        }
+    }
+
+    #[test]
+    fn systemd_run_ignore_sigpipe() {
+        for properties in [&[][..], &["-p", "IgnoreSIGPIPE=no"]] {
+            assert_profiled_ignored_signals(|| {
+                let mut cmd = Command::new("systemd-run");
+                cmd.args(["-P", "-G", "--wait", "-q"])
+                    .args(properties)
+                    .arg("--");
+                cmd
+            });
+        }
+    }
+
     #[test]
     fn systemd_run_waitid_denied() {
         // `shh run` cannot wait for the profiled command

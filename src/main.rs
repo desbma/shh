@@ -17,12 +17,14 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read as _, Write as _},
+    mem::MaybeUninit,
     os::unix::process::CommandExt as _,
     path::{Path, PathBuf},
     process::{self, Command},
+    ptr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, sleep},
     time::Duration,
@@ -32,6 +34,7 @@ use anyhow::Context as _;
 use clap::Parser as _;
 use itertools::Itertools as _;
 use nix::{
+    libc,
     sys::{prctl, signal, signalfd},
     unistd,
 };
@@ -62,6 +65,19 @@ const HANDLED_SIGNALS: [signal::Signal; 15] = [
     signal::SIGIO,
     signal::SIGPWR,
 ];
+
+/// Signal actions `shh` was started with, to give back to the profiled command
+///
+/// Each one is `SIG_ERR` until `read_inherited_actions` sets it
+static INHERITED_ACTIONS: [(signal::Signal, AtomicUsize); 2] = [
+    (signal::SIGPIPE, AtomicUsize::new(libc::SIG_ERR)),
+    (signal::SIGALRM, AtomicUsize::new(libc::SIG_ERR)),
+];
+
+/// Registration of `read_inherited_actions` to run before `main`
+#[used]
+#[unsafe(link_section = ".init_array")]
+static READ_INHERITED_ACTIONS: extern "C" fn() = read_inherited_actions;
 
 /// Time left to the profiled processes to exit, before killing them along with strace
 const STRACE_STOP_DELAY: Duration = Duration::from_secs(5);
@@ -321,15 +337,50 @@ fn exec_losing_privileges<'a>(
     })
 }
 
+/// Fill `INHERITED_ACTIONS` with the current actions
+///
+/// Runs before the Rust runtime is set up: only call `libc` and atomics here
+extern "C" fn read_inherited_actions() {
+    for (sig, inherited) in &INHERITED_ACTIONS {
+        let mut action = MaybeUninit::<libc::sigaction>::uninit();
+        // SAFETY: a null new action changes nothing, and `action` is valid for writes
+        if unsafe { libc::sigaction(*sig as libc::c_int, ptr::null(), action.as_mut_ptr()) } == 0 {
+            // SAFETY: the call succeeded, and initialized `action`
+            let action = unsafe { action.assume_init() };
+            inherited.store(action.sa_sigaction, Ordering::Relaxed);
+        }
+    }
+}
+
+/// List signals in `INHERITED_ACTIONS` that were ignored at startup
+fn inherited_ignored_signals() -> anyhow::Result<Vec<signal::Signal>> {
+    let mut ignored = Vec::new();
+    for (sig, inherited) in &INHERITED_ACTIONS {
+        match inherited.load(Ordering::Relaxed) {
+            libc::SIG_ERR => anyhow::bail!("Inherited action of {sig} was not read"),
+            libc::SIG_IGN => ignored.push(*sig),
+            _ => {}
+        }
+    }
+    Ok(ignored)
+}
+
 /// Build the `shh exec` prefix for the profiled command
 fn launcher_args(
     drop_caps: &[cl::TracerCapability],
+    ignored_signals: &[signal::Signal],
     argv0: Option<&OsStr>,
 ) -> anyhow::Result<Vec<OsString>> {
     let shh_bin = env::current_exe().context("Failed to get current executable path")?;
     let mut args = vec![shh_bin.into_os_string(), "exec".into()];
     if !drop_caps.is_empty() {
         args.extend(["--drop-caps".into(), drop_caps.iter().join(",").into()]);
+    }
+    if !ignored_signals.is_empty() {
+        args.extend([
+            "--ignore-signals".into(),
+            ignored_signals.iter().join(",").into(),
+        ]);
     }
     if let Some(argv0) = argv0 {
         args.push([OsStr::new("--argv0"), argv0].join(OsStr::new("=")));
@@ -339,9 +390,11 @@ fn launcher_args(
 }
 
 /// Replace the current process with a program, started with `argv0` when given, after removing capabilities from its
-/// inheritable and ambient sets and restoring the default action of `SIGALRM`
+/// inheritable and ambient sets, ignoring `ignored_signals`, and giving `SIGALRM` and `SIGPIPE` their default action
+/// otherwise
 fn exec_profiled(
     caps: &[cl::TracerCapability],
+    ignored_signals: Vec<signal::Signal>,
     argv0: Option<&OsStr>,
     program: &OsStr,
     args: &[OsString],
@@ -360,12 +413,22 @@ fn exec_profiled(
         }
         rustix::thread::set_capabilities(None, sets).context("Failed to write capability sets")?;
     }
-    // SAFETY: no function is set as a signal handler
-    unsafe { signal::signal(signal::SIGALRM, signal::SigHandler::SigDfl) }
-        .context("Failed to restore the default action of the alarm signal")?;
     let mut command = Command::new(program);
     if let Some(argv0) = argv0 {
         command.arg0(argv0);
+    }
+    // `exec` gives `SIGPIPE` its default action before it runs this
+    // SAFETY: `signal` is async-signal-safe
+    unsafe {
+        command.pre_exec(move || {
+            if !ignored_signals.contains(&signal::SIGALRM) {
+                signal::signal(signal::SIGALRM, signal::SigHandler::SigDfl)?;
+            }
+            for &sig in &ignored_signals {
+                signal::signal(sig, signal::SigHandler::SigIgn)?;
+            }
+            Ok(())
+        });
     }
     Err(command.args(args).exec()).with_context(|| format!("Failed to execute {program:?}"))
 }
@@ -471,12 +534,19 @@ fn main() -> anyhow::Result<()> {
     // Started under strace, before any other process whose exec the trace would show
     if let cl::Action::Exec {
         drop_caps,
+        ignore_signals,
         argv0,
         program,
         args: program_args,
-    } = &args.action
+    } = args.action
     {
-        return exec_profiled(drop_caps, argv0.as_deref(), program, program_args);
+        return exec_profiled(
+            &drop_caps,
+            ignore_signals,
+            argv0.as_deref(),
+            &program,
+            &program_args,
+        );
     }
 
     // Get versions
@@ -540,7 +610,10 @@ fn main() -> anyhow::Result<()> {
             let state = summarize::ProgramState::new(&working_dir, sysctl_state.ipv6_bindv6only);
 
             // Run strace
-            command.splice(..0, launcher_args(&drop_caps, argv0.as_deref())?);
+            command.splice(
+                ..0,
+                launcher_args(&drop_caps, &inherited_ignored_signals()?, argv0.as_deref())?,
+            );
             let (st, strace_output) = strace::Strace::run(
                 &command,
                 strace_log_path,
@@ -1076,6 +1149,35 @@ mod tests {
                 .to_string(),
             "Failed to move process sys"
         );
+    }
+
+    #[test]
+    fn launcher_args_ignored_signals() {
+        for (ignored_signals, expected) in [
+            (&[][..], &["exec", "--"][..]),
+            (
+                &[signal::SIGPIPE, signal::SIGALRM],
+                &["exec", "--ignore-signals", "SIGPIPE,SIGALRM", "--"],
+            ),
+        ] {
+            assert_eq!(
+                launcher_args(&[], ignored_signals, None).unwrap()[1..],
+                *expected
+            );
+        }
+    }
+
+    #[test]
+    fn unread_inherited_action() {
+        for (sig, action) in &INHERITED_ACTIONS {
+            let saved = action.swap(libc::SIG_ERR, Ordering::Relaxed);
+            let result = inherited_ignored_signals();
+            action.store(saved, Ordering::Relaxed);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!("Inherited action of {sig} was not read")
+            );
+        }
     }
 
     #[test]

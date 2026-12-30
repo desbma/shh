@@ -8,6 +8,7 @@ use std::{
 };
 
 use clap::Parser;
+use nix::sys::signal;
 
 use crate::systemd;
 
@@ -197,6 +198,9 @@ pub(crate) enum Action {
         /// Capabilities to remove
         #[arg(long, value_delimiter = ',')]
         drop_caps: Vec<TracerCapability>,
+        /// Signals to ignore in the program
+        #[arg(long, value_delimiter = ',')]
+        ignore_signals: Vec<signal::Signal>,
         /// Argument 0 of the program
         #[arg(long)]
         argv0: Option<OsString>,
@@ -362,6 +366,25 @@ mod tests {
             ]);
             assert_eq!(result.is_ok(), valid);
         }
+    }
+
+    #[test]
+    fn exec_parses_ignored_signals() {
+        let parse = |signals| {
+            Args::try_parse_from([
+                env!("CARGO_BIN_NAME"),
+                "exec",
+                "--ignore-signals",
+                signals,
+                "--",
+                "true",
+            ])
+        };
+        let Action::Exec { ignore_signals, .. } = parse("SIGPIPE,SIGALRM").unwrap().action else {
+            panic!();
+        };
+        assert_eq!(ignore_signals, [signal::SIGPIPE, signal::SIGALRM]);
+        assert!(parse("PIPE").is_err());
     }
 
     #[test]

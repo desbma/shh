@@ -32,7 +32,8 @@ pub(crate) struct Strace {
 impl Strace {
     /// Start tracing a command, decoding the addresses of its sockets if `decode_sockets` is set
     ///
-    /// The command starts with `SIGALRM` ignored, and has to restore its default action
+    /// The command starts with `SIGALRM` ignored and the default action of `SIGPIPE`, and has to restore the actions
+    /// this process was started with
     pub(crate) fn run(
         command: &[OsString],
         log_path: Option<PathBuf>,
