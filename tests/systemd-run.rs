@@ -1370,6 +1370,32 @@ sleep infinity & wait"#;
     }
 
     #[test]
+    fn run_locale() {
+        // The profiled command gets the locale variables of `shh run`, and strace a fixed locale
+        const SCRIPT: &str = r#"
+            echo "$LANG ${LC_ALL-unset}"
+            strace_pid=$(sed -n 's/^TracerPid:\t//p' "/proc/$$/status")
+            grep -z '^LC_ALL=' "/proc/$strace_pid/environ" | tr '\0' '\n'
+        "#;
+        let dir = tempfile::tempdir().unwrap();
+        for (lc_all, expected) in [
+            (Some("fr_FR.ISO-8859-1"), "fr_FR.ISO-8859-1"),
+            (None, "unset"),
+        ] {
+            Command::new(shh_bin())
+                .args(["run", "-p"])
+                .arg(dir.path().join("profile"))
+                .args(["--", "sh", "-c", SCRIPT])
+                .env("LANG", "fr_FR.UTF-8")
+                .env_remove("LC_ALL")
+                .envs(lc_all.map(|value| ("LC_ALL", value)))
+                .assert()
+                .success()
+                .stdout(format!("fr_FR.UTF-8 {expected}\nLC_ALL=C\n"));
+        }
+    }
+
+    #[test]
     fn merge_profile_data_command_never_started() {
         // Commands that never start do not affect the merged options
         let dir = tempfile::tempdir().unwrap();

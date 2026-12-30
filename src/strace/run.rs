@@ -2,7 +2,8 @@
 
 use std::{
     collections::HashSet,
-    ffi::OsString,
+    env,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, BufReader, IsTerminal as _},
     os::{fd::AsRawFd as _, unix::process::CommandExt as _},
@@ -59,6 +60,13 @@ impl Strace {
             .iter()
             .map(|(syscall, errno)| format!("--inject={syscall}:error={errno}:syscall=getpid"));
 
+        // Without `=`, the option unsets the variable
+        let locale_option = OsStr::new("--env=LC_ALL");
+        let command_locale = match env::var_os("LC_ALL") {
+            Some(locale) => [locale_option, &locale].join(OsStr::new("=")),
+            None => locale_option.to_os_string(),
+        };
+
         let mut strace = Command::new(STRACE_BIN);
         // strace would otherwise kill the command if its tracer takes over 3 s to attach
         // SAFETY: `signal` is async-signal-safe
@@ -106,9 +114,11 @@ impl Strace {
             // strace closes its output in the traced command only if it opened that output by path
             .arg(output_path)
             .args(injections)
+            .arg(command_locale)
             .arg("--")
             .args(command)
-            .env("LANG", "C") // avoids locale side effects
+            // Strace writes translated error descriptions, which may not be valid UTF-8
+            .env("LC_ALL", "C")
             // Reading a terminal from the process group of strace, in the background, would stop the command
             .stdin(if io::stdin().is_terminal() {
                 Stdio::null()
