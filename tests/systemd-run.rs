@@ -1,8 +1,13 @@
 //! These tests run generated options with systemd-run to ensure they are valid
 //! and allow the program to execute normally
 
+#![cfg(test)]
+#![cfg(feature = "test-env-vm")]
+
 #[cfg(test)]
-#[cfg(feature = "test-env-vm")]
+use serial_test::parallel;
+
+#[parallel(root_listing)]
 mod tests {
     use std::{
         env,
@@ -1016,7 +1021,6 @@ sleep infinity & wait"#;
     }
 
     #[test]
-    #[serial(root_listing)]
     fn run_matches_merge_profile_data() {
         // Generate options with `shh run` directly, as when merging profile data, for option sets covering every
         // option kind, from a working directory the options depend on
@@ -2728,16 +2732,6 @@ os.waitpid(pid, 0)
     }
 
     #[test]
-    fn systemd_run_symlinked_efi() {
-        // Write to a file in /var/lib, the target of a symlinked /efi, which ProtectSystem mounts at that target
-        let dir = tempfile::tempdir_in("/var/lib").unwrap();
-        unix::fs::symlink(dir.path(), "/efi").unwrap();
-        let path = dir.path().join("file");
-        profile_and_run(&["touch", path.to_str().unwrap()], false);
-        fs::remove_file("/efi").unwrap();
-    }
-
-    #[test]
     fn systemd_run_create_in_home() {
         // Write to /home or /root themselves, which ProtectHome=tmpfs mounts read only
         for dir in ["/home", "/root"] {
@@ -3582,19 +3576,6 @@ else:
                 || remove_entry(&created),
             );
         }
-    }
-
-    #[test]
-    #[serial(root_listing)]
-    fn systemd_run_exec_created_in_root() {
-        // Copy a static program directly into the root then execute the copy, without reading any symlink of the
-        // root
-        let dir = tempfile::tempdir_in("/var/lib").unwrap();
-        let bin = dir.path().join("copy_exec");
-        compile_c(COPY_EXEC_SRC, &["-static"], &bin);
-        let bin = bin.to_str().unwrap();
-        let copy = Path::new("/shh-test-copy-exec");
-        profile_and_run_creating_paths(&[bin, bin, copy.to_str().unwrap()], &[copy]);
     }
 
     #[test]
@@ -4862,5 +4843,37 @@ echo $! > {pid_file}"#
         user_manager_command("systemctl")
             .args(["stop", HOLDER_UNIT])
             .unwrap();
+    }
+
+    /// Tests creating entries in the root, each run alone
+    // `parallel` applies to every test directly in the parent module, and would let others run during a `serial` one.
+    // Tests start in name order: with a name sorting last, no thread waits for the whole run
+    #[cfg(test)]
+    mod writing_root {
+        use super::*;
+
+        #[test]
+        #[serial(root_listing)]
+        fn systemd_run_exec_created_in_root() {
+            // Copy a static program directly into the root then execute the copy, without reading any symlink of the
+            // root
+            let dir = tempfile::tempdir_in("/var/lib").unwrap();
+            let bin = dir.path().join("copy_exec");
+            compile_c(COPY_EXEC_SRC, &["-static"], &bin);
+            let bin = bin.to_str().unwrap();
+            let copy = Path::new("/shh-test-copy-exec");
+            profile_and_run_creating_paths(&[bin, bin, copy.to_str().unwrap()], &[copy]);
+        }
+
+        #[test]
+        #[serial(root_listing)]
+        fn systemd_run_symlinked_efi() {
+            // Write to a file in /var/lib, the target of a symlinked /efi, which ProtectSystem mounts at that target
+            let dir = tempfile::tempdir_in("/var/lib").unwrap();
+            unix::fs::symlink(dir.path(), "/efi").unwrap();
+            let path = dir.path().join("file");
+            profile_and_run(&["touch", path.to_str().unwrap()], false);
+            fs::remove_file("/efi").unwrap();
+        }
     }
 }
