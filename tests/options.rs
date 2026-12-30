@@ -24,12 +24,7 @@ mod tests {
     }
 
     fn shh_run_options(to_run: &[&str]) -> String {
-        // `--forking` makes `shh run` exit with the status of the command
-        suggested_options(
-            Command::new(shh_bin())
-                .args(["run", "--forking", "--"])
-                .args(to_run),
-        )
+        suggested_options(Command::new(shh_bin()).args(["run", "--"]).args(to_run))
     }
 
     /// Run a profiling command and extract the options it suggests
@@ -139,7 +134,7 @@ mod tests {
         let mut cmd = Command::new("su");
         cmd.args(["--shell", &shh_bin(), "--"])
             .arg(env::var("TEST_USER").unwrap())
-            .args(["run", "--forking", "--", "systemctl", "--user"]);
+            .args(["run", "--", "systemctl", "--user"]);
         assert_snapshot!(suggested_options(&mut cmd));
     }
 

@@ -27,7 +27,7 @@ const HARDENING_FRAGMENT_NAME: &str = "harden";
 /// Profile data directory prefix
 const PROFILE_DATA_DIR_PREFIX: &str = concat!(env!("CARGO_BIN_NAME"), "-profile-data_");
 /// Syscall category and syscalls profiling adds to those of a service
-const PROFILING_SYSCALLS: &str = "@debug capget capset flock getdents64 pipe2 prctl readlink readlinkat signalfd4 unlink unlinkat waitid";
+const PROFILING_SYSCALLS: &str = "@debug capget capset flock getdents64 pipe2 prctl readlink readlinkat signalfd4 tgkill unlink unlinkat waitid";
 /// Command line prefix running the command without sandboxing
 /// See <https://www.freedesktop.org/software/systemd/man/255/systemd.service.html#Command%20lines>
 const UNSANDBOXED_PREFIX: char = '+';
@@ -633,8 +633,9 @@ fn profiling_exec_lines(
         .unwrap_or(false);
     let mut lines = Vec::new();
     let mut profile_data_paths = Vec::new();
-    // In execution order, with whether a profiled instance may stop without having run the commands
+    // In execution order, with whether the command may not have run, or have run without any start command
     for (directive, optional) in [
+        ("ExecCondition", true),
         ("ExecStartPre", false),
         ("ExecStart", false),
         ("ExecStartPost", false),
@@ -675,9 +676,12 @@ fn profiling_exec_lines(
             let index = profile_data_paths.len() + 1;
             let mut profile = format!("%t/{profile_data_dir}/{index:03}");
             log::debug!("Profiling {directive}= command {cmd:?} into {profile:?}");
+            // A failing command would skip the merge
+            let ignore_failure = directive == "ExecStopPost" && !prefixes.contains('-');
             // The prefixes apply to the command through `shh run`
             lines.push(format!(
-                "{directive}={prefixes}{run_cmd} -p {profile}{argv0_arg}{forking_arg} -- {cmd}",
+                "{directive}={failure_prefix}{prefixes}{run_cmd} -p {profile}{argv0_arg}{forking_arg} -- {cmd}",
+                failure_prefix = if ignore_failure { "-" } else { "" },
                 argv0_arg = if argv0.is_some() { " --argv0" } else { "" },
                 forking_arg = if forking && directive == "ExecStart" {
                     " --forking"
@@ -748,7 +752,7 @@ mod tests {
                 .add_file(
                     format!(
                         "[Service]\nPermissionsStartOnly={permissions_start_only}\n\
-                         ExecStopPost=-/bin/i\nExecStop=/bin/g ; +/bin/h\nExecReload=-/bin/f x\n\
+                         ExecStopPost=-/bin/i\nExecStopPost=+/bin/j\nExecStop=/bin/g ; +/bin/h\nExecReload=-/bin/f x\n\
                          ExecStartPost=/bin/e\nExecStart=@/bin/c label y\nExecStart=+/bin/d\n\
                          ExecStartPre=/bin/b\nExecCondition=/bin/a\n"
                     )
@@ -768,24 +772,28 @@ mod tests {
                 .unwrap()
                 .join("\n"),
                 format!(
-                    "ExecStartPre=\n\
+                    "ExecCondition=\n\
+                     ExecCondition=RUN -p %t/DIR/001 -- /bin/a\n\
+                     ExecStartPre=\n\
                      ExecStartPre=+/usr/bin/env rm -f \"/OUT/%n\"\n\
-                     ExecStartPre=RUN -p %t/DIR/001 -- /bin/b\n\
+                     ExecStartPre=RUN -p %t/DIR/002 -- /bin/b\n\
                      ExecStart=\n\
-                     ExecStart=RUN -p %t/DIR/002 --argv0{forking_arg} -- /bin/c label y\n\
-                     ExecStart=+RUN -p %t/DIR/003{forking_arg} -- /bin/d\n\
+                     ExecStart=RUN -p %t/DIR/003 --argv0{forking_arg} -- /bin/c label y\n\
+                     ExecStart=+RUN -p %t/DIR/004{forking_arg} -- /bin/d\n\
                      ExecStartPost=\n\
                      {move_line}\
-                     ExecStartPost=RUN -p %t/DIR/004 -- /bin/e\n\
+                     ExecStartPost=RUN -p %t/DIR/005 -- /bin/e\n\
                      ExecReload=\n\
-                     ExecReload=-RUN -p %t/DIR/005 -- /bin/f x\n\
+                     ExecReload=-RUN -p %t/DIR/006 -- /bin/f x\n\
                      ExecStop=\n\
-                     ExecStop=RUN -p %t/DIR/006 -- /bin/g\n\
-                     ExecStop=+RUN -p %t/DIR/007 -- /bin/h\n\
+                     ExecStop=RUN -p %t/DIR/007 -- /bin/g\n\
+                     ExecStop=+RUN -p %t/DIR/008 -- /bin/h\n\
                      ExecStopPost=\n\
-                     ExecStopPost=-RUN -p %t/DIR/008 -- /bin/i\n\
-                     ExecStopPost=MERGE -o %t/DIR/profile {marker}%t/DIR/001 %t/DIR/002 +%t/DIR/003 {marker}%t/DIR/004 \
-                     {marker}?%t/DIR/005 {marker}?%t/DIR/006 +?%t/DIR/007 {marker}?%t/DIR/008\n\
+                     ExecStopPost=-RUN -p %t/DIR/009 -- /bin/i\n\
+                     ExecStopPost=-+RUN -p %t/DIR/010 -- /bin/j\n\
+                     ExecStopPost=MERGE -o %t/DIR/profile {marker}?%t/DIR/001 {marker}%t/DIR/002 %t/DIR/003 \
+                     +%t/DIR/004 {marker}%t/DIR/005 {marker}?%t/DIR/006 {marker}?%t/DIR/007 +?%t/DIR/008 \
+                     {marker}?%t/DIR/009 +?%t/DIR/010\n\
                      ExecStopPost=-+/usr/bin/env mv %t/DIR/profile \"/OUT/%n\""
                 )
             );

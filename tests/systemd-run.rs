@@ -305,7 +305,7 @@ sleep infinity & wait"#;
     const TRACER_CAPS_PROPERTY: &str = "AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH";
 
     /// Unit property relaxing a syscall filter as `shh service start-profile` does
-    const PROFILING_SYSCALL_FILTER_PROPERTY: &str = "SystemCallFilter=@debug capget capset flock getdents64 pipe2 prctl readlink readlinkat signalfd4 waitid";
+    const PROFILING_SYSCALL_FILTER_PROPERTY: &str = "SystemCallFilter=@debug capget capset flock getdents64 pipe2 prctl readlink readlinkat signalfd4 tgkill waitid";
 
     /// `shh run` arguments starting the command without the capabilities of `TRACER_CAPS_PROPERTY`
     const DROP_TRACER_CAPS_ARGS: [&str; 2] = ["--drop-caps", "sys_ptrace,dac_read_search"];
@@ -1130,14 +1130,14 @@ sleep infinity & wait"#;
         let mut shh = process::Command::new(shh_bin())
             .args(["run", "--forking", "-p"])
             .arg(&profile)
-            .args(["--", "sh", "-c", "exec 3<&0; cat <&3 & exit 3"])
+            .args(["--", "sh", "-c", "exec 3<&0; cat <&3 & exit 143"])
             .stdin(process::Stdio::piped())
             .stderr(process::Stdio::null())
             .spawn()
             .unwrap();
         let stdin = shh.stdin.take().unwrap();
         wait_until(|| shh.try_wait().unwrap().is_some());
-        assert_eq!(shh.wait().unwrap().code(), Some(3));
+        assert_eq!(shh.wait().unwrap().code(), Some(143));
         assert!(matches!(
             fs::File::open(&profile).unwrap().try_lock_shared(),
             Err(fs::TryLockError::WouldBlock)
@@ -1147,11 +1147,31 @@ sleep infinity & wait"#;
     }
 
     #[test]
-    fn run_forking_signal_exit_code() {
-        Command::new(shh_bin())
-            .args(["run", "--forking", "--", "sh", "-c", "kill -KILL $$"])
+    fn run_exit_status() {
+        let assert = Command::new(shh_bin())
+            .args(["run", "--", "sh", "-c", "exit 143"])
             .assert()
-            .code(137);
+            .code(143);
+        assert!(!suggested_options(&assert.get_output().stdout).is_empty());
+    }
+
+    #[test]
+    fn run_signal_exit() {
+        // Signals `shh run` handles, ignores, catches, and whose action cannot be set
+        for sig in [libc::SIGTERM, libc::SIGPIPE, libc::SIGSEGV, libc::SIGKILL] {
+            for run_args in [&[][..], &["--forking"]] {
+                let output = process::Command::new(shh_bin())
+                    .arg("run")
+                    .args(run_args)
+                    .args(["--", "sh", "-c", &format!("ulimit -c 0; kill -{sig} $$")])
+                    .stderr(process::Stdio::null())
+                    .output()
+                    .unwrap();
+                assert_eq!(output.status.signal(), Some(sig));
+                assert!(!output.status.core_dumped());
+                assert!(!suggested_options(&output.stdout).is_empty());
+            }
+        }
     }
 
     #[test]
@@ -1187,17 +1207,17 @@ sleep infinity & wait"#;
     #[test]
     fn run_strace_slow_attach() {
         let dir = tempfile::tempdir().unwrap();
-        Command::new(shh_bin())
+        let assert = Command::new(shh_bin())
             .env(
                 "PATH",
                 write_command_stub(dir.path(), "strace", ALARMED_STRACE_SCRIPT),
             )
-            .args(["run", "--forking", "--", "sh", "-c"])
+            .args(["run", "--", "sh", "-c"])
             .arg("echo started; kill -ALRM $$")
             .timeout(Duration::from_secs(60))
             .assert()
-            .code(142)
             .stdout(predicate::str::contains("started\n"));
+        assert_eq!(assert.get_output().status.signal(), Some(libc::SIGALRM));
     }
 
     /// Check that a command started by a launcher ignores the same signals when profiled
@@ -1268,12 +1288,24 @@ sleep infinity & wait"#;
     #[test]
     fn run_pid_namespace() {
         // `/proc` shows the PIDs of the parent namespace
-        Command::new("unshare")
-            .args(["--map-root-user", "--pid", "--fork", "--kill-child"])
-            .args([&shh_bin(), "run", "--", "true"])
-            .timeout(Duration::from_secs(60))
+        // The init process of a PID namespace cannot die of a signal it sends itself
+        for (script, code) in [("exit 0", 0), ("kill -TERM $$", 143)] {
+            Command::new("unshare")
+                .args(["--map-root-user", "--pid", "--fork", "--kill-child"])
+                .args([&shh_bin(), "run", "--", "sh", "-c", script])
+                .timeout(Duration::from_secs(60))
+                .assert()
+                .code(code);
+        }
+    }
+
+    #[test]
+    fn systemd_run_exit_status() {
+        Command::new("systemd-run")
+            .args(["-P", "-G", "--wait", "-q", "--"])
+            .args([&shh_bin(), "run", "--", "sh", "-c", "exit 3"])
             .assert()
-            .success();
+            .code(3);
     }
 
     #[test]
@@ -1347,7 +1379,7 @@ sleep infinity & wait"#;
     fn run_terminal_interrupt() {
         // Ctrl+C in a terminal, reaching a process the profiled command has started
         let dir = tempfile::tempdir().unwrap();
-        let cmd = r#"exec "$SHH" run -p "$PROFILE" -- sh -c '(trap "echo interrupted; exit" INT; echo ready; while true; do sleep 0.1; done); :'"#;
+        let cmd = r#"exec "$SHH" run -p "$PROFILE" -- sh -c 'trap "trap - INT; kill -INT $$" INT; (trap "echo interrupted; exit" INT; echo ready; while true; do sleep 0.1; done); :'"#;
         let mut script = process::Command::new("timeout")
             // A shell cannot trap a signal ignored when it starts
             .args(["60", "env", "--default-signal=INT"])
@@ -1363,7 +1395,8 @@ sleep infinity & wait"#;
         assert!(stdout.any(|l| l.unwrap().contains("ready")));
         script.stdin.as_mut().unwrap().write_all(b"\x03").unwrap();
         assert!(stdout.any(|l| l.unwrap().contains("interrupted")));
-        assert!(script.wait().unwrap().success());
+        // The shell of the profiled command dies of the signal, which `script` exits with
+        assert_eq!(script.wait().unwrap().code(), Some(130));
     }
 
     #[test]
@@ -1404,7 +1437,8 @@ sleep infinity & wait"#;
         let stdout = BufReader::new(timeout.stdout.take().unwrap());
         let shh_pid = stdout.lines().next().unwrap().unwrap();
         Command::new("kill").arg(shh_pid).unwrap();
-        assert!(timeout.wait().unwrap().success());
+        // `timeout` dies of the signal its command dies of
+        assert_eq!(timeout.wait().unwrap().signal(), Some(libc::SIGTERM));
     }
 
     #[test]
@@ -4598,6 +4632,34 @@ if libc.syscall(SYS_perf_event_open, attr, int(sys.argv[1]), -1, -1, 0) < 0:
             dir.path(),
         );
         check_stop(UNIT, &log, &profile, "ready\nSIGQUIT\ndone\n");
+    }
+
+    #[test]
+    fn systemd_run_stop_signal_result() {
+        // A unit whose command dies of the stop signal, which the service manager reads as a clean exit, and whose
+        // syscall filter denies the call ending `shh run` the same way, relaxed as `shh service start-profile` does
+        const UNIT: &str = "shh-test-stop-signal-result";
+        let dir = tempfile::tempdir().unwrap();
+        let result = dir.path().join("result").to_str().unwrap().to_owned();
+        start_profiled_unit(
+            UNIT,
+            &shh_bin(),
+            &[
+                "SystemCallFilter=~tgkill",
+                PROFILING_SYSCALL_FILTER_PROPERTY,
+                &format!(
+                    r#"ExecStopPost=/bin/sh -c "echo $$SERVICE_RESULT $$EXIT_CODE $$EXIT_STATUS > {result}""#
+                ),
+            ],
+            &[],
+            &["sh", "-c", r#"echo ready > "$0"; exec sleep infinity"#],
+            dir.path(),
+        );
+        Command::new("systemctl").args(["stop", UNIT]).unwrap();
+        assert_eq!(
+            fs::read_to_string(&result).unwrap(),
+            "success killed TERM\n"
+        );
     }
 
     #[test]

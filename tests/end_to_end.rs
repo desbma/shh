@@ -805,11 +805,11 @@ mod tests {
         assert_systemctl_succeeds("reload", service_name);
         wait_written(service_name, &file_paths[0]);
         assert_systemctl_succeeds("stop", service_name);
-        let output = Command::new("systemctl")
+        Command::new("systemctl")
             .args(["show", "-p", "Result", service_name])
-            .output()
-            .unwrap();
-        assert_eq!(output.stdout, b"Result=success\n");
+            .assert()
+            .success()
+            .stdout("Result=success\n");
         for path in &file_paths {
             assert_eq!(fs::read_to_string(path).unwrap(), "x\n");
         }
@@ -820,6 +820,123 @@ mod tests {
         );
         fs::remove_dir_all(&dir).unwrap();
         remove_unit(&unit_path);
+    }
+
+    #[test]
+    fn profile_exec_condition() {
+        // The condition reads a file its unit does not otherwise access, and skips the start once the file is removed,
+        // while profiled too
+        let service_name = "shh-condition-test";
+        let dir = format!("/var/tmp/{service_name}");
+        let flag_path = format!("{dir}/flag");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&flag_path, "").unwrap();
+        // Ready only once the command runs, as it notifies itself
+        let unit_path = install_unit(
+            service_name,
+            &format!(
+                "[Service]\nType=notify\nNotifyAccess=all\nExecCondition=/usr/bin/test -e {flag_path}\n\
+                 ExecStart=/bin/sh -c 'systemd-notify --ready && exec sleep infinity'\n"
+            ),
+        );
+
+        harden_service(&[service_name], || (), &[vec![]]);
+
+        assert_systemctl_succeeds("stop", service_name);
+        fs::remove_dir_all(&dir).unwrap();
+        start_profile(service_name, &["--no-restart"]);
+        daemon_reload();
+        // A unit another one references stays loaded once skipped, with the result of its start
+        let holder_name = format!("{service_name}-holder");
+        Command::new("systemd-run")
+            .args(["-q", "--unit", &holder_name, "-p"])
+            .arg(format!("After={service_name}.service"))
+            .args(["sleep", "infinity"])
+            .assert()
+            .success();
+        assert_systemctl_succeeds("start", service_name);
+        Command::new("systemctl")
+            .args(["show", "-p", "ActiveState", "-p", "ConditionResult"])
+            .arg(service_name)
+            .assert()
+            .success()
+            .stdout("ActiveState=inactive\nConditionResult=no\n");
+        Command::new(shh_bin())
+            .args(["service", "finish-profile", service_name, "--no-restart"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "Missing profile \"{}/{service_name}.service\"",
+                profiles_dir(service_name)
+            )));
+
+        assert_systemctl_succeeds("stop", &holder_name);
+        assert_service_command_succeeds(
+            Command::new(shh_bin()).args(["service", "reset", service_name]),
+            service_name,
+        );
+        remove_unit(&unit_path);
+    }
+
+    #[test]
+    fn profile_failing_commands() {
+        // Failing commands act on a profiled unit as without profiling, but for `ExecStopPost=` ones, and a main command
+        // dying of the stop signal is a clean exit under a syscall filter denying a call profiling makes for it
+        let service_name = "shh-failing-test";
+        let dir = format!("/var/lib/{service_name}");
+        let [fail_start_path, reloaded_path] =
+            ["fail_start", "reloaded"].map(|name| format!("{dir}/{name}"));
+        fs::create_dir_all(&dir).unwrap();
+        // Ready only once the command runs, as it notifies itself
+        let unit_path = install_unit(
+            service_name,
+            &format!(
+                "[Service]\nType=notify\nNotifyAccess=all\nSystemCallFilter=~tgkill\n\
+                 ExecStartPre=/bin/sh -c '! [ -e {fail_start_path} ]'\n\
+                 ExecStart=/bin/sh -c 'systemd-notify --ready && exec sleep infinity'\n\
+                 ExecReload=/bin/sh -c 'ls /home; exit 1'\nExecReload=/bin/sh -c 'echo x > {reloaded_path}'\n\
+                 ExecStopPost=/bin/false\n"
+            ),
+        );
+        let assert_systemctl_fails = |verb: &str| {
+            Command::new("systemctl")
+                .args([verb, service_name])
+                .assert()
+                .failure();
+        };
+
+        start_profile(service_name, &[]);
+        wait_active(service_name);
+        assert_systemctl_fails("reload");
+        assert!(!fs::exists(&reloaded_path).unwrap());
+        assert_systemctl_succeeds("stop", service_name);
+        Command::new("systemctl")
+            .args(["show", "-p", "Result", service_name])
+            .assert()
+            .success()
+            .stdout("Result=success\n");
+        finish_profile_without_restart(service_name)
+            .stderr(predicate::str::contains("ProtectHome=read-only"));
+
+        fs::write(&fail_start_path, "").unwrap();
+        start_profile(service_name, &["--no-restart"]);
+        daemon_reload();
+        assert_systemctl_fails("start");
+        Command::new(shh_bin())
+            .args(["service", "finish-profile", service_name, "--no-restart"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "{service_name}.service failed while profiled"
+            )));
+
+        assert_service_command_succeeds(
+            Command::new(shh_bin()).args(["service", "reset", service_name]),
+            service_name,
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        remove_unit(&unit_path);
+        assert_systemctl_succeeds("reset-failed", service_name);
     }
 
     #[test]

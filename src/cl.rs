@@ -14,7 +14,7 @@ use crate::systemd;
 
 /// Prefix of an unsandboxed command's profile data path
 pub(crate) const UNSANDBOXED_PATH_PREFIX: &str = "+";
-/// Prefix of a profile data path whose command may not have run, after `UNSANDBOXED_PATH_PREFIX`
+/// Prefix of an optional profile data path, after `UNSANDBOXED_PATH_PREFIX`
 pub(crate) const OPTIONAL_PATH_PREFIX: &str = "?";
 
 /// Command line arguments
@@ -59,7 +59,7 @@ pub(crate) struct ProfileDataPath {
     pub path: PathBuf,
     /// The service manager runs the command without sandboxing
     pub unsandboxed: bool,
-    /// The command may not have run
+    /// The command may not have run, or may have run without any start command of the service
     pub optional: bool,
 }
 
@@ -222,7 +222,8 @@ pub(crate) enum Action {
         #[arg(short, long)]
         output_path: Option<PathBuf>,
         /// Profile data paths, in service command execution order, each prefixed with '+' if the service manager
-        /// runs its command without sandboxing, then with '?' to accept a missing file, if its command may not have run
+        /// runs its command without sandboxing, then with '?' to accept a missing file, if its command may not have run,
+        /// or may have run without any start command of the service
         #[arg(required = true)]
         paths: Vec<ProfileDataPath>,
     },

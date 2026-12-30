@@ -13,14 +13,15 @@ mod systemd;
 mod extras;
 
 use std::{
+    convert::Infallible,
     env,
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read as _, Write as _},
     mem::MaybeUninit,
-    os::unix::process::CommandExt as _,
+    os::unix::process::{CommandExt as _, ExitStatusExt as _},
     path::{Path, PathBuf},
-    process::{self, Command},
+    process::{self, Command, ExitStatus},
     ptr,
     sync::{
         Arc,
@@ -191,7 +192,32 @@ fn handle_signals(
     Ok(())
 }
 
-/// Continue in a child process, the current one exiting with the status written to the returned pipe
+/// End the current process as a command did, with the same exit code, or by the same signal if possible
+fn end_as_command(status: ExitStatus) -> anyhow::Result<Infallible> {
+    if let Some(code) = status.code() {
+        process::exit(code);
+    }
+    let sig_number = status
+        .signal()
+        .with_context(|| format!("Unexpected status of the profiled command: {status:?}"))?;
+    let sig = signal::Signal::try_from(sig_number)?;
+    // Only the core dump of the command is relevant
+    prctl::set_dumpable(false).context("Failed to disable core dumps")?;
+    // The action of `SIGKILL` cannot be set
+    if sig != signal::SIGKILL {
+        // SAFETY: the default action runs no handler
+        unsafe { signal::signal(sig, signal::SigHandler::SigDfl) }
+            .with_context(|| format!("Failed to restore the default action of {sig}"))?;
+    }
+    signal::raise(sig).with_context(|| format!("Failed to raise {sig}"))?;
+    signal::SigSet::from(sig)
+        .thread_unblock()
+        .with_context(|| format!("Failed to unblock {sig}"))?;
+    // The init process of a PID namespace ignores the signals it sends itself
+    process::exit(128 + sig_number)
+}
+
+/// Continue in a child process; end the parent with the command status written to the returned pipe
 ///
 /// No other thread may run, as the child would not have it
 fn fork_until_status() -> anyhow::Result<io::PipeWriter> {
@@ -205,7 +231,7 @@ fn fork_until_status() -> anyhow::Result<io::PipeWriter> {
             reader
                 .read_exact(&mut status)
                 .context("Failed to read the status of the profiled command")?;
-            process::exit(i32::from_ne_bytes(status))
+            match end_as_command(ExitStatus::from_raw(i32::from_ne_bytes(status)))? {}
         }
         unistd::ForkResult::Child => Ok(writer),
     }
@@ -215,7 +241,7 @@ fn fork_until_status() -> anyhow::Result<io::PipeWriter> {
 fn send_command_status(st: &strace::Strace, mut writer: io::PipeWriter) -> anyhow::Result<()> {
     let status = st.wait_command()?;
     writer
-        .write_all(&status.to_ne_bytes())
+        .write_all(&status.into_raw().to_ne_bytes())
         .context("Failed to write to pipe")
 }
 
@@ -709,6 +735,7 @@ fn main() -> anyhow::Result<()> {
                 systemd::report_options(resolved_opts);
             }
             anyhow::ensure!(started, "The profiled command never started");
+            end_as_command(st.wait_command()?)?;
         }
         cl::Action::MoveProfilingProcesses => {
             let membership = cgroup_membership()?;
@@ -726,7 +753,7 @@ fn main() -> anyhow::Result<()> {
                 .validate()
                 .context("Invalid command line options")?;
 
-            // An instance started before its unit was profiled has no profile but those of optional commands
+            // An instance that ran no start command while profiled has only optional command profiles
             let required_exist = paths
                 .iter()
                 .filter(|p| !p.optional)
@@ -737,7 +764,9 @@ fn main() -> anyhow::Result<()> {
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
             if !required_exist.is_empty() && !required_exist.contains(&true) {
-                log::info!("No required profile data, the service instance was not profiled");
+                log::info!(
+                    "No required profile data, the service instance ran no start command while profiled"
+                );
                 return Ok(());
             }
 
@@ -862,8 +891,9 @@ fn main() -> anyhow::Result<()> {
                 let exit_result = instance
                     .property("Result")
                     .context("Failed to get service result")?;
+                // A skipped start leaves the profile of an earlier one
                 anyhow::ensure!(
-                    exit_result == "success",
+                    matches!(exit_result.as_str(), "success" | "exec-condition"),
                     "{unit_name} failed while profiled with result {exit_result:?}, see its error output",
                     unit_name = instance.unit_name()
                 );

@@ -6,9 +6,12 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, BufReader, IsTerminal as _},
-    os::{fd::AsRawFd as _, unix::process::CommandExt as _},
+    os::{
+        fd::AsRawFd as _,
+        unix::process::{CommandExt as _, ExitStatusExt as _},
+    },
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::Arc,
     thread,
 };
@@ -161,17 +164,16 @@ impl Strace {
             .context("Failed to signal the process group of the profiled command")
     }
 
-    /// Wait for the profiled command to exit, leaving it unreaped, and return its exit code, or 128 plus the number of
-    /// the signal that killed it
-    pub(crate) fn wait_command(&self) -> anyhow::Result<i32> {
+    /// Wait for the profiled command to exit, leaving it unreaped
+    pub(crate) fn wait_command(&self) -> anyhow::Result<ExitStatus> {
         let status = wait::waitid(
             wait::Id::Pid(self.command_pid()),
             wait::WaitPidFlag::WEXITED | wait::WaitPidFlag::WNOWAIT,
         )
         .context("Failed to wait for the profiled command")?;
         match status {
-            wait::WaitStatus::Exited(_, code) => Ok(code),
-            wait::WaitStatus::Signaled(_, sig, _) => Ok(128 + sig as i32),
+            wait::WaitStatus::Exited(_, code) => Ok(ExitStatus::from_raw(code << 8)),
+            wait::WaitStatus::Signaled(_, sig, _) => Ok(ExitStatus::from_raw(sig as i32)),
             _ => anyhow::bail!("Unexpected status of the profiled command: {status:?}"),
         }
     }
@@ -236,6 +238,20 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     use super::*;
+
+    #[test]
+    fn wait_command_status() {
+        for (script, code, sig) in [
+            ("exit 3", Some(3), None),
+            ("kill -KILL $$", None, Some(signal::SIGKILL as i32)),
+        ] {
+            let st = Strace {
+                command: Command::new("sh").args(["-c", script]).spawn().unwrap(),
+            };
+            let status = st.wait_command().unwrap();
+            assert_eq!((status.code(), status.signal()), (code, sig));
+        }
+    }
 
     #[test]
     fn log_lines_command_exit_before_pipe_open() {
