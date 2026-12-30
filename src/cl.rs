@@ -191,8 +191,7 @@ pub(crate) enum Action {
         #[arg(long, hide = true)]
         forking: bool,
     },
-    /// Replace this process with a command, with another argv[0] or without some capabilities in its inheritable and
-    /// ambient sets
+    /// Replace this process with a command, changing what it would get from strace
     #[command(hide = true)]
     Exec {
         /// Capabilities to remove

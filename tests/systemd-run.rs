@@ -262,6 +262,15 @@ fi
 PATH=${PATH#*:} exec strace \"$@\"
 ";
 
+    /// Shell wrapper around the next strace in `PATH` that, when tracing a command, first sends itself `SIGALRM`
+    const ALARMED_STRACE_SCRIPT: &str = "#!/bin/sh
+if [ \"$1\" != --version ]
+then
+    kill -ALRM $$
+fi
+PATH=${PATH#*:} exec strace \"$@\"
+";
+
     /// Python script writing the name of each signal it receives to a log file, until a stop signal and the signal
     /// following it within 1 s, if any
     const LOG_SIGNALS_SCRIPT: &str = "
@@ -1096,12 +1105,12 @@ sleep infinity & wait"#;
         };
         wait_until(exited);
         Command::new("kill")
-            .args(["-HUP", &shh.id().to_string()])
+            .args(["-ALRM", &shh.id().to_string()])
             .unwrap();
         wait_until(|| {
             fs::read_to_string(&log)
                 .unwrap()
-                .contains("SIGHUP not relayed, the profiled command has exited")
+                .contains("SIGALRM not relayed, the profiled command has exited")
         });
         assert!(exited());
         // Closes the standard input first
@@ -1169,6 +1178,22 @@ sleep infinity & wait"#;
             .stderr(predicate::str::contains(
                 "The profiled command never started",
             ));
+    }
+
+    #[test]
+    fn run_strace_slow_attach() {
+        let dir = tempfile::tempdir().unwrap();
+        Command::new(shh_bin())
+            .env(
+                "PATH",
+                write_command_stub(dir.path(), "strace", ALARMED_STRACE_SCRIPT),
+            )
+            .args(["run", "--forking", "--", "sh", "-c"])
+            .arg("echo started; kill -ALRM $$")
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .code(142)
+            .stdout(predicate::str::contains("started\n"));
     }
 
     #[test]

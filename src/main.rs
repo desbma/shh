@@ -321,45 +321,48 @@ fn exec_losing_privileges<'a>(
     })
 }
 
-/// Build the command line prefix running the profiled command through `shh exec`, empty if the command needs none
+/// Build the `shh exec` prefix for the profiled command
 fn launcher_args(
     drop_caps: &[cl::TracerCapability],
     argv0: Option<&OsStr>,
 ) -> anyhow::Result<Vec<OsString>> {
-    if drop_caps.is_empty() && argv0.is_none() {
-        return Ok(Vec::new());
-    }
     let shh_bin = env::current_exe().context("Failed to get current executable path")?;
     let mut args = vec![shh_bin.into_os_string(), "exec".into()];
     if !drop_caps.is_empty() {
         args.extend(["--drop-caps".into(), drop_caps.iter().join(",").into()]);
     }
     if let Some(argv0) = argv0 {
-        let mut arg = OsString::from("--argv0=");
-        arg.push(argv0);
-        args.push(arg);
+        args.push([OsStr::new("--argv0"), argv0].join(OsStr::new("=")));
     }
     args.push("--".into());
     Ok(args)
 }
 
 /// Replace the current process with a program, started with `argv0` when given, after removing capabilities from its
-/// inheritable and ambient sets
-fn exec_without_caps(
+/// inheritable and ambient sets and restoring the default action of `SIGALRM`
+fn exec_profiled(
     caps: &[cl::TracerCapability],
     argv0: Option<&OsStr>,
     program: &OsStr,
     args: &[OsString],
 ) -> anyhow::Result<()> {
-    let mut sets = rustix::thread::capabilities(None).context("Failed to read capability sets")?;
-    for cap in caps {
-        // Removing a capability from the inheritable set also removes it from the ambient set
-        sets.inheritable.remove(match cap {
-            cl::TracerCapability::SysPtrace => rustix::thread::CapabilitySet::SYS_PTRACE,
-            cl::TracerCapability::DacReadSearch => rustix::thread::CapabilitySet::DAC_READ_SEARCH,
-        });
+    if !caps.is_empty() {
+        let mut sets =
+            rustix::thread::capabilities(None).context("Failed to read capability sets")?;
+        for cap in caps {
+            // Removing a capability from the inheritable set also removes it from the ambient set
+            sets.inheritable.remove(match cap {
+                cl::TracerCapability::SysPtrace => rustix::thread::CapabilitySet::SYS_PTRACE,
+                cl::TracerCapability::DacReadSearch => {
+                    rustix::thread::CapabilitySet::DAC_READ_SEARCH
+                }
+            });
+        }
+        rustix::thread::set_capabilities(None, sets).context("Failed to write capability sets")?;
     }
-    rustix::thread::set_capabilities(None, sets).context("Failed to write capability sets")?;
+    // SAFETY: no function is set as a signal handler
+    unsafe { signal::signal(signal::SIGALRM, signal::SigHandler::SigDfl) }
+        .context("Failed to restore the default action of the alarm signal")?;
     let mut command = Command::new(program);
     if let Some(argv0) = argv0 {
         command.arg0(argv0);
@@ -473,7 +476,7 @@ fn main() -> anyhow::Result<()> {
         args: program_args,
     } = &args.action
     {
-        return exec_without_caps(drop_caps, argv0.as_deref(), program, program_args);
+        return exec_profiled(drop_caps, argv0.as_deref(), program, program_args);
     }
 
     // Get versions
@@ -537,9 +540,7 @@ fn main() -> anyhow::Result<()> {
             let state = summarize::ProgramState::new(&working_dir, sysctl_state.ipv6_bindv6only);
 
             // Run strace
-            let launcher = launcher_args(&drop_caps, argv0.as_deref())?;
-            let wrapped = !launcher.is_empty();
-            command.splice(..0, launcher);
+            command.splice(..0, launcher_args(&drop_caps, argv0.as_deref())?);
             let (st, strace_output) = strace::Strace::run(
                 &command,
                 strace_log_path,
@@ -578,12 +579,9 @@ fn main() -> anyhow::Result<()> {
                 Some((_, profile_writer)) => profile_writer.append(action),
                 None => Ok(()),
             };
-            let actions = if wrapped {
+            let actions =
                 summarize::summarize_with_sink(summarize::skip_launcher(logs), state, sink)
-            } else {
-                summarize::summarize_with_sink(logs, state, sink)
-            }
-            .context("Failed to summarize syscalls")?;
+                    .context("Failed to summarize syscalls")?;
             log::debug!("{actions:?}");
             if let Some(status_thread) = status_thread {
                 // The command has exited, but its status may not be written yet

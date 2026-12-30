@@ -30,6 +30,8 @@ pub(crate) struct Strace {
 
 impl Strace {
     /// Start tracing a command, decoding the addresses of its sockets if `decode_sockets` is set
+    ///
+    /// The command starts with `SIGALRM` ignored, and has to restore its default action
     pub(crate) fn run(
         command: &[OsString],
         log_path: Option<PathBuf>,
@@ -57,8 +59,18 @@ impl Strace {
             .iter()
             .map(|(syscall, errno)| format!("--inject={syscall}:error={errno}:syscall=getpid"));
 
+        let mut strace = Command::new(STRACE_BIN);
+        // strace would otherwise kill the command if its tracer takes over 3 s to attach
+        // SAFETY: `signal` is async-signal-safe
+        unsafe {
+            strace.pre_exec(|| {
+                signal::signal(signal::SIGALRM, signal::SigHandler::SigIgn)?;
+                Ok(())
+            });
+        }
+
         // Start process
-        let child = Command::new(STRACE_BIN)
+        let child = strace
             .process_group(0) // set dedicated process group for easy signal handling, without affecting the shh process
             .args([
                 "--daemonize=grandchild",
