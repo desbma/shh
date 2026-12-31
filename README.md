@@ -32,13 +32,34 @@ SHH can generate an optimal set of hardening options for each of your services, 
 - [Changelog](CHANGELOG.md)
 - [Currently supported systemd options](systemd_options.md)
 
+## Compatibility
+
+| Component | Supported versions |
+| --- | --- |
+| systemd | **252 to 263** \* |
+| strace | **6.6 or newer** |
+| Linux kernel | Any version supported by the installed systemd |
+
+\* Newer versions usually work, but are not validated yet.
+
+`shh` only generates options that suit the systemd and kernel versions in use.
+
+> [!NOTE]
+> The following distributions are covered by end-to-end tests in CI:
+>
+> - Debian 13 (Trixie)
+> - Debian unstable (Sid)
+> - Ubuntu 24.04 LTS (Noble)
+> - Ubuntu 26.04 LTS (Resolute)
+> - Arch Linux
+>
+> Others are expected to work too, if they meet the requirements above.
+
 ## Installation
 
 ### Dependencies
 
-Strace needs to be installed and its executable reachable in `PATH`. **Strace version >= 6.6 is currently required.**
-
-**Systemd 252 to 263 is supported.** Newer versions usually work but are not validated yet.
+Strace needs to be installed and its executable reachable in `PATH`.
 
 ### From source
 
