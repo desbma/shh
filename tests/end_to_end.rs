@@ -1201,6 +1201,44 @@ mod tests {
     }
 
     #[test]
+    fn profile_runtime_directory_variable() {
+        // The command gets only the runtime directories of its unit, in its environment and in its expanded arguments
+        let service_name = "shh-runtime-directory-test";
+        let unit_path = format!("/run/systemd/system/{service_name}.service");
+        let ready_path = format!("/tmp/{service_name}");
+        for (settings, expected) in [
+            ("", "unset [] 0\n"),
+            (
+                "RuntimeDirectory=shh-rd-test/b shh-rd-test-c:shh-rd-link\nRuntimeDirectory=shh-rd-test",
+                "/run/shh-rd-test:/run/shh-rd-test/b:/run/shh-rd-test-c \
+                 [/run/shh-rd-test:/run/shh-rd-test/b:/run/shh-rd-test-c] 1\n",
+            ),
+            (
+                "RuntimeDirectory=shh-rd-test\nEnvironment=A=1 \"RUNTIME_DIRECTORY=/own\"",
+                "/own [/own] 1\n",
+            ),
+        ] {
+            fs::write(
+                &unit_path,
+                format!(
+                    "[Service]\n{settings}\nExecStart=/bin/sh -c \
+                     'echo \"$${{RUNTIME_DIRECTORY-unset}} [$$1] $$(($$# - 1))\" > {ready_path}; exec sleep infinity' \
+                     sh ${{RUNTIME_DIRECTORY}} $RUNTIME_DIRECTORY\n"
+                ),
+            )
+            .unwrap();
+            daemon_reload();
+            start_profile(service_name, &[]);
+            wait_written(service_name, &ready_path);
+            finish_profile_without_restart(service_name);
+            assert_eq!(fs::read_to_string(&ready_path).unwrap(), expected);
+            fs::remove_file(&ready_path).unwrap();
+        }
+
+        remove_unit(&unit_path);
+    }
+
+    #[test]
     fn profile_exited_unit() {
         // The unit is known by an alias, and its command exits before finish-profile
         let service_name = "shh-exited-alias-test";

@@ -183,7 +183,7 @@ fn exec_command(first: &str, others: &[String]) -> anyhow::Result<ExecCommand> {
 }
 
 /// Split a value into raw words at whitespace outside quotes, following systemd's `extract_first_word()`
-fn raw_words(value: &str) -> anyhow::Result<Vec<String>> {
+pub(crate) fn raw_words(value: &str) -> anyhow::Result<Vec<String>> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
     let mut quote = None;

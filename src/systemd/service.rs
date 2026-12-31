@@ -1,12 +1,13 @@
 //! Systemd service actions
 
 use std::{
+    collections::BTreeSet,
     env, fmt,
     fs::{self, File},
     io::{self, BufRead as _, BufWriter, Write},
     iter,
     ops::RangeInclusive,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -250,15 +251,6 @@ impl Service {
         // Without a PID file, systemd only finds the main process if no profiling process is in the unit's control group
         let move_cmd = (forking && self.property("PIDFile")?.is_empty())
             .then(|| format!("{shh_bin} move-profiling-processes"));
-        let exec_lines = profiling_exec_lines(
-            &current_config,
-            &format!("{shh_bin} run {shh_common_args}{launcher_arg}"),
-            &format!("{shh_bin} merge-profile-data {shh_common_args}"),
-            &profile_data_dir,
-            &profile_path,
-            forking,
-            move_cmd.as_deref(),
-        )?;
 
         // Build new fragment
         let mut fragment = Vec::new();
@@ -326,10 +318,18 @@ impl Service {
         writeln!(fragment, "KillMode=control-group")?;
 
         writeln!(fragment, "RuntimeDirectory={profile_data_dir}")?;
+        write_runtime_directory_env(&mut fragment, &current_config)?;
 
-        for line in exec_lines {
-            writeln!(fragment, "{line}")?;
-        }
+        write_profiling_exec_lines(
+            &mut fragment,
+            &current_config,
+            &format!("{shh_bin} run {shh_common_args}{launcher_arg}"),
+            &format!("{shh_bin} merge-profile-data {shh_common_args}"),
+            &profile_data_dir,
+            &profile_path,
+            forking,
+            move_cmd.as_deref(),
+        )?;
         Ok(fragment)
     }
 
@@ -615,10 +615,65 @@ impl Service {
     }
 }
 
-/// Build the `Exec*=` lines running the commands of a service through a profiling command, then merging their profiles,
+/// Write the lines restoring the `RUNTIME_DIRECTORY` variable a service has without profiling
+fn write_runtime_directory_env<W>(writer: &mut W, config: &UnitConfig) -> anyhow::Result<()>
+where
+    W: Write,
+{
+    let words = |key| -> anyhow::Result<Vec<_>> {
+        config
+            .values("Service", key)
+            .into_iter()
+            .map(config::raw_words)
+            .flatten_ok()
+            .collect::<anyhow::Result<_>>()
+            .with_context(|| format!("Failed to parse {key}="))
+    };
+    // A value set by the unit wins over the one systemd builds
+    if words("Environment")?.iter().any(|word| {
+        word.replace(['"', '\''], "")
+            .starts_with("RUNTIME_DIRECTORY=")
+    }) {
+        return Ok(());
+    }
+    let base_dir = Path::new("%t");
+    let mut dirs = BTreeSet::new();
+    for word in words("RuntimeDirectory")? {
+        anyhow::ensure!(
+            !word.contains(['"', '\'', '\\']),
+            "Unsupported quote or backslash in RuntimeDirectory= entry {word:?}"
+        );
+        // The link and flags of an entry are not in the variable
+        let name = word.split_once(':').map_or(word.as_str(), |(name, _)| name);
+        // Simplifies the path like systemd does
+        let dir: PathBuf = base_dir.join(name).components().collect();
+        // Like systemd, ignore absolute, empty, private and parent paths
+        if !Path::new(name).is_absolute()
+            && dir != base_dir
+            && !dir.starts_with(base_dir.join("private"))
+            && !dir.components().contains(&Component::ParentDir)
+        {
+            dirs.insert(dir);
+        }
+    }
+    writeln!(
+        writer,
+        "Environment=RUNTIME_DIRECTORY={value}",
+        value = dirs.iter().map(|dir| dir.display()).join(":")
+    )?;
+    if dirs.is_empty() {
+        // Remove empty values, preserving nonempty `EnvironmentFile=` overrides
+        writeln!(writer, "UnsetEnvironment=RUNTIME_DIRECTORY=")?;
+    }
+    Ok(())
+}
+
+/// Write the `Exec*=` lines running the commands of a service through a profiling command, then merging their profiles,
 /// `forking` telling whether the service is of this type, and `move_cmd` moving the profiling processes of its start
 /// command
-fn profiling_exec_lines(
+#[expect(clippy::too_many_arguments)]
+fn write_profiling_exec_lines<W>(
+    writer: &mut W,
     config: &UnitConfig,
     run_cmd: &str,
     merge_cmd: &str,
@@ -626,12 +681,14 @@ fn profiling_exec_lines(
     profile_path: &Path,
     forking: bool,
     move_cmd: Option<&str>,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<()>
+where
+    W: Write,
+{
     // Control commands run without sandboxing too under this setting
     let permissions_start_only = config
         .boolean("Service", "PermissionsStartOnly")
         .unwrap_or(false);
-    let mut lines = Vec::new();
     let mut profile_data_paths = Vec::new();
     // In execution order, with whether the command may not have run, or have run without any start command
     for (directive, optional) in [
@@ -652,18 +709,19 @@ fn profiling_exec_lines(
             .with_context(|| format!("Failed to parse {directive}="))?;
         let unsandboxed_directive = directive != "ExecStart" && permissions_start_only;
         if !cmds.is_empty() {
-            lines.push(format!("{directive}="));
+            writeln!(writer, "{directive}=")?;
         }
         if directive == "ExecStartPre" {
             // Remove the previous run's profile
-            lines.push(format!(
+            writeln!(
+                writer,
                 "{directive}={UNSANDBOXED_PREFIX}/usr/bin/env rm -f {profile_path:?}"
-            ));
+            )?;
         }
         if let Some(move_cmd) = move_cmd
             && directive == "ExecStartPost"
         {
-            lines.push(format!("{directive}={UNSANDBOXED_PREFIX}{move_cmd}"));
+            writeln!(writer, "{directive}={UNSANDBOXED_PREFIX}{move_cmd}")?;
         }
         for config::ExecCommand {
             prefixes,
@@ -679,7 +737,8 @@ fn profiling_exec_lines(
             // A failing command would skip the merge
             let ignore_failure = directive == "ExecStopPost" && !prefixes.contains('-');
             // The prefixes apply to the command through `shh run`
-            lines.push(format!(
+            writeln!(
+                writer,
                 "{directive}={failure_prefix}{prefixes}{run_cmd} -p {profile}{argv0_arg}{forking_arg} -- {cmd}",
                 failure_prefix = if ignore_failure { "-" } else { "" },
                 argv0_arg = if argv0.is_some() { " --argv0" } else { "" },
@@ -688,7 +747,7 @@ fn profiling_exec_lines(
                 } else {
                     ""
                 },
-            ));
+            )?;
             if optional {
                 profile.insert_str(0, OPTIONAL_PATH_PREFIX);
             }
@@ -701,15 +760,17 @@ fn profiling_exec_lines(
 
     // Add invocation that merges previous profiles
     let merged_path = format!("%t/{profile_data_dir}/profile");
-    lines.push(format!(
+    writeln!(
+        writer,
         "ExecStopPost={merge_cmd} -o {merged_path} {paths}",
         paths = profile_data_paths.join(" ")
-    ));
+    )?;
     // Nothing to move for an instance started before its unit was profiled
-    lines.push(format!(
+    writeln!(
+        writer,
         "ExecStopPost=-{UNSANDBOXED_PREFIX}/usr/bin/env mv {merged_path} {profile_path:?}"
-    ));
-    Ok(lines)
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -740,37 +801,97 @@ mod tests {
         ));
     }
 
+    fn service_config(settings: &str) -> UnitConfig {
+        let mut config = UnitConfig::default();
+        config
+            .add_file(format!("[Service]\n{settings}\n").as_bytes())
+            .unwrap();
+        config
+    }
+
     #[test]
-    fn profiling_exec_lines_directives() {
+    fn write_runtime_directory_env_values() {
+        const UNSET: &str = "Environment=RUNTIME_DIRECTORY=\nUnsetEnvironment=RUNTIME_DIRECTORY=\n";
+        for (settings, expected) in [
+            ("", UNSET),
+            (
+                "RuntimeDirectory=foo-x foo/bar foo.d foo b",
+                "Environment=RUNTIME_DIRECTORY=%t/b:%t/foo:%t/foo/bar:%t/foo-x:%t/foo.d\n",
+            ),
+            (
+                "RuntimeDirectory=zed::ro app:applink\nRuntimeDirectory=app/ sub//dir ./dot a/./b",
+                "Environment=RUNTIME_DIRECTORY=%t/a/b:%t/app:%t/dot:%t/sub/dir:%t/zed\n",
+            ),
+            (
+                "RuntimeDirectory=gone\nRuntimeDirectory=\nRuntimeDirectory=tp-%i other",
+                "Environment=RUNTIME_DIRECTORY=%t/other:%t/tp-%i\n",
+            ),
+            (
+                "RuntimeDirectory=/abs ../up a/../b private private/sub ./private . :link privatex good",
+                "Environment=RUNTIME_DIRECTORY=%t/good:%t/privatex\n",
+            ),
+            ("RuntimeDirectory=/abs", UNSET),
+            (
+                "RuntimeDirectory=app\nEnvironment=A=1 \"RUNTIME_DIRECTORY=/own\"",
+                "",
+            ),
+            ("Environment=B=2 'RUNTIME_DIRECTORY=/own'", ""),
+            ("Environment=\"RUNTIME_DIRECTORY\"=/own", ""),
+            ("Environment=RUNTIME_DIRECTORY=", ""),
+            (
+                "Environment=RUNTIME_DIRECTORY=/own\nEnvironment=\nEnvironment=XRUNTIME_DIRECTORY=1 \"A=RUNTIME_DIRECTORY=2\"",
+                UNSET,
+            ),
+        ] {
+            let mut fragment = Vec::new();
+            write_runtime_directory_env(&mut fragment, &service_config(settings)).unwrap();
+            assert_eq!(String::from_utf8(fragment).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn write_runtime_directory_env_errors() {
+        for settings in [
+            "RuntimeDirectory=\"my app\"",
+            "RuntimeDirectory='app'",
+            "RuntimeDirectory=my\\x20app",
+            "RuntimeDirectory=a\\:b",
+            "RuntimeDirectory=app \"other",
+            "Environment=A=1 \"B=2",
+        ] {
+            assert!(
+                write_runtime_directory_env(&mut Vec::new(), &service_config(settings)).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn write_profiling_exec_lines_directives() {
         for (permissions_start_only, marker, forking, forking_arg, move_line) in [
             ("yes", "+", false, "", ""),
             ("no", "", true, " --forking", "ExecStartPost=+MOVE\n"),
         ] {
             let move_cmd = forking.then_some("MOVE");
-            let mut config = UnitConfig::default();
-            config
-                .add_file(
-                    format!(
-                        "[Service]\nPermissionsStartOnly={permissions_start_only}\n\
-                         ExecStopPost=-/bin/i\nExecStopPost=+/bin/j\nExecStop=/bin/g ; +/bin/h\nExecReload=-/bin/f x\n\
-                         ExecStartPost=/bin/e\nExecStart=@/bin/c label y\nExecStart=+/bin/d\n\
-                         ExecStartPre=/bin/b\nExecCondition=/bin/a\n"
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
+            let config = service_config(&format!(
+                "PermissionsStartOnly={permissions_start_only}\n\
+                 ExecStopPost=-/bin/i\nExecStopPost=+/bin/j\nExecStop=/bin/g ; +/bin/h\nExecReload=-/bin/f x\n\
+                 ExecStartPost=/bin/e\nExecStart=@/bin/c label y\nExecStart=+/bin/d\n\
+                 ExecStartPre=/bin/b\nExecCondition=/bin/a"
+            ));
+            let mut fragment = Vec::new();
+            write_profiling_exec_lines(
+                &mut fragment,
+                &config,
+                "RUN",
+                "MERGE",
+                "DIR",
+                Path::new("/OUT/%n"),
+                forking,
+                move_cmd,
+            )
+            .unwrap();
             assert_eq!(
-                profiling_exec_lines(
-                    &config,
-                    "RUN",
-                    "MERGE",
-                    "DIR",
-                    Path::new("/OUT/%n"),
-                    forking,
-                    move_cmd
-                )
-                .unwrap()
-                .join("\n"),
+                String::from_utf8(fragment).unwrap(),
                 format!(
                     "ExecCondition=\n\
                      ExecCondition=RUN -p %t/DIR/001 -- /bin/a\n\
@@ -794,7 +915,7 @@ mod tests {
                      ExecStopPost=MERGE -o %t/DIR/profile {marker}?%t/DIR/001 {marker}%t/DIR/002 %t/DIR/003 \
                      +%t/DIR/004 {marker}%t/DIR/005 {marker}?%t/DIR/006 {marker}?%t/DIR/007 +?%t/DIR/008 \
                      {marker}?%t/DIR/009 +?%t/DIR/010\n\
-                     ExecStopPost=-+/usr/bin/env mv %t/DIR/profile \"/OUT/%n\""
+                     ExecStopPost=-+/usr/bin/env mv %t/DIR/profile \"/OUT/%n\"\n"
                 )
             );
         }
