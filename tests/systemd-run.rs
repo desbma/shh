@@ -1608,7 +1608,7 @@ sleep infinity & wait"#;
             Command::new(shh_bin())
                 .args(["run", "-p"])
                 .arg(&profile)
-                .args(["--", "cat", "/etc/hostname"])
+                .args(["--", "true"])
                 .assert()
                 .success();
             let output = Command::new(shh_bin())

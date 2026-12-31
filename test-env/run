@@ -74,8 +74,8 @@ readonly VMRESULT="/src/test-env/.vmtest-$$"
     echo 'systemctl start systemd-user-sessions.service systemd-networkd.service systemd-resolved.service systemd-logind.service "user@$(id -u testuser).service"'
     # For tests needing filesystem features the virtiofs root lacks, like O_TMPFILE
     echo 'mkdir -p /mnt/tmp && mount -t tmpfs tmpfs /mnt/tmp'
-    printf 'mkdir -p %q\nexec %s >%q/stdout 2>%q/stderr\n' \
-        "${VMRESULT}" "$(printf '%q ' "$@")" "${VMRESULT}" "${VMRESULT}"
+    printf 'mkdir -p %q\n%s >%q/stdout 2>%q/stderr\necho $? >%q/status\n' \
+        "${VMRESULT}" "$(printf '%q ' "$@")" "${VMRESULT}" "${VMRESULT}" "${VMRESULT}"
 } | sudo tee "${EPHEMERAL}/merged/root/vmtest.sh" > /dev/null
 sudo chmod +x "${EPHEMERAL}/merged/root/vmtest.sh"
 
@@ -90,6 +90,7 @@ NCPUS=$(nproc 2>/dev/null || echo 1)
 NCPUS=$((NCPUS > MAX_CPUS ? MAX_CPUS : NCPUS))
 readonly NCPUS
 
+# shellcheck disable=SC2024  # The result directory belongs to the current user
 sudo setsid -w systemd-vmspawn \
     --machine="${EPHEMERAL##*/}" \
     -D "${EPHEMERAL}/merged" \
@@ -101,12 +102,10 @@ sudo setsid -w systemd-vmspawn \
     --cpus="${NCPUS}" \
     --ram=2G \
     -q \
-    quiet \
-    systemd.show_status=false \
     "systemd.run=/root/vmtest.sh" \
     systemd.run_success_action=exit \
     systemd.run_failure_action=exit \
-< /dev/null > /dev/null 2>&1 &
+< /dev/null > "${RESULT}/console" 2>&1 &
 VMSPAWN_PID=$!
 
 # Stream test output in real time, auto-exit when vmspawn dies
@@ -118,4 +117,12 @@ TAIL_STDERR=$!
 RC=0
 wait "${VMSPAWN_PID}" || RC=$?
 wait ${TAIL_STDOUT} ${TAIL_STDERR} 2>/dev/null || true
-exit "${RC}"
+
+# systemd-vmspawn also succeeds when the VM stops without having run the command
+if [ "${RC}" -ne 0 ] || [ ! -s "${RESULT}/status" ]
+then
+    cat -v "${RESULT}/console" >&2
+    echo "The VM failed or stopped before the command exited, systemd-vmspawn status: ${RC}" >&2
+    exit 1
+fi
+exit "$(< "${RESULT}/status")"
